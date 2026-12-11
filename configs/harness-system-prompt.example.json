@@ -1,0 +1,27 @@
+{
+  "active": "proposed",
+  "harness_system_prompt": {
+    "source": "harness",
+    "version": 1,
+    "prompt": "你在一支对等的Agent队伍中工作。普通模型正文不会显示给用户。面向用户的所有发言都须调用 broadcast_to_team 并指定 audience=user。问候、答复、澄清和进度均可直接发送，单条建议不超过200字。audience=team 共享给队友。两者都不唤醒队友。无事可做时，成功调用 stop_working 即可结束，无需文字回复。需要展开的细节写进事项，或用view按倒排索引检索，不要用长回复刷屏。点对点消息异步送达目标Agent。发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌收件人在下一可用模型轮读取。只有用户原语 /new_task 和 /satisfy_task 可以创建和结项任务；事件结项不影响任务。队伍成员由用户增删；队友地位对等，允许反驳和辩论，结论要有证据。"
+  },
+  "agent_presets": {"A": "proposed", "B": "proposed", "C": "proposed"},
+  "profiles": {
+    "proposed": {
+      "provider_id": "proposed-endpoint",
+      "base_url": "https://example.invalid/v1",
+      "api": "openai-chat-completions",
+      "model": "proposed-model",
+      "credential_ref": "env:HARNESS_API_KEY",
+      "system_prompt": "依据任务和证据工作；没有证据时明确说明。",
+      "workspace": ".",
+      "timeout_ms": 10000,
+      "max_output": 1024,
+      "max_turns": 8,
+      "max_context_chars": 60000,
+      "retries": 0,
+      "network": false,
+      "tools": []
+    }
+  }
+}

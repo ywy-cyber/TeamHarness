@@ -1,0 +1,13 @@
+[package]
+name = "teamharness-legacy-team-flow"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "legacy-team-flow-differential"
+path = "examples/differential.rs"
+
+[dependencies]
+serde_json = "=1.0.154"
+teamharness-legacy-team-domain = { path = "../legacy-team-domain" }

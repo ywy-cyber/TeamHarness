@@ -1,0 +1,10 @@
+[package]
+name = "teamharness-task-domain"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.154"
+teamharness-task-control = { path = "../task-control" }
+teamharness-task-dependencies = { path = "../task-dependencies" }

@@ -1,0 +1,135 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export class HarnessError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export function ensure(condition, code, message) {
+  if (!condition) throw new HarnessError(code, message);
+}
+
+const fields = new Set(['provider_id', 'base_url', 'api', 'model', 'credential_ref', 'system_prompt',
+  'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
+  'retries', 'network', 'tools']);
+const projectFields = new Set(['system_prompt', 'timeout_ms', 'max_output', 'max_turns', 'max_context_chars']);
+const envReference = /^env:[A-Z_][A-Z0-9_]*$/;
+const baizhiReference = 'auth_tokens:baizhi_api_key';
+const baizhiEndpoint = 'https://ai-api-gateway.app.baizhi.cloud/api/openai';
+
+function isBaizhiCredential(settings) {
+  return settings.credential_ref === baizhiReference && settings.provider_id === 'baizhi' &&
+    settings.base_url.replace(/\/$/, '') === baizhiEndpoint;
+}
+
+export function resolveCredential(settings) {
+  if (envReference.test(settings.credential_ref)) {
+    return process.env[settings.credential_ref.slice(4)]?.trim() || null;
+  }
+  if (!isBaizhiCredential(settings)) return null;
+  try {
+    const filename = path.join(os.homedir(), 'Documents', 'Fuhua', 'auth_tokens.json');
+    const key = JSON.parse(fs.readFileSync(filename, 'utf8')).baizhi_api_key;
+    return typeof key === 'string' ? key.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
+export function runStatus(settings, transport) {
+  if (!settings) return 'offline';
+  if (transport) return 'ready';
+  if (!settings.network) return 'offline';
+  return resolveCredential(settings) ? 'ready' : 'missing_credential';
+}
+
+export function config(input, project = {}, explicit = {}) {
+  for (const layer of [input, project, explicit]) {
+    ensure(layer && typeof layer === 'object' && !Array.isArray(layer), 'config', '配置须为对象');
+    for (const field of Object.keys(layer)) ensure(fields.has(field), 'config', `未知配置字段: ${field}`);
+  }
+  for (const field of Object.keys(project)) ensure(projectFields.has(field), 'permission', `项目覆盖禁止修改 ${field}`);
+  const result = {...input, ...project, ...explicit};
+  for (const field of ['provider_id', 'base_url', 'model', 'credential_ref', 'system_prompt', 'workspace']) {
+    ensure(typeof result[field] === 'string' && result[field].length > 0, 'config', `缺少字符串 ${field}`);
+  }
+  ensure(result.api === 'openai-chat-completions', 'protocol', '仅支持显式 openai-chat-completions');
+  let endpoint;
+  try { endpoint = new URL(result.base_url); } catch { throw new HarnessError('config', '非法 base_url'); }
+  ensure(endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash,
+    'config', 'base_url 必须是无凭据/查询参数的 HTTPS URL');
+  ensure(envReference.test(result.credential_ref) || isBaizhiCredential(result), 'credential',
+    '凭据须引用 env:变量名，或使用百智云官方端点专用的 auth_tokens 引用');
+  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', 1024, 65536],
+    ['max_turns', 8, 100], ['max_context_chars', 60000, 1000000]]) {
+    result[field] ??= fallback;
+    ensure(Number.isInteger(result[field]) && result[field] > 0 && result[field] <= ceiling, 'config', `非法 ${field}`);
+  }
+  if (result.length_retry_max_output !== undefined) {
+    ensure(Number.isInteger(result.length_retry_max_output) && result.length_retry_max_output > 0 &&
+      result.length_retry_max_output <= 65536, 'config', '非法 length_retry_max_output');
+  }
+  result.retries ??= 0;
+  ensure(result.retries === 0, 'config', '第一版不自动重试');
+  result.network ??= false;
+  ensure(typeof result.network === 'boolean', 'config', 'network 须为布尔值');
+  result.tools ??= [];
+  ensure(Array.isArray(result.tools) && result.tools.every(tool => typeof tool === 'string') &&
+    new Set(result.tools).size === result.tools.length, 'config', 'tools 须为唯一名称列表');
+  result.workspace = fs.realpathSync(path.resolve(result.workspace));
+  ensure(fs.statSync(result.workspace).isDirectory(), 'workspace', 'workspace 必须是已有目录');
+  if (input.workspace) {
+    const relative = path.relative(fs.realpathSync(input.workspace), result.workspace);
+    ensure(!relative.startsWith('..') && !path.isAbsolute(relative), 'permission', '显式覆盖不得扩大 workspace');
+  }
+  if (input.tools) ensure(result.tools.every(tool => input.tools.includes(tool)), 'permission', '显式覆盖不得扩大工具权限');
+  if (input.network === false) ensure(!result.network, 'permission', '覆盖不得放大网络权限');
+  ensure(!explicit.credential_ref || explicit.credential_ref === input.credential_ref, 'permission', '覆盖不得改凭据');
+  return result;
+}
+
+export function loadConfig(filename, profile) {
+  const document = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  const name = profile || document.active;
+  ensure(document.profiles && Object.hasOwn(document.profiles, name), 'config', `配置不存在: ${name}`);
+  return config(document.profiles[name]);
+}
+
+export function loadProfiles(filename) {
+  const document = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  ensure(document.profiles && typeof document.profiles === 'object' && !Array.isArray(document.profiles),
+    'config', 'profiles须为命名配置对象');
+  const profiles = Object.fromEntries(Object.entries(document.profiles).map(([name, value]) => [name, config(value)]));
+  ensure(Object.hasOwn(profiles, document.active), 'config', 'active须引用已有profile');
+  const presets = document.agent_presets ?? {};
+  ensure(presets && typeof presets === 'object' && !Array.isArray(presets),
+    'config', 'agent_presets 须为 Agent 名到 profile 名的映射');
+  for (const [agent, profile] of Object.entries(presets)) {
+    ensure(/^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(agent) &&
+      !['user', 'harness'].includes(agent.toLowerCase()), 'config', `非法 Agent 预设名: ${agent}`);
+    ensure(typeof profile === 'string' && Object.hasOwn(profiles, profile), 'config',
+      `Agent ${agent} 须引用已有 profile`);
+  }
+  return {profiles, active: document.active, presets};
+}
+
+export function effectiveConfig(value) {
+  return {...value, credential_ref: 'env:[REDACTED]', network: value.network};
+}
+
+export function redact(text) {
+  return String(text).replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/sk-[A-Za-z0-9_-]+/g, '[REDACTED]');
+}
+
+export function redactValue(value) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
+    .map(([key, entry]) => [redact(key), redactValue(entry)]));
+  return value;
+}

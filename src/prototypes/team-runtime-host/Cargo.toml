@@ -1,0 +1,17 @@
+[package]
+name = "teamharness-team-runtime-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+teamharness-agent-library = { path = "../agent-library-schema" }
+libc = "=0.2.191"
+regex = "=1.13.1"
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+teamharness-parse-command = { path = "../parse-command" }
+teamharness-permission-policy = { path = "../permission-policy" }
+teamharness-sqlite-new-task = { path = "../sqlite-new-task" }
+teamharness-team-runtime = { path = "../team-runtime" }
+teamharness-v2-event-review = { path = "../v2-event-review" }

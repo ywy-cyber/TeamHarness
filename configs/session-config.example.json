@@ -1,0 +1,7 @@
+{
+  "agents": ["A", "B"],
+  "workspace_prompt": {
+    "A": "AGENTS.md",
+    "B": "TEAM.md"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConversationTrace",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["events", "next_cursor"],
+  "properties": {
+    "next_cursor": { "type": "integer", "minimum": 0 },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" }
+    }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "run_id", "step_id", "parent_step_id", "agent_id", "kind", "at"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "run_id": { "type": "string" },
+        "step_id": { "type": "string" },
+        "parent_step_id": { "type": ["string", "null"] },
+        "agent_id": { "type": ["string", "null"] },
+        "kind": { "enum": ["run_started", "run_finished", "run_failed", "run_cancelled", "tool_started", "tool_finished", "tool_failed"] },
+        "at": { "type": "integer", "minimum": 0 },
+        "code": { "enum": ["malformed_tool_arguments", "invalid_tool_arguments", "provider_error", "output_limit", "tool_error", "user_cancelled", "paused", "unknown_outcome", "turn_limit", "context_limit", "control_stop", "missing_credential", "network_denied", "runtime_error"] },
+        "tool_name": { "type": "string" }
+      }
+    }
+  }
+}

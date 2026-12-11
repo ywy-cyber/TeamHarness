@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "hard-stop-late-tool",
+      "sequence": ["Hold the first model request", "Commit the first tool in the original run", "Hard-stop from a second connection to the same database", "Invoke the captured late tool with original run authority", "Release the original model with a late tool call", "Drain and compare state to the immediate post-stop snapshot"],
+      "participants": ["A", "B"],
+      "agent": "A",
+      "prompt": "R4 original generation",
+      "committedTool": {"name": "team_event", "args": {"action": "create", "kind": "item", "title": "R4 committed event"}},
+      "lateTool": {"name": "send_message_to_team_member", "args": {"action": "send", "targets": ["B"], "text": "R4 forbidden late message"}},
+      "lateModelTool": {"name": "team_event", "args": {"action": "create", "kind": "item", "title": "R4 forbidden late event"}},
+      "expect": {"generationDelta": 1, "stopped": 1, "lateCode": "control_stop", "result": "interrupted", "eventTitles": ["R4 committed event"], "trace": ["run_started", "run_cancelled"]}
+    },
+    {
+      "id": "ordinary-preload-targeted-interrupt-isolation",
+      "sequence": ["Hold A in each of two conversations at its first model request", "Send ordinary chat to the primary conversation; hold newly awakened B", "Send targeted chat to the primary conversation; hold replacement A", "Release original and replacement A and the separate A with stop; release B with an explicit user announcement, then stop B on continuation", "Drain and compare request counts, context markers, and settled state"],
+      "participants": ["A", "B"],
+      "agent": "A",
+      "prompt": "R4 primary original",
+      "otherTitle": "R4 separate conversation",
+      "otherPrompt": "R4 separate private marker",
+      "ordinary": "R4 ordinary context contact@all.example",
+      "targeted": "@A @A R4 targeted correction",
+      "targetText": "R4 targeted correction",
+      "stopTool": {"name": "stop_working", "args": {"action": "stop", "reason": "fixture done"}},
+      "continueTool": {"name": "broadcast_to_team", "args": {"audience": "user", "text": "R4 explicit B progress"}},
+      "expect": {
+        "ordinaryStopped": 0,
+        "targetedStopped": 1,
+        "targets": ["A", "B"],
+        "requests": {"old": 1, "other": 1, "replacement": 1, "peer": 2},
+        "abortedAfterTarget": {"old": true, "peer": false, "other": false},
+        "contextOccurrences": {
+          "old": [{"ordinary": 0, "targetText": 0, "otherPrompt": 0}],
+          "other": [{"ordinary": 0, "targetText": 0, "otherPrompt": 1}],
+          "replacement": [{"ordinary": 1, "targetText": 1, "otherPrompt": 0}],
+          "peer": [{"ordinary": 1, "targetText": 0, "otherPrompt": 0}, {"targetText": 1, "otherPrompt": 0}]
+        },
+        "publicSpeechCount": 1
+      }
+    }
+  ]
+}

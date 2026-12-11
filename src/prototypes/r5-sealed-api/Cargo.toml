@@ -1,0 +1,11 @@
+[package]
+name = "teamharness-r5-sealed-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+teamharness-agent-library = { path = "../agent-library-schema" }
+teamharness-permission-policy = { path = "../permission-policy" }
+regex = "=1.13.1"
+serde_json = "=1.0.154"

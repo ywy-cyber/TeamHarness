@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "apiHeaders": {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff"
+  },
+  "shared": {
+    "initial-catalog": {"exit":0,"stream":"stdout","status":200,"body":{"sessions":[{"id":"default","title":"默认会话","created_at":null}],"presets":[{"id":"A","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"},{"id":"B","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"},{"id":"C","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"}]}},
+    "default-chat": {"exit":0,"stream":"stdout","status":200,"body":{"message":{"seq":1,"id":"M-0001","team_id":"default","kind":"user","source":"user","targets":["A","B","C"],"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":"R5 默认消息","created_at":"{timestamp}","external_id":null},"grant":null,"stopped":[],"deferred":true,"run_status":"offline"}},
+    "invalid-preset": {"exit":1,"stream":"stderr","status":400,"body":{"error":"agent","message":"至少选择一个已配置的 Agent 预设，且不得重复"}},
+    "create-saved": {"exit":0,"stream":"stdout","status":200,"body":{"id":"{saved}","title":"R5 保存会话","agents":["B"],"created_at":"{timestamp}"}},
+    "saved-chat": {"exit":0,"stream":"stdout","status":200,"body":{"message":{"seq":1,"id":"M-0001","team_id":"default","kind":"user","source":"user","targets":["B"],"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":"R5 保存消息","created_at":"{timestamp}","external_id":null},"grant":null,"stopped":[],"deferred":true,"run_status":"offline"}},
+    "invalid-chat": {"exit":1,"stream":"stderr","status":400,"body":{"error":"chat","message":"用户消息不能为空"}},
+    "missing-conversation": {"exit":1,"stream":"stderr","status":404,"body":{"error":"not_found","message":"会话不存在"}},
+    "refreshed-catalog": {"exit":0,"stream":"stdout","status":200,"body":{"sessions":[{"id":"default","title":"默认会话","created_at":null},{"id":"{saved}","title":"R5 保存会话","agents":["B"],"created_at":"{timestamp}"}],"presets":[{"id":"A","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"},{"id":"B","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"},{"id":"C","profile":"fixture","model":"fixture-model","tools":[],"network":false,"run_status":"offline"}]}},
+    "refreshed-saved": {"exit":0,"stream":"stdout","status":200,"body":{"id":"{saved}","title":"R5 保存会话","agents":["B"],"created_at":"{timestamp}"}},
+    "refreshed-default": {"exit":0,"stream":"stdout","status":200,"body":{"/participants":["A","B","C"],"/run_status":"offline","/running":[],"/queued":[],"/messages":[{"seq":1,"id":"M-0001","team_id":"default","kind":"user","source":"user","targets":["A","B","C"],"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":"R5 默认消息","created_at":"{timestamp}","external_id":null}]}},
+    "default-alias": {"exit":0,"stream":"stdout","status":200,"body":{"/participants":["A","B","C"],"/run_status":"offline","/running":[],"/queued":[],"/messages":[{"seq":1,"id":"M-0001","team_id":"default","kind":"user","source":"user","targets":["A","B","C"],"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":"R5 默认消息","created_at":"{timestamp}","external_id":null}]}},
+    "refreshed-saved-state": {"exit":0,"stream":"stdout","status":200,"body":{"/participants":["B"],"/run_status":"offline","/running":[],"/queued":[],"/messages":[{"seq":1,"id":"M-0001","team_id":"default","kind":"user","source":"user","targets":["B"],"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":"R5 保存消息","created_at":"{timestamp}","external_id":null}]}},
+    "saved-trace": {"exit":0,"stream":"stdout","status":200,"body":{"events":[],"next_cursor":0}},
+    "bad-trace-query": {"exit":1,"stream":"stderr","status":400,"body":{"error":"trace_query","message":"轨迹参数 limit 必须是 1–200 的整数"}}
+  },
+  "cli": {
+    "cli-help": {
+      "exit": 0,
+      "stream": "stdout",
+      "body": {
+        "/entry": "node src/interfaces/cli/main.mjs",
+        "/commands": [
+          "config [--file FILE] [--profile NAME]",
+          "agent --file FILE --prompt TEXT [--session ID]",
+          "accept --stage P1|P2|P3|P4|P5|P6|P7|P8|V1|V2|V3|V4|V5|V6|V7|V8|V9|conversations|trace|cancel-generation|command-idempotency|dispatch-recovery|session-broadcast|maintenance|all",
+          "api --method GET|POST|PATCH|DELETE --path /api/tasks --body JSON [--input JSON_FILE] [--db FILE]",
+          "maintenance remove-baizhi-browser-smoke --db MAIN_DB [--apply] （默认只读预览，应用前停服）",
+          "workspace-role-preview --enable --helper ABSOLUTE_BINARY --scope JSON （仅可信本地父进程；目录 FD 3，stdin 确认，不发模型）",
+          "serve [--file FILE] --port PORT （由 project-launcher 调用）"
+        ],
+        "/defaults": {"config":"configs/teamharness.example.json","serve":"configs/teamharness.json","database":"var/data/harness.sqlite"}
+      }
+    },
+    "cli-config": {"exit":0,"stream":"stdout","body":{"/model":"fixture-model","/credential_ref":"env:[REDACTED]","/workspace":"{workspace}","/network":false,"/tools":[]}}
+  },
+  "http": {
+    "malformed-json": {"status":400,"headers":{"content-type":"application/json"},"body":{"error":"SyntaxError","message":"Expected property name or '}' in JSON at position 1 (line 1 column 2)"}},
+    "static-root": {
+      "status": 200,
+      "headers": {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cache-control": "no-store"
+      },
+      "body": "<!doctype html><title>R5 fixture</title>"
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "setup": {
+    "host": "127.0.0.1:8765",
+    "staticIndex": "<!doctype html><title>R5 fixture</title>",
+    "config": {
+      "active": "fixture",
+      "agent_presets": {"A":"fixture","B":"fixture","C":"fixture"},
+      "profiles": {
+        "fixture": {
+          "provider_id": "fixture",
+          "base_url": "https://example.invalid/v1",
+          "api": "openai-chat-completions",
+          "model": "fixture-model",
+          "credential_ref": "env:HARNESS_TEST_MISSING_KEY",
+          "system_prompt": "fixture system",
+          "workspace": "{workspace}",
+          "network": false,
+          "tools": [],
+          "timeout_ms": 100,
+          "max_output": 100,
+          "max_turns": 8,
+          "max_context_chars": 60000,
+          "retries": 0
+        }
+      }
+    }
+  },
+  "steps": [
+    {"id":"cli-help","cli":["help"],"select":["/entry","/commands","/defaults"]},
+    {"id":"cli-config","cli":["config"],"select":["/model","/credential_ref","/workspace","/network","/tools"]},
+    {"id":"initial-catalog","method":"GET","path":"/api/v2/conversations"},
+    {"id":"default-chat","method":"POST","path":"/api/v2/chat","body":{"text":"R5 默认消息","run":false}},
+    {"id":"invalid-preset","method":"POST","path":"/api/v2/conversations","body":{"title":"R5","agents":["B","B"]}},
+    {"id":"create-saved","method":"POST","path":"/api/v2/conversations","body":{"title":"R5 保存会话","agents":["B"]},"bind":"saved"},
+    {"id":"saved-chat","method":"POST","path":"/api/v2/conversations/{saved}/chat","body":{"text":"R5 保存消息","run":false}},
+    {"id":"invalid-chat","method":"POST","path":"/api/v2/conversations/{saved}/chat","body":{"text":" ","run":false}},
+    {"id":"missing-conversation","method":"GET","path":"/api/v2/conversations/00000000-0000-4000-8000-000000000000/state"},
+    {"id":"refresh","reopen":true},
+    {"id":"refreshed-catalog","method":"GET","path":"/api/v2/conversations"},
+    {"id":"refreshed-saved","method":"GET","path":"/api/v2/conversations/{saved}"},
+    {"id":"refreshed-default","method":"GET","path":"/api/v2/state","select":["/participants","/run_status","/running","/queued","/messages"]},
+    {"id":"default-alias","method":"GET","path":"/api/v2/conversations/default/state","select":["/participants","/run_status","/running","/queued","/messages"]},
+    {"id":"refreshed-saved-state","method":"GET","path":"/api/v2/conversations/{saved}/state","select":["/participants","/run_status","/running","/queued","/messages"]},
+    {"id":"saved-trace","method":"GET","path":"/api/v2/conversations/{saved}/trace?after=0&limit=2","trace":true},
+    {"id":"bad-trace-query","method":"GET","path":"/api/v2/conversations/{saved}/trace?limit=201"},
+    {"id":"malformed-json","only":"http","method":"POST","path":"/api/v2/chat","raw":"{"},
+    {"id":"static-root","only":"http","method":"GET","path":"/"}
+  ]
+}

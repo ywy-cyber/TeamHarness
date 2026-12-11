@@ -1,0 +1,7 @@
+# R4 SQLite recovery interface
+
+Run `node src/prototypes/team-runtime-recovery/verify.mjs` for an offline build and a synthetic two-conversation replay against the Node schema. Each invocation reopens its SQLite connection. Node seeds and inspects fixtures and records the dispatch IDs sent to the injected executor. Rust owns the transitions and completion gate.
+
+`RecoveryStore::recover` accepts the expected generation, clock, claimant, and host liveness and readiness callbacks. It first discards older pending/claimed rows, then quarantines dead claims as `needs_check`. It clears due, legacy and orphan waits while preserving cursors. It returns the earliest remaining review deadline so the host can call it again at that instant, and the newly claimed dispatch IDs to hand off after commit. An unresolved prior claim blocks later rows for the same agent. Already observed chat/inbox work is marked delivered without a callback.
+
+`finish` checks generation, claimed status and owner in the same transaction that marks the dispatch finished. Unknown side effects stay in `needs_check` for reconciliation. The caller owns the deadline timer, resolves readiness and process liveness, and loads dispatch context and invokes the executor. The fixture CLI exercises that boundary with a deterministic clock and host callbacks. This interface uses the marked synthetic conversation files and the SQLite wrapper shared with G49. G53 composition and live routing remain outside this prototype’s scope.

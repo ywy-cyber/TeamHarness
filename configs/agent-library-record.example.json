@@ -1,0 +1,15 @@
+{
+  "id": "coder",
+  "version": 1,
+  "personal_prompt": "只改指定的文件，先读再写。",
+  "model": {
+    "provider_id": "fixture",
+    "base_url": "https://example.invalid/v1",
+    "api": "openai-chat-completions",
+    "credential_ref": "env:TEAMHARNESS_KEY",
+    "network": false,
+    "name": "fixture-model"
+  },
+  "profile": "fixture",
+  "tools": ["view", "edit"]
+}

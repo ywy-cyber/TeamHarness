@@ -1,0 +1,12 @@
+[package]
+name = "teamharness-v2-event-review"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "v2-event-review-differential"
+path = "examples/differential.rs"
+
+[dependencies]
+serde_json = "=1.0.154"
