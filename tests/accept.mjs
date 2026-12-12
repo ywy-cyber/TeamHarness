@@ -14,6 +14,29 @@ export const callReply = (name, args, id = 'call-1') => ({ok: true, json: async 
   choices: [{message: {tool_calls: [{id, type: 'function', function: {name, arguments: JSON.stringify(args)}}]}}]
 })});
 
+export const skipped = message => Object.assign(new Error(message), {skipped: true});
+
+/** 夹具：把成员建进 Agent 库（join 时同时加入默认会话；silent 时不写 agent_added 流）。 */
+export function seedLibraryMembers(app, ids = ['A', 'B', 'C'], {join = true, silent = false} = {}) {
+  const library = app.teamService?.agentLibrary;
+  if (!library) return ids;
+  const profiles = Object.keys(app.profiles ?? {});
+  const profile = profiles.includes('record') ? 'record' : profiles[0];
+  if (!profile) return [];
+  for (const id of ids) {
+    if (!library.has(id)) library.append({id, profile, prompt: `${id} fixture prompt`});
+    if (!join || app.participants.includes(id)) continue;
+    if (silent) {
+      app.store.database.prepare(`INSERT INTO ledger_roster(team_id,agent,active,joined_at)
+        VALUES (?,?,1,?) ON CONFLICT(team_id,agent) DO UPDATE SET active=1`)
+        .run(app.ledger.teamId, id, Date.now());
+    } else {
+      app.ledger.addAgent(id);
+    }
+  }
+  return ids;
+}
+
 export async function accept(stage, root) {
   const {recoveryTests, recoveryWorker} = await import('./recovery.mjs');
   if (stage === 'recovery-worker') return recoveryWorker(root);
@@ -22,8 +45,19 @@ export async function accept(stage, root) {
   const directory = fs.mkdtempSync(path.join(root, 'tmp/accept-'));
   const checks = [];
   const test = async (name, run) => {
-    try { await run(); checks.push({name, passed: true}); }
-    catch (error) { checks.push({name, passed: false, error: error.stack}); }
+    let timer;
+    try {
+      await Promise.race([
+        run(),
+        new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`用例超时（120s）: ${name}`)), 120_000);
+        }),
+      ]);
+      checks.push({name, passed: true});
+    } catch (error) {
+      if (error?.skipped) checks.push({name, passed: true, skipped: true, reason: String(error.message)});
+      else checks.push({name, passed: false, error: error.stack});
+    } finally { clearTimeout(timer); }
   };
   const settings = settingsFor(directory);
   const {maintenanceTests} = await import('./maintenance.mjs');
@@ -112,7 +146,9 @@ export async function accept(stage, root) {
   }
   const failed = checks.filter(check => !check.passed);
   if (failed.length || checks.length === 0) process.exitCode = 1;
+  const skippedCount = checks.filter(check => check.skipped).length;
   const report = {stage, checks, passed: checks.length - failed.length, failed: failed.length,
+    skipped: skippedCount,
     verification: '确定性注入传输；未请求真实端点，未启动服务', directory};
   fs.writeFileSync(path.join(directory, 'report.json'), JSON.stringify(report, null, 2));
   return report;

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import {randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {loadConfig, loadProfiles, effectiveConfig, redact, redactValue} from '../../infrastructure/config.mjs';
 import {withSessionAdmission} from '../../prototypes/session-admission-entry/index.mjs';
@@ -59,9 +60,19 @@ export async function main(args) {
     const {Store} = await import('../../infrastructure/store.mjs');
     const {ConversationApplication} = await import('../../application/conversations.mjs');
     const databasePath = option(args, 'db', path.join(projectRoot, 'var/data/harness.sqlite'));
+    // 供应商凭据存放在独立文件，启动时注入环境变量；主配置只保留 env: 引用。
+    const credentialsFile = path.join(path.dirname(configFile), 'teamharness.credentials.json');
+    if (fs.existsSync(credentialsFile)) {
+      try {
+        const credentials = JSON.parse(fs.readFileSync(credentialsFile, 'utf8'));
+        for (const [name, value] of Object.entries(credentials)) {
+          if (typeof value === 'string' && value && !process.env[name]) process.env[name] = value;
+        }
+      } catch { /* 文件损坏不阻断启动；缺凭据会在状态里显示 missing_credential */ }
+    }
     const catalog = loadProfiles(configFile);
     const store = new Store(databasePath);
-    const application = new ConversationApplication(store, settings, {databasePath,
+    const application = new ConversationApplication(store, settings, {databasePath, configFile,
       presets: catalog.presets, profiles: catalog.profiles,
       defaultProfile: catalog.active, activeProfile: option(args, 'profile')});
     const admission = withSessionAdmission(application);
@@ -71,9 +82,35 @@ export async function main(args) {
         throw new Error('服务未获启动授权；只能由登记的project-launcher在批准后调用');
       }
       const port = Number(option(args, 'port', '8765'));
+      // 本地访问令牌：首次生成后落 var/data/http-token，浏览器经 cookie、命令行经头携带。
+      const tokenFile = path.join(projectRoot, 'var/data/http-token');
+      fs.mkdirSync(path.dirname(tokenFile), {recursive: true});
+      let localToken = '';
+      try { localToken = fs.readFileSync(tokenFile, 'utf8').trim(); } catch { localToken = ''; }
+      if (localToken.length < 32) {
+        localToken = randomBytes(32).toString('hex');
+        fs.writeFileSync(tokenFile, `${localToken}\n`, 'utf8');
+      }
       const {server} = await import('../http/server.mjs');
-      const instance = server(admission, path.join(projectRoot, 'src/interfaces'), port);
+      const instance = server(admission, path.join(projectRoot, 'src/interfaces'), port, {token: localToken});
       instance.listen(port, '127.0.0.1', () => application.recoverTeamDispatch());
+      // 优雅退出：停止接收新请求、等团队工作收尾、关闭数据库；超时兜底强制退出。
+      const shutdown = signal => {
+        console.error(JSON.stringify({scope: 'shutdown', signal}));
+        instance.close(() => {
+          Promise.resolve()
+            .then(() => application.waitForTeamWork?.())
+            .catch(() => {})
+            .finally(() => {
+              try { application.closeConversations?.(); } catch { /* 已关闭 */ }
+              try { store.close(); } catch { /* 已关闭 */ }
+              process.exit(0);
+            });
+        });
+        setTimeout(() => process.exit(0), 5000).unref();
+      };
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
       return {service: 'starting', host: '127.0.0.1', port};
     }
     try {
@@ -99,7 +136,20 @@ export async function main(args) {
   throw new Error(`未知命令: ${command}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const entryPath = process.argv[1] ? (() => {
+  try { return fs.realpathSync(path.resolve(process.argv[1])); }
+  catch { return path.resolve(process.argv[1]); }
+})() : '';
+const modulePath = (() => {
+  try { return fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return fileURLToPath(import.meta.url); }
+})();
+if (entryPath && entryPath === modulePath) {
+  // 进程级兜底：记录（脱敏）后再退出，不让后台异常静默消失。
+  const reportCrash = error => console.error(JSON.stringify({error: error?.code || error?.name,
+    message: redact(String(error?.message ?? error))}));
+  process.on('unhandledRejection', reportCrash);
+  process.on('uncaughtException', error => { reportCrash(error); process.exitCode = 1; });
   main(process.argv.slice(2)).then(result => console.log(JSON.stringify(redactValue(result), null, 2)))
     .catch(error => {
       console.error(JSON.stringify({error: error.code || error.name, message: redact(error.message)}));

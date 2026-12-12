@@ -180,6 +180,28 @@
   --radius: 0.25rem;
 }
 
+/* 主体沿用全局文字色，身份色只用于浅底、边线和署名。 */
+[data-agent-theme] {
+  --agent-ink: oklch(0.42 0.13 var(--agent-hue));
+  --agent-tint: oklch(0.58 0.17 var(--agent-hue));
+  background-color: color-mix(in srgb, var(--agent-tint) 10%, var(--background));
+  border-inline-start: 2px solid color-mix(in srgb, var(--agent-tint) 62%, var(--background));
+}
+
+.dark [data-agent-theme] {
+  --agent-ink: oklch(0.84 0.12 var(--agent-hue));
+  --agent-tint: oklch(0.71 0.17 var(--agent-hue));
+  background-color: color-mix(in srgb, var(--agent-tint) 15%, var(--background));
+}
+
+[data-agent-theme] .agent-identity {
+  color: var(--agent-ink);
+}
+
+[data-agent-theme] .agent-dot {
+  background-color: var(--agent-ink);
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;

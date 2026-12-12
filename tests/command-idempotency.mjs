@@ -4,6 +4,7 @@ import {handle} from '../src/interfaces/http/server.mjs';
 import {ConversationApplication} from '../src/application/conversations.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {sqliteCommandReceipts} from '../src/infrastructure/sqlite-command-receipts.mjs';
+import {seedLibraryMembers} from './accept.mjs';
 
 const base = '/api/v2/conversations';
 
@@ -15,6 +16,7 @@ export async function commandIdempotencyTests(stage, test, settings, directory) 
     const store = new Store(databasePath);
     const app = new ConversationApplication(store, settings, {databasePath,
       transport: () => { throw new Error('此回归禁止调用传输'); }});
+    seedLibraryMembers(app, ['A', 'B', 'C'], {join: true, silent: true});
     return {
       app, store,
       post: (pathname, body) => app.dispatch('POST', pathname, body),

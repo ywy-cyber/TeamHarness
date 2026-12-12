@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teamharness.local/contracts/agent.schema.json",
+  "title": "AgentVersion",
+  "description": "Agent 库的权威形状。canonical 写入与读取都以此为准；旧 {id,version,profile,prompt} 由领域层投影补齐。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "version", "personal_prompt"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9_\\-\\u4e00-\\u9fa5]{1,32}$" },
+    "version": { "type": "integer", "minimum": 1 },
+    "personal_prompt": { "type": "string", "maxLength": 10000 },
+    "model": { "anyOf": [{ "$ref": "#/$defs/model" }, { "type": "null" }] },
+    "profile": { "type": "string" },
+    "tools": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "created_at": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+  },
+  "$defs": {
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider_id", "base_url", "api", "credential_ref", "network"],
+      "properties": {
+        "provider_id": { "type": "string" },
+        "base_url": { "type": "string" },
+        "api": { "enum": ["openai-chat-completions"] },
+        "credential_ref": { "type": "string" },
+        "network": { "type": "boolean" },
+        "name": { "type": "string" }
+      }
+    },
+    "ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "draft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "profile", "prompt"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_\\-\\u4e00-\\u9fa5]{1,32}$" },
+        "profile": { "type": "string" },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 10000 }
+      }
+    },
+    "library": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["versions", "profiles"],
+      "properties": {
+        "versions": { "type": "array", "items": { "$ref": "#" } },
+        "profiles": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

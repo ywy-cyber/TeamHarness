@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {config, loadConfig} from '../src/infrastructure/config.mjs';
 import {complete, wireRequest} from '../src/infrastructure/provider.mjs';
@@ -153,12 +156,18 @@ export async function providerTests(stage, test, settings) {
     }), {name: 'AbortError'});
     assert.equal(requests, 1);
   });
-  await test('P1 provider截断重试配置仅百智云profile开启，拒绝越界与项目覆盖', async () => {
-    const liveConfig = new URL('../configs/teamharness.json', import.meta.url);
-    const live = loadConfig(liveConfig, 'baizhi-deepseek-flash');
+  await test('P1 provider截断重试配置仅在线profile开启，拒绝越界与项目覆盖', async () => {
+    // 不读本机 configs/teamharness.json（被 gitignore、内容随机器变化），用临时配置验证契约。
+    const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'th-provider-'));
+    const fixtureFile = path.join(fixtureDir, 'teamharness.json');
+    fs.writeFileSync(fixtureFile, JSON.stringify({active: 'online', profiles: {
+      online: {...settings, network: true, max_output: 2048, length_retry_max_output: 4096},
+      offline: {...settings},
+    }}));
+    const live = loadConfig(fixtureFile, 'online');
     assert.equal(live.max_output, 2048);
     assert.equal(live.length_retry_max_output, 4096);
-    assert.equal(loadConfig(liveConfig).length_retry_max_output, undefined);
+    assert.equal(loadConfig(fixtureFile, 'offline').length_retry_max_output, undefined);
     for (const value of [0, -1, 0.1, '200', 65537, null]) {
       assert.throws(() => config({...settings, length_retry_max_output: value}), /非法 length_retry_max_output/);
     }

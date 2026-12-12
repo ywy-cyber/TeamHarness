@@ -6,6 +6,7 @@ import {ConversationApplication} from '../src/application/conversations.mjs';
 import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {handle, server} from '../src/interfaces/http/server.mjs';
+import {seedLibraryMembers} from './accept.mjs';
 import {callReply, reply} from './accept.mjs';
 
 const conversations = '/api/v2/conversations';
@@ -31,6 +32,7 @@ function fixture(directory, name, settings, transport) {
   const open = () => {
     const store = new Store(databasePath);
     const app = new ConversationApplication(store, profile, {databasePath, transport});
+    seedLibraryMembers(app);
     return {app, store, close() { app.closeConversations(); store.close(); }};
   };
   return open;

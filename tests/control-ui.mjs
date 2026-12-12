@@ -14,7 +14,7 @@ export async function controlUiTests(stage, test, settings, directory, root) {
   await test('P7/F02 聊天原语入口：动态成员、建任务、结项走 /api/v2/chat', async () => {
     const store = new Store(path.join(directory, 'control-ui.sqlite'));
     try {
-      const app = new Application(store, settings);
+      const app = new Application(store, settings, {participants: ['A', 'B', 'C']});
       const added = await app.dispatch('POST', '/api/v2/chat', {text: '/add_agent @D'});
       assert.equal(added.kind, 'add_agent');
       let state = await app.dispatch('GET', '/api/v2/state');
@@ -59,7 +59,7 @@ export async function controlUiTests(stage, test, settings, directory, root) {
 
     const store = new Store(path.join(directory, 'control-ui-user.sqlite'));
     try {
-      const app = new Application(store, settings);
+      const app = new Application(store, settings, {participants: ['A', 'B', 'C']});
       const first = await app.dispatch('GET', '/api/v2/state');
       const second = await app.dispatch('GET', '/api/v2/state');
       assert.deepEqual(second.stream.map(entry => entry.seq), first.stream.map(entry => entry.seq));

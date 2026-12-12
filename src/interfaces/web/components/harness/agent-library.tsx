@@ -1,5 +1,7 @@
 "use client";
 
+import { agentTheme } from "@/lib/agent-theme";
+
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Bot } from "lucide-react";
 
@@ -70,7 +72,7 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
   const [retry, setRetry] = useState(0);
-  const canSave = library?.profiles.includes(draft.profile) && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(draft.id.trim()) &&
+  const canSave = library?.profiles.includes(draft.profile) && /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(draft.id.trim()) &&
     draft.prompt.trim().length > 0 && draft.prompt.length <= 10_000;
 
   useEffect(() => {
@@ -112,6 +114,8 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
         (entry) => entry.id !== version.id || entry.version !== version.version)]});
       setSaved(`已保存 ${version.id} · v${version.version}`);
       setHint("");
+      // 通知外层（@ 补全、新建会话候选）重新拉取 Agent 库。
+      window.dispatchEvent(new Event("harness:agent-library-changed"));
     } catch (reason) {
       setError(`保存结果未确认；重新打开版本库核对后再试。 ${String(reason)}`);
       setLibrary(null);
@@ -142,7 +146,7 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
             </div>
             {!rows.length && (
               <p className="text-muted-foreground">
-                还没有 Agent。点「+ 新建 Agent」创建第一个；config 里保留了一条样例预设 `sample` 供新建会话兜底
+                还没有 Agent。点「+ 新建 Agent」创建第一个；会话成员只能从这里已建的 Agent 中选择，库外名字会被拒绝
               </p>
             )}
             <ul className="space-y-2">
@@ -151,11 +155,11 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
                 const model = agentModelLabel(row.versions[0]);
                 const open = expanded === row.id;
                 return (
-                  <li key={row.id} className="border border-border">
+                  <li key={row.id} {...agentTheme(row.id)} className="rounded-sm border border-border">
                     <button type="button" aria-expanded={open} disabled={busy}
                       onClick={() => setExpanded(open ? null : row.id)}
                       className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 p-2 text-left hover:bg-white/[0.03]">
-                      <span className="font-semibold">{row.id}</span>
+                      <span className="agent-identity font-semibold">{row.id}</span>
                       <span className="text-muted-foreground">Agent 库</span>
                       <span className="text-muted-foreground">基础模型 {model}</span>
                       <span className="text-muted-foreground">
@@ -219,7 +223,7 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
                 <label className="block space-y-1">Agent ID
                   <input className={fieldClass} value={draft.id} required maxLength={64} disabled={busy}
                     onChange={(event) => setDraft({...draft, id: event.target.value})} />
-                  <span className="block text-muted-foreground">以字母或数字开头，可含下划线和连字符，最多 64 字符。</span>
+                  <span className="block text-muted-foreground">1–32 位字母、数字、下划线、连字符或中文（与命令 @提及同一规则）。</span>
                 </label>
                 <label className="block space-y-1">基座模型配置
                   <select className={fieldClass} value={draft.profile} required disabled={busy}

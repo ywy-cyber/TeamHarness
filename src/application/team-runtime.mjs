@@ -1,5 +1,6 @@
 import {ensure} from '../infrastructure/config.mjs';
 import {loadInstructions} from '../infrastructure/project-instructions.mjs';
+import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../domain/harness-prompt.mjs';
 
 export const TEAM_INSTRUCTION = [
   '你在一支对等的Agent队伍中工作。普通模型正文不会显示给用户。',
@@ -11,13 +12,15 @@ export const TEAM_INSTRUCTION = [
   '队伍成员由用户增删；队友地位对等，允许反驳和辩论，结论要有证据。'
 ].join('');
 
-export function teamSettings(settings) {
+export function teamSettings(settings, {harnessPrompt = DEFAULT_HARNESS_SYSTEM_PROMPT} = {}) {
   ensure(settings && typeof settings.system_prompt === 'string', 'config', '缺少system_prompt');
-  return {...settings, system_prompt: `${settings.system_prompt}\n\n${TEAM_INSTRUCTION}`};
+  // 分层：Harness 通用规范（最高）→ Agent 个人 → 团队操作约定。
+  return {...settings, system_prompt: [harnessPrompt, settings.system_prompt, TEAM_INSTRUCTION]
+    .filter(Boolean).join('\n\n')};
 }
 
-export async function renderTeamSettings(settings, agentsMarkdown) {
-  return teamSettings(await loadInstructions(settings, 'pi-context', {optional: true, agentsMarkdown}));
+export async function renderTeamSettings(settings, agentsMarkdown, options = {}) {
+  return teamSettings(await loadInstructions(settings, 'pi-context', {optional: true, agentsMarkdown}), options);
 }
 
 export const TEAM_FINAL_REMINDER =

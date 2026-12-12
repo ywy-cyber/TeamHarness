@@ -1,5 +1,7 @@
 import {createHash} from 'node:crypto';
 import {config, ensure, redact, runStatus} from '../infrastructure/config.mjs';
+import {addMembers, assertMember} from '../domain/membership.mjs';
+import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../domain/harness-prompt.mjs';
 import {basicTools} from '../infrastructure/tools.mjs';
 import {validateAgentsMarkdown, workspaceAgentsMarkdown} from '../infrastructure/project-instructions.mjs';
 import {ledgerTools} from './ledger-tools.mjs';
@@ -27,15 +29,21 @@ function processIsAlive(pid) {
 }
 
 export class TeamService {
-  constructor({store, ledger, runtime, settingsOf, settingsForAgent, participants, transport, kernelInjected}) {
+  constructor({store, ledger, runtime, settingsOf, settingsForAgent, participants, transport, kernelInjected,
+    maxConcurrency = 2}) {
     ensure(store && ledger && runtime, 'service', 'TeamService缺少依赖');
     ensure(typeof settingsOf === 'function', 'service', 'settingsOf须为函数');
-    ensure(Array.isArray(participants) && participants.length, 'service', 'participants不能为空');
+    ensure(Array.isArray(participants), 'service', 'participants须为数组');
     this.store = store;
     this.ledger = ledger;
     this.runtime = runtime;
     this.settingsOf = settingsOf;
     this.settingsForAgent = settingsForAgent;
+    this.agentLibrary = null;
+    // 团队派发的并发上限（与 /tasks、/sessions 的 maxConcurrency 同源）。
+    this.maxConcurrency = maxConcurrency;
+    // Harness 级系统规范（由部署配置提供，缺省用统一默认文本）。
+    this.harnessPrompt = DEFAULT_HARNESS_SYSTEM_PROMPT;
     this.transport = transport;
     this.executionAvailable = transport || kernelInjected;
     this.broadcastQueue = Promise.resolve();
@@ -64,7 +72,7 @@ export class TeamService {
   }
 
   agentRunStatus(agent) {
-    return runStatus(this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent)),
+    return runStatus(this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent),
       this.executionAvailable);
   }
 
@@ -80,10 +88,16 @@ export class TeamService {
     return this.store.get(`agent-role:${agent}`) ?? {agent_ref: null, workspace_prompt: null};
   }
 
-  roleModelSettings(base, binding) {
-    if (!base || !binding.agent_ref) return base;
-    const {profile} = this.agentLibrary.get(binding.agent_ref);
-    const {model, api, provider_id, base_url, credential_ref, network} = this.agentLibrary.profile(profile);
+  /** 成员的版本统一来源：Agent 库里的最新版本（agent-role 只保留兼容读写，不参与解析）。 */
+  libraryVersion(agent) {
+    return this.agentLibrary?.latest(agent) ?? null;
+  }
+
+  roleModelSettings(base, binding, agent) {
+    if (!base) return base;
+    const version = agent ? this.libraryVersion(agent) : null;
+    if (!version) return base;
+    const {model, api, provider_id, base_url, credential_ref, network} = this.agentLibrary.profile(version.profile);
     return {...base, model, api, provider_id, base_url, credential_ref, network: base.network && network};
   }
 
@@ -103,10 +117,20 @@ export class TeamService {
     });
   }
 
-  roleMessages(ref) {
-    const version = this.agentLibrary.get(ref);
+  personalPromptMessages(version) {
+    const prompt = version.personal_prompt ?? version.prompt ?? '';
     return [{role: 'user', content: [{type: 'text',
-      text: `[Personal prompt: Agent ${version.id}@${version.version}]\n${version.prompt}`}], timestamp: Date.now()}];
+      text: `[Personal prompt: Agent ${version.id}@${version.version}]\n${prompt}`}], timestamp: Date.now()}];
+  }
+
+  roleMessages(ref) {
+    return this.personalPromptMessages(this.agentLibrary.get(ref));
+  }
+
+  /** 按成员当前库内最新版本生成个人提示词消息；没有库记录时返回 undefined。 */
+  roleMessagesFor(agent) {
+    const version = this.libraryVersion(agent);
+    return version ? this.personalPromptMessages(version) : undefined;
   }
 
   toolDefaults(settings) {
@@ -157,10 +181,20 @@ export class TeamService {
     const settings = validateMember();
     const defaults = {tools: this.toolDefaults(settings), agents_md: await workspaceAgentsMarkdown(settings.workspace)};
     const available = this.availableAgentTools(defaults.tools);
+    // P6 契约：可写性 = 成员有可用 profile 且会话权限不是只读；读写两侧共用同一判定。
+    const permission = this.conversationPermission();
+    const availability = this.agentRunStatus(agent) === 'ready' ? 'configured' : 'offline';
+    const writable = availability === 'configured' && permission.mode !== 'read-only';
+    const writableReason = writable ? null
+      : availability !== 'configured' ? 'offline' : 'permission_read_only';
+    const writableMessage = writable ? null
+      : availability !== 'configured' ? '该成员没有可用 profile（执行器或凭据缺失）'
+        : '会话权限为只读，不可修改成员设置';
     const overrides = this.store.transaction(() => {
       validateMember();
       const current = this.store.get(key) ?? {};
       if (patch === undefined) return current;
+      ensure(writable, 'permission', writableMessage);
       ensure(patch && typeof patch === 'object' && !Array.isArray(patch) &&
         Object.keys(patch).every(field => ['tools', 'agents_md'].includes(field)),
       'config', '仅接受 tools 和 agents_md');
@@ -182,8 +216,14 @@ export class TeamService {
       return current;
     });
     const tools = this.effectiveAgentTools(overrides, defaults.tools);
+    const declared = Array.isArray(settings.tools) ? settings.tools : [];
     return {tools, available_tools: available, core_tools: [...CORE_TOOLS],
-      agents_md: overrides.agents_md ?? defaults.agents_md, defaults};
+      agents_md: overrides.agents_md ?? defaults.agents_md, defaults,
+      writable, writable_reason: writableReason, writable_message: writableMessage,
+      availability, active_tools: tools, granted_tools: available,
+      unsupported_tools: declared.filter(name => !available.includes(name)),
+      restricted_tools: available.filter(name => !tools.includes(name)),
+      permission_mode: permission.mode};
   }
 
   latestSession(agent) {
@@ -272,9 +312,15 @@ export class TeamService {
         stopped: [], deferred: false, dispatched: false};
     }
 
-    if (parsed.name === 'add_agent' && this.settingsForAgent) {
-      for (const agent of parsed.agents) ensure(this.settingsForAgent(agent), 'agent',
-        `没有已配置的 Agent 预设: ${agent}`);
+    if (parsed.name === 'add_agent') {
+      const roster = this.roster();
+      for (const agent of parsed.agents) {
+        // 资格判定统一在 L2（domain/membership.mjs）；非会话场景回退旧预设校验。
+        if (this.agentLibrary) assertMember(this.agentLibrary, agent);
+        else if (this.settingsForAgent) ensure(this.settingsForAgent(agent), 'agent', `没有已配置的 Agent 预设: ${agent}`);
+        // 重复添加直接拒绝，避免「看起来成功、实际没变化」的误导。
+        ensure(!roster.includes(agent), 'agent', `${agent} 已在队伍中`);
+      }
     }
     if (parsed.name === 'event') {
       let receipt;
@@ -302,7 +348,10 @@ export class TeamService {
     const roster = this.roster();
     if (parsed.name === 'add_agent') {
       const message = userMessage();
-      const added = parsed.agents.map(agent => this.ledger.addAgent(agent).agent);
+      // 加入动作统一走 L2：整体校验 → 单事务写版本绑定与 roster。
+      const added = this.agentLibrary
+        ? addMembers({registry: this.agentLibrary, ledger: this.ledger, store: this.store}, parsed.agents)
+        : parsed.agents.map(agent => this.ledger.addAgent(agent).agent);
       return {kind: 'add_agent', message, agents: added, participants: this.roster(),
         stopped, deferred: false, dispatched: false};
     }
@@ -391,10 +440,15 @@ export class TeamService {
     const deadline = this.ledger.nextWaitDeadline();
     if (deadline === null) return;
     this.waitTimer = setTimeout(() => {
-      if (!this.store.database.isOpen) return;
-      this.ledger.expireWaits();
-      this.armWaitTimer();
-      this.scheduleDispatch(this.generation.current());
+      try {
+        if (!this.store.database.isOpen) return;
+        this.ledger.expireWaits();
+        this.armWaitTimer();
+        this.scheduleDispatch(this.generation.current());
+      } catch (error) {
+        console.error(JSON.stringify({scope: 'team-wait-timer',
+          error: error?.code || error?.name, message: String(error?.message ?? error)}));
+      }
     }, Math.max(1, deadline - Date.now())).unref();
   }
 
@@ -404,7 +458,11 @@ export class TeamService {
       this.draining.get(generation)?.resolve();
     } else if (this.dispatches.pending(generation).length) {
       this.draining.set(generation, null);
-      const drain = Promise.resolve().then(() => this.drain(generation));
+      // 派发链必须吞掉异常：否则会变成未处理的 rejected Promise，Node 直接杀进程。
+      const drain = Promise.resolve().then(() => this.drain(generation)).catch(error => {
+        console.error(JSON.stringify({scope: 'team-dispatch', generation,
+          error: error?.code || error?.name, message: String(error?.message ?? error)}));
+      });
       this.work = this.work ? Promise.all([this.work, drain]).then(() => undefined) : drain;
     }
   }
@@ -418,6 +476,9 @@ export class TeamService {
         const next = this.store.transaction(() => {
           if (!this.generation.isCurrent(generation)) return [];
           this.ledger.expireWaits();
+          // 补位容量必须扣除仍在执行的成员，否则先完成一个就会再次领取整批。
+          const available = Math.max(0, this.maxConcurrency - active.size);
+          let claimed = 0;
           return this.dispatches.pending(generation).filter(({id, agent, context}) => {
             if (context.chatSeq && context.chatSeq <= this.ledger.agentState(agent).chat_cursor) {
               this.dispatches.finishDelivered(id, generation);
@@ -427,8 +488,13 @@ export class TeamService {
               this.dispatches.finishDelivered(id, generation);
               return false;
             }
-            return !this.ledger.agentWait(agent) && this.isMember(agent) && this.canRunAgent(agent) &&
-              this.dispatches.claim(id, generation);
+            if (claimed >= available) return false;
+            if (!this.ledger.agentWait(agent) && this.isMember(agent) && this.canRunAgent(agent) &&
+              this.dispatches.claim(id, generation)) {
+              claimed += 1;
+              return true;
+            }
+            return false;
           });
         });
         for (const {agent, context, id} of next) {
@@ -463,6 +529,92 @@ export class TeamService {
     ].join('');
   }
 
+  /** Agent 视角的聊天记录：它能看到的消息（用户/发给它的点对点/它自己的发言）+ 最近一轮过程。只读。 */
+  transcript(agent) {
+    ensure(this.isMember(agent), 'not_found', '会话中没有该 Agent');
+    const state = this.ledger.agentState(agent);
+    const seenKey = `team-broadcast-seen:${agent}`;
+    const broadcastCursor = this.store.get(seenKey) ?? 0;
+    const visible = this.ledger.listMessages({limit: 200}).filter(message => {
+      if (message.source === agent) return true;
+      if (message.kind === 'user') return true;
+      return Array.isArray(message.targets) && message.targets.includes(agent);
+    });
+    const conversation = visible.map(message => ({
+      kind: message.kind,
+      seq: message.seq,
+      from: message.source === 'user' ? null : message.source,
+      to: message.targets,
+      text: message.body,
+    }));
+
+    const session = this.latestSession(agent);
+    const run = session ? this.store.get(`session:${session.id}`) : null;
+    const lastRun = [];
+    for (const message of run?.messages ?? []) {
+      if (message.role !== 'assistant') continue;
+      for (const block of message.content ?? []) {
+        if (block.type === 'thinking') lastRun.push({kind: 'thinking', text: block.thinking});
+        else if (block.type === 'toolCall') lastRun.push({kind: 'tool', name: block.name,
+          text: JSON.stringify(block.arguments)});
+        else if (block.type === 'text') lastRun.push({kind: 'text', text: block.text});
+      }
+    }
+    return {
+      agent,
+      session: session?.id ?? null,
+      cursors: {chat: state.chat_cursor, inbox: state.inbox_cursor, broadcast: broadcastCursor},
+      conversation,
+      last_run: lastRun,
+    };
+  }
+
+  /** 核对入口：把一条 needs_check 派发裁决为 finished/discarded，解除该成员后续派发的阻塞。 */
+  resolveDispatch(dispatchId, action) {
+    ensure(Number.isSafeInteger(Number(dispatchId)), 'config', '派发 id 须为整数');
+    ensure(['finished', 'discarded'].includes(action), 'config', '只接受 finished 或 discarded');
+    return this.store.transaction(() => {
+      const row = this.dispatches.needsCheck().find(item => item.id === Number(dispatchId));
+      ensure(row, 'not_found', '没有这条待核对派发');
+      ensure(this.dispatches.resolve(row.id, action), 'not_found', '该派发已不在待核对状态');
+      this.ledger.writeStream({kind: 'system', refId: String(row.id), source: 'harness',
+        summary: `待核对派发 #${row.id}（${row.agent}）已裁决为 ${action}`,
+        indexText: ['dispatch', String(row.id), row.agent, action].join('\n'),
+        payload: {dispatch: row.id, agent: row.agent, action}});
+      return {id: row.id, agent: row.agent, status: action};
+    });
+  }
+
+  /** 预览某成员在当前会话下的真实上下文：只读（不调模型、不写库、不动游标）。 */
+  async previewContext(agent) {
+    ensure(this.isMember(agent), 'not_found', '会话中没有该 Agent');
+    const baseSettings = this.baseAgentSettings(agent);
+    const binding = this.roleBinding(agent);
+    const overrides = this.store.get(`agent-settings:${agent}`) ?? {};
+    const defaults = this.toolDefaults(baseSettings);
+    const optionalTools = this.effectiveAgentTools(overrides, defaults);
+    const settings = config({...this.roleModelSettings(baseSettings, binding, agent),
+      tools: [...CORE_TOOLS, ...optionalTools]});
+    const rendered = await renderTeamSettings(settings, overrides.agents_md, {harnessPrompt: this.harnessPrompt});
+    const state = this.ledger.agentState(agent);
+    const seenKey = `team-broadcast-seen:${agent}`;
+    const broadcastCursor = this.store.get(seenKey) ?? 0;
+    const preloaded = this.ledger.preload(agent, {chatCursor: state.chat_cursor,
+      inboxCursor: state.inbox_cursor, broadcastCursor});
+    const roleMessages = this.libraryVersion(agent) ? this.roleMessagesFor(agent) : [];
+    return {
+      agent,
+      session: this.latestSession(agent)?.id ?? null,
+      system_prompt: rendered.system_prompt,
+      model: {provider_id: rendered.provider_id, model: rendered.model, network: rendered.network},
+      tools: rendered.tools,
+      cursors: {chat: state.chat_cursor, inbox: state.inbox_cursor, broadcast: broadcastCursor},
+      role_messages: roleMessages,
+      preloaded: preloaded.messages,
+      messages: [{role: 'system', content: rendered.system_prompt}, ...roleMessages, ...preloaded.messages],
+    };
+  }
+
   async run(agent, {prompt = null, taskId = null, eventId = null, replyMode} = {}, generation = this.generation.current(),
     dispatchId = null) {
     ensure(this.isMember(agent), 'permission', `不是队伍成员: ${agent}`);
@@ -488,7 +640,7 @@ export class TeamService {
       if (!this.conversationConfig && !this.settingsForAgent) this.requireTeamTools(baseSettings);
       const defaults = this.toolDefaults(baseSettings);
       const optionalTools = this.effectiveAgentTools(overrides, defaults);
-      return config({...this.roleModelSettings(baseSettings, binding), tools: [...CORE_TOOLS, ...optionalTools]});
+      return config({...this.roleModelSettings(baseSettings, binding, agent), tools: [...CORE_TOOLS, ...optionalTools]});
     };
     const manualSettings = manual ? effectiveSettings() : undefined;
     if (manual) {
@@ -508,7 +660,7 @@ export class TeamService {
     this.running.set(agent, activeDispatch);
     let session;
     try {
-      const settings = await renderTeamSettings(manualSettings ?? effectiveSettings(), overrides.agents_md);
+      const settings = await renderTeamSettings(manualSettings ?? effectiveSettings(), overrides.agents_md, {harnessPrompt: this.harnessPrompt});
       const state = this.ledger.agentState(agent);
       const seenKey = `team-broadcast-seen:${agent}`;
       const preloaded = this.ledger.preload(agent, {chatCursor: state.chat_cursor,
@@ -562,7 +714,7 @@ export class TeamService {
           preloaded: preloaded.messages, extraTools: tools, generation,
           terminalTools: ['stop_working'],
           bareFinalReminder: TEAM_FINAL_REMINDER, requireTeamPermission: requirePermission,
-          projectRoleMessages: binding.agent_ref ? () => this.roleMessages(binding.agent_ref) : undefined,
+          projectRoleMessages: this.libraryVersion(agent) ? () => this.roleMessagesFor(agent) : undefined,
           onProviderContext: context => {
             for (const message of context.messages) {
               if (Number.isInteger(message.teamChatSeq)) {
@@ -638,7 +790,7 @@ export class TeamService {
   }
 
   state() {
-    if (this.ledger.expireWaits()) this.scheduleDispatch(this.generation.current());
+    // 只读投影：到期等待由 armWaitTimer 处理，GET 不产生写副作用、也不触发派发。
     const participants = this.roster();
     const status = this.runStatusFor(participants);
     const generation = this.generation.current();

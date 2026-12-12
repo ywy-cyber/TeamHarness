@@ -2,11 +2,11 @@
 
 本机多 Agent 协作 Harness。当前体系为 V1–V9：一个聊天框是唯一用户入口，右侧工作交互流只读展示任务、事项、点对点消息和成员状态；用户用原语建任务、结任务、挂事项、增删 Agent。复用本机 Pi agent-core 1.7.0，不默认联网，不读取真实凭据。
 
-详细接口见 [docs/API.md](docs/API.md)，验收见 [docs/acceptance.md](docs/acceptance.md)，操作步骤见 [docs/workflow.md](docs/workflow.md)。正式服务仍使用 `backend/data/harness.sqlite` 及其逐会话数据库。一次性报告在 `tmp/`。
+详细接口见 [docs/API.md](docs/API.md)，验收见 [docs/acceptance.md](docs/acceptance.md)，操作步骤见 [docs/workflow.md](docs/workflow.md)。正式服务使用 `var/data/harness.sqlite` 及其逐会话数据库（可用 `--db` 覆盖）。一次性报告在 `tmp/`。
 
 ## 用户入口
 
-源码中的工作台支持本地 `/permission [@成员]` 和 `/help permission`，用于当前会话的成员设置，不发聊天消息。可选工具不超出预设；新目录工具 `list_directory`、`disk_usage` 不可用。该入口已离线复验，正式 `8765` 未重启。
+源码中的工作台支持本地 `/permissions` 和 `/help permissions`，用于当前会话的权限档位（不是成员设置），不发聊天消息；成员增删走 `/add_agent`、`/remove_agent`。可选工具不超出预设；新目录工具 `list_directory`、`disk_usage` 不可用。该入口已离线复验，正式 `8765` 未重启。
 
 在仓库根目录执行。前端依赖通过锁文件安装，模型配置从 `configs/teamharness.example.json` 起步。部署时将本地配置保存在 `configs/teamharness.json`。Pi 依赖的版本和加载方式见下方运行要求。
 
@@ -35,7 +35,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 ### 正式启动切换
 
 1. 在获准的维护窗口暂停通过桌面按钮或 CLI 发起的其他起停，并暂停聊天写入。确认广播源码与离线测试已交接、新 CLI 及 `src/interfaces/web/out/index.html` 已验证。检查各会话状态接口的 `running` 和 `queued`，以只读 SQLite 检查主库及已登记逐会话数据库的 `team_dispatch`。新服务启动会恢复派发，残留待派发项可能触发模型。
-2. 在工程根的 `doc_project_startup/projects.json` 中将 `entries` 暂设为 `["frontend/cli.mjs", "src/interfaces/cli/main.mjs"]`。仅替换 `command` 中的入口为 `src/interfaces/cli/main.mjs`、`--file` 值为 `configs/teamharness.json`。保留 `--db backend/data/harness.sqlite`、工程根工作目录、端口与现有环境参数。
+2. 在工程根的 `doc_project_startup/projects.json` 中将 `entries` 暂设为 `["frontend/cli.mjs", "src/interfaces/cli/main.mjs"]`。仅替换 `command` 中的入口为 `src/interfaces/cli/main.mjs`、`--file` 值为 `configs/teamharness.json`。保留 `--db var/data/harness.sqlite`、工程根工作目录、端口与现有环境参数。
 3. 先用 `project-launcher` 的 `status TeamHarness` 确认仍认领原 PID。复查会话均空闲后执行 `stop TeamHarness`，确认端口已释放，并再次以只读方式检查持久队列。通过后执行 `start TeamHarness --no-open`。完整命令前缀为 `python3 ~/Documents/skills/skills/project-launcher/launcher.py --workspace ~/Documents/TeamHarness`。
 4. 确认旧 PID 已退出，`8765` 只有一个新 PID，启动器报 `ready: true`。用只读 GET 检查首页和 `/api/v2/state`，在页面查看已有会话与历史。旧入口暂留在 `entries`，后续可在单独的配置清理中移除。
 5. 本次故障恢复使用已测试的新运行包。保留双入口以核对进程归属，通过启动器修正启动参数或重建前端产物后重试。完整旧运行包缺失，旧映射仅供核对。数据库迁移另行安排。
@@ -44,7 +44,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 顶部下拉框切换会话，旁边的 `+` 新建。填写名称并选择一名或多名 Agent 预设后，即可进入一段空白对话。默认会话保留原历史。每个会话独立保存聊天、任务、事项、点对点消息、成员、检索索引和执行状态。刷新页面会重新打开 URL 指定的会话。
 
-预设取自 `configs/teamharness.json`。点顶部 `+`，选择 `DeepSeek-A` 或 `DeepSeek-B` 并创建会话，发送普通消息即可调用百智云 `deepseek-flash`。两名 Agent 都预装工程协作系统提示词、11 个基础团队工具及显式广播工具。历史会话及 `A`、`B`、`C` 沿用原离线配置。
+成员只能来自 Agent 版本库：先点右上「Agents 管理」创建 Agent（id + 基座 profile + personal prompt），再点顶部 `+` 从库里选成员建会话；直接用库外名字会被拒绝。`configs/teamharness.json` 的 `agent_presets` 不再是成员来源（仅旧夹具/兼容用）。
 
 百智云预设由服务端读取 `~/Documents/Fuhua/auth_tokens.json` 的 `baizhi_api_key`。凭据缺失时，发送仍然保存聊天记录，运行状态返回 `missing_credential`。`configs/teamharness.example.json` 用于离线示例。
 
@@ -96,7 +96,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 角色对等：Agent 之间可自由反驳、辩论，没有固定高低位；审查结论必须带证据。`satisfy_item` 禁止自审，核查者必须是另一成员。
 
-团队运行必须在配置 `tools` 中列出 11 个基础工具，缺失会在开跑前以 `tools_not_granted` 失败。`broadcast_to_team` 单独授权。`view` 返回流摘要与引用 ID，事项和任务正文用 `team_task get`、`team_event get` 读取。`satisfy_item` 会唤醒核查者，`review_item` 会唤醒申请人。`status` 只用于列表过滤，状态只能由结项或核查流程改变。
+会话模式的工具来自成员所绑定 Agent 的 profile；`tools_not_granted` 闸门只在非会话（团队 API）路径生效，现役会话不走它。`broadcast_to_team` 单独授权。`view` 返回流摘要与引用 ID，事项和任务正文用 `team_task get`、`team_event get` 读取。`satisfy_item` 会唤醒核查者，`review_item` 会唤醒申请人。`status` 只用于列表过滤，状态只能由结项或核查流程改变。
 
 ## API
 
@@ -163,7 +163,7 @@ node src/interfaces/cli/main.mjs accept --stage all
 
 ## 依赖与历史
 
-要求 Node ≥22.19；本机为 v24.12.0。Pi 模块通过 `PI_MODULES_ROOT` 指向已安装的 `@earendil-works/` 目录，当前 core/ai 均 1.7.0；不是空机免安装产物。配置示例是拟议端点，真实请求须另行授权、显式启用网络并设置环境变量。
+要求 Node ≥22.19（仓库无 engines 强制）。Pi 运行时需另装 `@earendil-works/pi-coding-agent@1.7.0`（会把 pi-agent-core/pi-ai 装成 1.7.0），启动时设 `PI_MODULES_ROOT=<安装目录>/node_modules/@earendil-works`；版本必须精确 1.7.0，否则拒绝启动。Windows 上 symlink/exec 相关验收用例会被标记 skipped，不是通过。
 
 ### 目录导航
 
@@ -175,7 +175,6 @@ node src/interfaces/cli/main.mjs accept --stage all
 | `src/infrastructure/` | SQLite、Pi、模型网关、配置、工具执行和运行轨迹。 |
 | `src/interfaces/` | `cli/` 命令入口、`http/` 服务、`web/` Next.js 工作台。 |
 | `configs/`、`tests/`、`docs/` | 模型和 Agent 预设、离线验收、接口和操作文档。 |
-| `backend/data/` | 正式服务当前使用的 SQLite 主库与逐会话数据库。 |
-| `var/data/` | 新 CLI 的默认数据库目录。正式启动切换时通过 `--db` 继续使用现有主库。 |
+| `var/data/` | 正式服务当前使用的 SQLite 主库与逐会话数据库（CLI 默认值）。 |
 
 现有模块按职责迁入。`src/domain/` 中的历史任务与团队模块仍带仓储和工具依赖，依赖方向会在抽取领域规则时逐步收敛。

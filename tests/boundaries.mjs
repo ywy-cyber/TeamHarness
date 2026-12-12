@@ -6,7 +6,7 @@ import {Store} from '../src/infrastructure/store.mjs';
 import {Application} from '../src/application/api.mjs';
 import {runProcess, ToolPool, objectSchema} from '../src/infrastructure/tools.mjs';
 import {handle} from '../src/interfaces/http/server.mjs';
-import {reply, settingsFor} from './accept.mjs';
+import {reply, settingsFor, skipped} from './accept.mjs';
 import {schemaCall, checkedWire} from './provider.mjs';
 import {payload, row, taskInput} from './coordination.mjs';
 
@@ -75,6 +75,7 @@ export async function boundaryWorker(root) {
 export async function boundaryTests(stage, test, settings, directory, root) {
   if (['P2', 'all'].includes(stage)) {
     await test('P2 真实进程组取消/超时：父子PID消失、回执后无延迟文件副作用', async () => {
+      if (process.platform === 'win32') throw skipped('Windows 不支持 POSIX 进程组停止（runProcess 仅 POSIX）');
       for (const mode of ['cancel', 'timeout']) {
         const pidfile = path.join(directory, `${mode}-pids.json`);
         const sideEffect = path.join(directory, `${mode}-late.txt`);
@@ -105,6 +106,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
       assert.equal(result.unknown, false);
     });
     await test('P2 Runtime取消受理不等于停止，实际exec结束后才清pending', async () => {
+      if (process.platform === 'win32') throw skipped('Windows 不支持 POSIX 进程组停止（runProcess 仅 POSIX）');
       const database = path.join(directory, 'exec-runtime.sqlite');
       const store = new Store(database);
       try {

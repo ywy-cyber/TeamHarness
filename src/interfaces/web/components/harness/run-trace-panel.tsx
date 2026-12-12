@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { agentTheme } from "@/lib/agent-theme";
 import { conversationApi, type TraceEvent } from "@/lib/harness-api";
 import { Button } from "@/components/ui/button";
 
@@ -22,23 +23,37 @@ export function RunTracePanel({ sessionId }: { sessionId: string }) {
   const [loading, setLoading] = useState(true);
   const [agent, setAgent] = useState("");
 
-  const refresh = useCallback(async (signal: AbortSignal) => {
+  const pending = useRef<AbortController | null>(null);
+  const refresh = useCallback(async () => {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    setError(false);
+    const timeout = setTimeout(() => controller.abort(), 8000);
     try {
-      const result = await conversationApi(sessionId).trace(signal);
-      if (signal.aborted) return;
+      const result = await conversationApi(sessionId).trace(controller.signal);
+      if (pending.current !== controller) return;
       setEvents(result.events);
-      setError(false);
     } catch {
-      if (!signal.aborted) setError(true);
+      if (pending.current === controller) setError(true);
     } finally {
-      if (!signal.aborted) setLoading(false);
+      clearTimeout(timeout);
+      if (pending.current === controller) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   }, [sessionId]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    return () => controller.abort();
+    const start = setTimeout(() => void refresh(), 0);
+    return () => {
+      clearTimeout(start);
+      const request = pending.current;
+      pending.current = null;
+      request?.abort();
+    };
   }, [refresh]);
 
   const agents = Array.from(new Set(events.map((event) => event.agent_id).filter(Boolean)));
@@ -62,7 +77,7 @@ export function RunTracePanel({ sessionId }: { sessionId: string }) {
           <option value="">全部 Agent</option>
           {agents.map((name) => <option key={name}>{name}</option>)}
         </select>
-        <Button type="button" variant="outline" size="sm" onClick={() => void refresh(new AbortController().signal)}>
+        <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void refresh()}>
           刷新
         </Button>
       </div>
@@ -70,9 +85,9 @@ export function RunTracePanel({ sessionId }: { sessionId: string }) {
       {error && <p role="alert" className="text-xs text-destructive">读取运行轨迹失败，请刷新重试。</p>}
       {!loading && !error && !visible.length && <p className="text-xs text-muted-foreground">没有运行记录。</p>}
       {Array.from(runs).reverse().map(([runId, entries]) => (
-        <details key={runId} className="rounded border border-border px-2.5 py-2">
+        <details key={runId} {...agentTheme(entries.at(-1)?.agent_id)} className="rounded border border-border px-2.5 py-2">
           <summary className="cursor-pointer break-all text-xs">
-            <span className="text-foreground">{entries.at(-1)?.agent_id}</span>{" "}
+            <span className="agent-identity font-semibold">{entries.at(-1)?.agent_id}</span>{" "}
             <span className="text-muted-foreground">{kindLabels[entries.at(-1)?.kind ?? ""] ?? entries.at(-1)?.kind}</span>
             {entries.at(-1)?.code && <span className="ml-2 text-destructive">{entries.at(-1)?.code}</span>}
           </summary>

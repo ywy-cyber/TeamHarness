@@ -14,6 +14,7 @@ export class Store {
     return row ? JSON.parse(row.value) : undefined;
   }
   put(key, value) {
+    // 入库前脱敏（密钥不得落库）；redact 的形态规则已收紧，不会误伤 disk-space 这类普通词。
     this.database.prepare('INSERT INTO records(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run(key, JSON.stringify(redactValue(value)));
   }

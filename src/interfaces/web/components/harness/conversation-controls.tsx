@@ -17,7 +17,8 @@ import {
 /** 工作区必须是本机绝对路径（以 `/` 开头）；返回空串表示合法，否则返回给用户看的原因。 */
 function workspaceProblem(raw: string) {
   const value = raw.trim();
-  if (!value) return "必填绝对路径（以 / 开头）";
+  // 留空表示「不额外绑定工作区」，由后端用默认工作区（现役后端不接受该字段）。
+  if (!value) return "";
   if (!value.startsWith("/")) return "须为以 / 开头的本机绝对路径";
   if (value.includes("\u0000")) return "路径含非法字符";
   return "";
@@ -36,7 +37,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
   current: Conversation;
   onSelect: (session: Conversation) => void;
   onCreated: (session: Conversation) => void;
-  /** Agent 版本库记录（canonical 优先）；读不到时留空，仅用配置预设。 */
+  /** Agent 版本库记录（canonical 优先）；成员只能来自这里。 */
   libraryVersions?: AgentVersion[];
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -117,7 +118,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
           <div className="space-y-1 text-xs">
             <label className="block space-y-1">
               <span>工作区</span>
-              <Input required value={workspace} placeholder="/Users/you/Documents/TeamHarness"
+              <Input value={workspace} placeholder="/Users/you/Documents/TeamHarness"
                 autoComplete="off" spellCheck={false} aria-invalid={workspaceIssue ? true : undefined}
                 aria-describedby="create-conversation-workspace-hint"
                 onChange={(event) => setWorkspace(event.target.value)} />
@@ -130,7 +131,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
             )}
           </div>
           <fieldset className="space-y-1.5">
-            <legend className="mb-1.5 text-xs">Agent 预设（至少一名）</legend>
+            <legend className="mb-1.5 text-xs">Agent（来自 Agents 管理库，至少一名）</legend>
             {catalog?.presets.map((preset) => (
               <label key={preset.id}
                 className="flex cursor-pointer items-start gap-2 border border-border px-2.5 py-2 text-xs">

@@ -8,9 +8,17 @@ import {newTaskFingerprint, validateRequestId} from './new-task-command.mjs';
 
 const commandRequest = Symbol('command request');
 
+/** 读 query 里的正整数（GET 过滤用）；缺省或非法时回落。 */
+function queryNumber(query, name, fallback) {
+  const raw = query?.get(name);
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
 export class Application {
   constructor(store, settings, {transport, maxConcurrency = 2, profiles, activeProfile, defaultProfile,
-    participants = ['A', 'B', 'C'], settingsForAgent, kernel} = {}) {
+    participants = [], settingsForAgent, kernel} = {}) {
     this.store = store;
     this.profiles = Object.fromEntries(Object.entries(profiles || {default: settings})
       .map(([name, value]) => [name, config(value)]));
@@ -22,10 +30,11 @@ export class Application {
     this.runtime = new Runtime(store, {kernel});
     this.tasks = new Tasks(store);
     this.teams = new Teams(store, this.tasks);
+    ensure(Number.isInteger(maxConcurrency) && maxConcurrency > 0 && maxConcurrency <= 8, 'config', '并发须为1–8');
     this.ledger = new Ledger(store, {participants});
     this.teamService = new TeamService({store, ledger: this.ledger, runtime: this.runtime,
-      settingsOf: () => this.settings, settingsForAgent, participants, transport, kernelInjected: Boolean(kernel)});
-    ensure(Number.isInteger(maxConcurrency) && maxConcurrency > 0 && maxConcurrency <= 8, 'config', '并发须为1–8');
+      settingsOf: () => this.settings, settingsForAgent, participants, maxConcurrency,
+      transport, kernelInjected: Boolean(kernel)});
     this.maxConcurrency = maxConcurrency;
   }
   get participants() {
@@ -116,7 +125,8 @@ export class Application {
       const chatRoute = method === 'POST' && /^api\/v2\/(?:conversations\/[^/]+\/)?chat(?:\/|$)/
         .test(route.split('/').filter(Boolean).join('/'));
       if (chatRoute && requestId !== undefined) validateRequestId(requestId);
-      const safeBody = redactValue(body);
+      // 入站不脱敏：只对出口（响应/错误/日志）脱敏，避免把用户正文里的 sk-/Bearer 字样误改成 [REDACTED]。
+      const safeBody = body;
       if (chatRoute && requestId !== undefined && typeof body.text === 'string') {
         safeBody[commandRequest] = {requestId, fingerprint: newTaskFingerprint(body.text, body.run !== false)};
       }
@@ -148,7 +158,6 @@ export class Application {
       if (method === 'POST' && action === 'discuss') {
         ensure(this.runtime.active.size < this.maxConcurrency, 'capacity', '讨论同样受明示并发上限约束');
         const task = this.tasks.get(id);
-        ensure(this.runtime.active.size < this.maxConcurrency, 'capacity', '已达并发上限');
         ensure(typeof body.actor === 'string' && body.actor && typeof body.peer === 'string' &&
           body.peer && body.actor !== body.peer, 'self_review', '须为两个不同Agent的临时角色');
         if (task.teamId) ensure(this.teams.get(task.teamId).participants.includes(body.actor) &&
@@ -264,14 +273,21 @@ export class Application {
         cursor: body.cursor === undefined ? null : body.cursor});
     }
     if (resource === 'tasks') {
-      if (method === 'GET') return id ? this.ledger.getTask(id) : this.ledger.listTasks();
+      if (method === 'GET') {
+        return id ? this.ledger.getTask(id)
+          : this.ledger.listTasks({status: query?.get('status') || undefined,
+            limit: queryNumber(query, 'limit', 200)});
+      }
       if (method === 'PATCH' && id) return this.ledger.updateTask(id, body);
     }
     if (resource === 'events') {
       if (method === 'GET') {
+        // GET 的过滤只能来自 query（body 在 GET 里通常为空）。
         return id ? this.ledger.getEvent(id) : this.ledger.listEvents({
-          taskId: body.task_id, kind: body.kind, status: body.status,
-          parentEventId: body.parent_event_id});
+          taskId: query?.get('task_id') ?? undefined, kind: query?.get('kind') ?? undefined,
+          status: query?.get('status') ?? undefined,
+          parentEventId: query?.get('parent_event_id') ?? undefined,
+          limit: queryNumber(query, 'limit', 200)});
       }
       if (method === 'POST' && !id) {
         return this.ledger.createEvent({kind: body.kind || 'item',
@@ -282,7 +298,7 @@ export class Application {
       if (method === 'PATCH' && id) return this.ledger.updateEvent(id, body);
     }
     if (resource === 'messages' && method === 'GET') {
-      return id ? this.ledger.getMessage(id) : this.ledger.listMessages({limit: body.limit || 200});
+      return id ? this.ledger.getMessage(id) : this.ledger.listMessages({limit: queryNumber(query, 'limit', 200)});
     }
     ensure(false, 'not_found', 'V2 API路径不存在');
   }

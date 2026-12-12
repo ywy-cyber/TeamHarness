@@ -31,16 +31,14 @@ pub fn record(config: &Path, online_presets: Option<&Value>, library: &BTreeSet<
     if !(1..=80).contains(&title.encode_utf16().count()) {
         return Err(("conversation", "会话名称须为 1–80 个字符".into()));
     }
-    let presets = online_presets.map_or_else(|| config_presets(config), |value| Ok(value.clone()))?;
-    let available = presets.as_array().ok_or_else(bad_body)?;
-    let invalid_agent = || ("agent", "至少选择一个已配置的 Agent 预设，且不得重复".into());
+    let _presets = online_presets.map_or_else(|| config_presets(config), |value| Ok(value.clone()))?;
+    let invalid_agent = || ("agent", "会话成员只能从 Agents 管理里已建的 Agent 中选择，且不得重复".into());
     let agents = body["agents"].as_array().filter(|agents| !agents.is_empty()).ok_or_else(invalid_agent)?;
     let mut selected = BTreeSet::new();
     for agent in agents {
         let name = agent.as_str().ok_or_else(invalid_agent)?;
-        // 成员来源：config 预设，或根库 Agent 库里已存在的 Agent id（库内 Agent 可直接建会话）。
-        if !selected.insert(name) || (!available.iter().any(|preset| preset["id"] == name)
-            && !library.contains(name)) {
+        // 成员来源：只认 Agent 库；config 预设不再放行（与 Node 现役约束一致）。
+        if !selected.insert(name) || !library.contains(name) {
             return Err(invalid_agent());
         }
     }

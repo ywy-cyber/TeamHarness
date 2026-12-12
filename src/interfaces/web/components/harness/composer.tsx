@@ -51,7 +51,7 @@ export function Composer({
   const mentionStart = mention ? caret - mention[1].length - 1 : caret;
   const mentionEnd = caret + (text.slice(caret).match(/^[A-Za-z0-9_\-\u4e00-\u9fa5]*/)?.[0].length ?? 0);
   const adding = /^\/add_agent\s/i.test(prefix);
-  // 预设在前、库内 id 在后（字母序），合并去重后再排除已在会话里的成员。
+  // Agent 候选合并去重后再排除已在会话里的成员；库外名字提交时会被后端拒绝。
   const candidates = adding
     ? mergeAgentIds(presets, libraryAgents).filter((agent) => !participants.includes(agent))
     : prefix.startsWith("/") ? participants : ["all", ...participants.filter((agent) => agent.toLowerCase() !== "all")];

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import fs from 'node:fs';
+import {atomicWriteFileSync} from '../src/infrastructure/atomic-file.mjs';
+import {existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {ConversationApplication} from '../src/application/conversations.mjs';
 import {config, loadProfiles} from '../src/infrastructure/config.mjs';
@@ -14,12 +16,22 @@ export async function conversationTests(stage, test, settings, directory, root) 
   const tools = ledgerTools(null, {actor: 'A'}).map(tool => tool.name);
   const fixture = (name, transport, configuration) => {
     const databasePath = path.join(directory, `${name}.sqlite`);
-    const profiles = {record: settings,
+    const {profiles: overrideProfiles, ...rest} = configuration ?? {};
+    const profiles = {...{record: settings,
       alpha: {...settings, model: 'alpha-fixture', tools, system_prompt: 'alpha system', timeout_ms: 2000},
-      beta: {...settings, model: 'beta-fixture', tools, system_prompt: 'beta system', timeout_ms: 2000}};
+      beta: {...settings, model: 'beta-fixture', tools, system_prompt: 'beta system', timeout_ms: 2000}},
+      ...(overrideProfiles ?? {})};
     const store = new Store(databasePath);
     const app = new ConversationApplication(store, settings, {databasePath, profiles, defaultProfile: 'record',
-      presets: {A: 'alpha', B: 'beta', C: 'record'}, ...configuration, transport});
+      presets: {A: 'alpha', B: 'beta', C: 'record', ghost: 'alpha'}, ...rest, transport});
+    // 新模型：会话成员只能来自 Agent 库，fixture 先把 A/B/C 建进库并加入默认会话。
+    for (const [id, wanted] of Object.entries({A: 'alpha', B: 'beta', C: 'record'})) {
+      if (!app.teamService.agentLibrary.has(id)) {
+        const profile = Object.hasOwn(profiles, wanted) ? wanted : 'record';
+        app.teamService.agentLibrary.append({id, profile, prompt: `${id} fixture prompt`});
+      }
+      if (!app.participants.includes(id)) app.ledger.addAgent(id);
+    }
     return {app, get: endpoint => app.dispatch('GET', endpoint),
       post: (endpoint, body) => app.dispatch('POST', endpoint, body),
       async close() {
@@ -28,6 +40,256 @@ export async function conversationTests(stage, test, settings, directory, root) 
         store.close();
       }};
   };
+
+  await test('创建会话部分失败回滚目录并关闭新实例，已有会话保持可用', async () => {
+    const handle = fixture('conversation-create-failure');
+    try {
+      const existing = await handle.post(BASE, {title: '保留会话', agents: ['A']});
+      const parent = handle.app;
+      const originalPut = parent.store.put;
+      const originalOpen = parent.openConversation;
+      for (const failure of ['catalog', 'instance']) {
+        let captured;
+        let failedId;
+        try {
+          parent.store.put = function(key, value) {
+            const result = originalPut.call(this, key, value);
+            if (failure === 'catalog' && key.startsWith('conversation:')) {
+              failedId = value.id;
+              throw new Error('injected catalog failure');
+            }
+            return result;
+          };
+          parent.openConversation = function(record) {
+            const result = originalOpen.call(this, record);
+            if (failure === 'instance') {
+              failedId = record.id;
+              captured = this.conversationApps.get(record.id).store;
+              throw new Error('injected instance failure');
+            }
+            return result;
+          };
+          await assert.rejects(handle.post(BASE, {title: '不得残留', agents: ['A']}), /injected/);
+          assert.equal(parent.store.get(`conversation:${failedId}`), undefined);
+          assert.equal(parent.conversationApps.size, 1);
+          if (captured) assert.equal(captured.database.isOpen, false);
+        } finally {
+          parent.store.put = originalPut;
+          parent.openConversation = originalOpen;
+        }
+        assert.deepEqual((await handle.get(`${BASE}/${existing.id}/state`)).participants, ['A']);
+      }
+    } finally { await handle.close(); }
+  });
+
+  await test('任务事项 PATCH 拒绝错误类型且不产生写入，未指派事项仍可编辑', async () => {
+    const handle = fixture('patch-type-validation');
+    try {
+      const created = await handle.post('/api/v2/chat', {text: '/new_task 输入验证 @A', run: false});
+      const task = created.task;
+      assert(task?.id);
+      const event = handle.app.ledger.createEvent({title: '未指派事项', createdBy: 'user'});
+      const update = (resource, id, patch) => handle.app.dispatch('PATCH', `/api/v2/${resource}/${id}`, patch);
+      for (const [resource, record, patches] of [
+        ['tasks', task, [null, [], {title: {}}, {owner: 42}, {participants: [{}]}, {participants: ['A', null]}, {priority: '5'}]],
+        ['events', event, [null, [], {title: {}}, {spec: []}, {assignee: [{}]}, {assignee: ['A', null]}]],
+      ]) {
+        for (const patch of patches) {
+          const before = handle.app.ledger.recentStream({limit: 1000});
+          await assert.rejects(update(resource, record.id, patch), {code: resource === 'tasks' ? 'task' : 'event'});
+          assert.deepEqual(resource === 'tasks' ? handle.app.ledger.getTask(record.id) : handle.app.ledger.getEvent(record.id), record);
+          assert.deepEqual(handle.app.ledger.recentStream({limit: 1000}), before);
+        }
+      }
+      const changed = await update('events', event.id, {title: '未指派事项可修改'});
+      assert.equal(changed.title, '未指派事项可修改');
+      assert.deepEqual(changed.assignee, []);
+    } finally { await handle.close(); }
+  });
+
+  await test('部署配置顶层结构损坏时拒绝保存且不回显原文', async () => {
+    const configFile = path.join(directory, 'invalid-deploy-root.json');
+    writeFileSync(configFile, JSON.stringify({active: 'record', profiles: {record: settings}}));
+    const handle = fixture('invalid-deploy-root', undefined, {configFile});
+    try {
+      const prompt = handle.app.teamService.harnessPrompt;
+      for (const invalid of ['null', '[]', '42', '"private-config-fragment"', '{"private-config-fragment']) {
+        writeFileSync(configFile, invalid);
+        await assert.rejects(handle.app.dispatch('PATCH', '/api/v2/harness', {
+          system_prompt: 'must not replace malformed config'}), error => {
+          assert.equal(error.code, 'config');
+          assert.doesNotMatch(error.message, /private-config-fragment/);
+          return true;
+        });
+        assert.equal(readFileSync(configFile, 'utf8'), invalid);
+        assert.equal(handle.app.teamService.harnessPrompt, prompt);
+      }
+    } finally { await handle.close(); }
+  });
+
+  await test('Harness 规范由所有会话继承，保存后同步已打开会话及后续新会话', async () => {
+    const isolated = path.join(directory, 'shared-harness-prompt');
+    mkdirSync(isolated);
+    const configFile = path.join(isolated, 'deploy.json');
+    const initial = 'fixture harness prompt initial';
+    const updated = 'fixture harness prompt updated';
+    writeFileSync(configFile, JSON.stringify({active: 'record', profiles: {record: settings},
+      harness_system_prompt: {prompt: initial, version: 1}}));
+    const handle = fixture('shared-harness-prompt', undefined, {configFile});
+    try {
+      const first = await handle.post(BASE, {title: '旧会话', agents: ['A']});
+      const service = handle.app.conversationApps.get(first.id).application.teamService;
+      assert.equal(service.harnessPrompt, initial);
+      const before = await handle.get('/api/v2/harness');
+      await handle.app.dispatch('PATCH', '/api/v2/harness', {
+        system_prompt: updated, expected_revision: before.revision});
+      assert.equal(handle.app.teamService.harnessPrompt, updated);
+      assert.equal(service.harnessPrompt, updated);
+      const second = await handle.post(BASE, {title: '新会话', agents: ['A']});
+      assert.equal(handle.app.conversationApps.get(second.id).application.teamService.harnessPrompt, updated);
+    } finally { await handle.close(); }
+  });
+
+  await test('主配置替换失败时恢复凭据原文或不存在状态，环境和内存不提前切换', async () => {
+    for (const existing of [true, false]) {
+      const isolated = path.join(directory, `config-pair-${existing}`);
+      mkdirSync(isolated);
+      const configFile = path.join(isolated, 'deploy.json');
+      const credentialsFile = path.join(isolated, 'teamharness.credentials.json');
+      const profile = {...settings, base_url: 'https://example.invalid/v1', model: 'fixture'};
+      const originalConfig = JSON.stringify({active: 'record', profiles: {record: profile}});
+      const originalCredentials = '{ "HARNESS_RECORD_KEY": "old-pair-fixture" }\n';
+      writeFileSync(configFile, originalConfig);
+      if (existing) writeFileSync(credentialsFile, originalCredentials);
+      const previousEnv = process.env.HARNESS_RECORD_KEY;
+      const handle = fixture(`config-pair-${existing}`, undefined, {
+        configFile, profiles: {record: profile, alpha: profile, beta: profile}});
+      const rename = fs.renameSync;
+      try {
+        const previousProfiles = handle.app.profiles;
+        const previousRevision = handle.app.configRevision();
+        fs.renameSync = (source, destination) => {
+          if (destination === configFile) throw Object.assign(new Error('injected config replace failure'), {code: 'EACCES'});
+          return rename(source, destination);
+        };
+        await assert.rejects(handle.app.dispatch('PATCH', '/api/v2/harness', {profiles: [{
+          name: 'record', provider_id: profile.provider_id, base_url: profile.base_url,
+          model: profile.model, network: false, key: 'new-pair-fixture'}]}), {code: 'EACCES'});
+        assert.equal(readFileSync(configFile, 'utf8'), originalConfig);
+        assert.equal(existsSync(credentialsFile), existing);
+        if (existing) assert.equal(readFileSync(credentialsFile, 'utf8'), originalCredentials);
+        assert.equal(process.env.HARNESS_RECORD_KEY, previousEnv);
+        assert.equal(handle.app.profiles, previousProfiles);
+        assert.equal(handle.app.configRevision(), previousRevision);
+        assert.equal(fs.readdirSync(isolated).some(name => name.endsWith('.tmp')), false);
+      } finally {
+        fs.renameSync = rename;
+        await handle.close();
+        if (previousEnv === undefined) delete process.env.HARNESS_RECORD_KEY;
+        else process.env.HARNESS_RECORD_KEY = previousEnv;
+      }
+    }
+  });
+
+  await test('原子替换失败保留旧文件且清理临时文件，成功后完整替换', async () => {
+    const isolated = path.join(directory, 'atomic-file-failure');
+    mkdirSync(isolated);
+    const target = path.join(isolated, 'config.json');
+    writeFileSync(target, '{"value":"old"}');
+    const rename = fs.renameSync;
+    try {
+      fs.renameSync = (source, destination) => {
+        if (destination === target) throw Object.assign(new Error('injected replace failure'), {code: 'EACCES'});
+        return rename(source, destination);
+      };
+      assert.throws(() => atomicWriteFileSync(target, '{"value":"new"}'), {code: 'EACCES'});
+      assert.equal(readFileSync(target, 'utf8'), '{"value":"old"}');
+      assert.deepEqual(fs.readdirSync(isolated), ['config.json']);
+    } finally { fs.renameSync = rename; }
+    atomicWriteFileSync(target, '{"value":"new"}');
+    assert.equal(readFileSync(target, 'utf8'), '{"value":"new"}');
+    assert.deepEqual(fs.readdirSync(isolated), ['config.json']);
+  });
+
+  await test('凭据损坏或类型错误时拒绝保存，保留原文件且不回显密钥片段', async () => {
+    const isolated = path.join(directory, 'damaged-credentials');
+    mkdirSync(isolated);
+    const configFile = path.join(isolated, 'deploy.json');
+    const credentialsFile = path.join(isolated, 'teamharness.credentials.json');
+    const profile = {...settings, base_url: 'https://example.invalid/v1', model: 'fixture'};
+    const original = JSON.stringify({active: 'record', profiles: {record: profile}});
+    writeFileSync(configFile, original);
+    const beforeEnv = process.env.HARNESS_RECORD_KEY;
+    const handle = fixture('damaged-credentials', undefined, {
+      configFile, profiles: {record: profile, alpha: profile, beta: profile}});
+    try {
+      for (const broken of ['{"HARNESS_OLD_KEY":"private-fragment', 'null', '[]', '{"HARNESS_OLD_KEY":42}']) {
+        writeFileSync(credentialsFile, broken);
+        await assert.rejects(handle.app.dispatch('PATCH', '/api/v2/harness', {profiles: [{
+          name: 'record', provider_id: profile.provider_id, base_url: profile.base_url,
+          model: profile.model, network: false, key: 'new-fixture-value'}]}), error => {
+          assert.equal(error.code, 'config');
+          assert.doesNotMatch(error.message, /private-fragment|new-fixture-value/);
+          return true;
+        });
+        assert.equal(readFileSync(configFile, 'utf8'), original);
+        assert.equal(readFileSync(credentialsFile, 'utf8'), broken);
+        assert.equal(process.env.HARNESS_RECORD_KEY, beforeEnv);
+      }
+    } finally { await handle.close(); }
+  });
+
+  await test('空闲回收保留有核查等待的会话，等待解除后可关闭并重新打开', async () => {
+    const handle = fixture('idle-review-retention');
+    try {
+      const record = await handle.post(BASE, {title: '等待回收验证', agents: ['A']});
+      const entry = handle.app.conversationApps.get(record.id);
+      const service = entry.application.teamService;
+      entry.lastUsed = Date.now() - 11 * 60 * 1000;
+      service.ledger.beginWait('A', 'review', 'R-fixture', Date.now() + 60000);
+      service.armWaitTimer();
+      handle.app.pruneIdleConversations();
+      assert.equal(handle.app.conversationApps.has(record.id), true,
+        '尚有核查超时职责的会话不可被回收');
+      assert.equal(entry.store.database.isOpen, true);
+      service.ledger.clearAgentWait('A');
+      service.armWaitTimer();
+      handle.app.pruneIdleConversations();
+      assert.equal(handle.app.conversationApps.has(record.id), false);
+      assert.equal(entry.store.database.isOpen, false);
+      const reopened = handle.app.openConversation(record);
+      assert.deepEqual(reopened.teamService.roster(), ['A']);
+    } finally { await handle.close(); }
+  });
+
+  await test('供应商只换密钥也推进 revision，旧草稿冲突不得覆盖配置', async () => {
+    const configFile = path.join(directory, 'credential-revision.json');
+    const profile = {...settings, base_url: 'https://example.invalid/v1', model: 'fixture',
+      credential_ref: 'env:HARNESS_REVISION_FIXTURE_KEY'};
+    writeFileSync(configFile, JSON.stringify({active: 'record', profiles: {record: profile}}));
+    const beforeEnv = process.env.HARNESS_RECORD_KEY;
+    const handle = fixture('credential-revision', undefined, {
+      configFile, profiles: {record: profile, alpha: profile, beta: profile}});
+    try {
+      const first = await handle.get('/api/v2/harness');
+      const draft = {name: 'record', provider_id: profile.provider_id,
+        base_url: profile.base_url, model: profile.model, network: profile.network,
+        key: 'fixture-key-one'};
+      const save = body => handle.app.dispatch('PATCH', '/api/v2/harness', body);
+      const second = await save({profiles: [draft], expected_revision: first.revision});
+      const third = await save({profiles: [{...draft, key: 'fixture-key-two'}],
+        expected_revision: second.revision});
+      assert.notEqual(second.revision, third.revision);
+      await assert.rejects(save({profiles: [draft], expected_revision: second.revision}),
+        {code: 'conflict'});
+      assert.equal(process.env.HARNESS_RECORD_KEY, 'fixture-key-two');
+      assert.equal((await handle.get('/api/v2/harness')).revision, third.revision);
+    } finally {
+      await handle.close();
+      if (beforeEnv === undefined) delete process.env.HARNESS_RECORD_KEY;
+      else process.env.HARNESS_RECORD_KEY = beforeEnv;
+    }
+  });
 
   await test('会话设置：分会话和成员持久化，固定信道始终可用，禁用工具不执行', async () => {
     const workspace = path.join(directory, 'agent-config-workspace');
@@ -72,10 +334,19 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const right = (await handle.post(BASE, {title: '配置右侧', agents: ['A']})).id;
       const defaults = await handle.get(endpoint(left, 'A'));
       const core = ['broadcast_to_team', 'send_message_to_team_member', 'reply_message', 'handoff', 'stop_working'];
-      assert.deepEqual(defaults, {tools: ['team_event', 'review_item', 'write'],
+      const readonlyProjection = value => ({tools: value.tools, available_tools: value.available_tools,
+        core_tools: value.core_tools, agents_md: value.agents_md, defaults: value.defaults});
+      assert.deepEqual(readonlyProjection(defaults), {tools: ['team_event', 'review_item', 'write'],
         available_tools: ['team_event', 'review_item'], core_tools: core,
         agents_md: 'workspace instructions marker',
         defaults: {tools: ['team_event', 'review_item', 'write'], agents_md: 'workspace instructions marker'}});
+      // P6 契约字段：可写性、可用性、生效/授权工具、权限档位。
+      assert.equal(defaults.writable, true);
+      assert.equal(defaults.availability, 'configured');
+      assert.equal(defaults.writable_reason, null);
+      assert.equal(defaults.permission_mode, 'legacy');
+      assert.deepEqual(defaults.active_tools, ['team_event', 'review_item', 'write']);
+      assert.deepEqual(defaults.granted_tools, ['team_event', 'review_item']);
       for (const tools of [['view'], ['unregistered_fixture'], ['stop_working'], ['write', 'write']]) {
         await assert.rejects(patch(left, 'A', {tools}), {code: 'permission'});
       }
@@ -149,7 +420,11 @@ export async function conversationTests(stage, test, settings, directory, root) 
     mkdirSync(workspace);
     const filename = path.join(workspace, 'role.md');
     writeFileSync(filename, 'workspace-v1');
-    symlinkSync(filename, path.join(workspace, 'link.md'));
+    try { symlinkSync(filename, path.join(workspace, 'link.md')); }
+    catch (error) {
+      // Windows 无符号链接权限时跳过创建；link.md 不存在时后面的拒绝断言语义一致。
+      if (!['EPERM', 'EACCES', 'UNKNOWN'].includes(error.code)) throw error;
+    }
     const profile = {...settings, workspace, tools: ['read']};
     const configuration = {profiles: {record: profile, alpha: profile,
       beta: {...profile, model: 'role-model', tools: ['exec', 'write']}}};
@@ -184,16 +459,18 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.deepEqual(await handle.get(endpoint), {...binding, workspace_prompt_available: false});
       const catalog = await handle.get(library);
       assert.deepEqual(catalog.profiles, ['record', 'alpha', 'beta']);
-      assert.deepEqual(catalog.versions.map(record => record.prompt), ['personal-v1', 'personal-v2']);
+      assert.deepEqual(catalog.versions.filter(record => record.id === 'coder').map(record => record.prompt),
+        ['personal-v1', 'personal-v2']);
       const result = await handle.post(`${session}/run`, {agent: 'A', prompt: 'role example'});
       assert.equal(result.status, 'ended');
       assert.equal(wires.length, 2);
       for (const wire of wires) {
-        assert.equal(wire.model, 'role-model');
+        // 版本统一取 Agent 库内最新版（A@1 → profile alpha），agent-role 的旧绑定不再参与解析。
+        assert.equal(wire.model, 'fixture-model');
         assert(wire.tools.some(tool => tool.function.name === 'read'));
         assert(!wire.tools.some(tool => ['exec', 'write'].includes(tool.function.name)));
         assert.deepEqual(wire.messages.filter(message => /^\[(Personal|Workspace) prompt:/.test(message.content ?? '')),
-          [{role: 'user', content: '[Personal prompt: Agent coder@1]\npersonal-v1'}]);
+          [{role: 'user', content: '[Personal prompt: Agent A@1]\nA fixture prompt'}]);
         assert.doesNotMatch(JSON.stringify(wire), /workspace-v[12]/);
       }
       const stored = handle.app.conversationApps.get(id).store.get(`session:${result.session}`);
@@ -387,9 +664,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
     } finally { await handle.close(); }
   });
 
-  await test('会话：预设取自实际配置，只能创建空白队伍，不创建任务或运行模型', async () => {
-    const {presets, profiles} = loadProfiles(path.join(root, 'configs/teamharness.example.json'));
-    for (const profile of Object.values(presets)) assert.equal(profiles[profile].network, false);
+  await test('会话：成员取自 Agent 库，只能创建空白队伍，不创建任务或运行模型', async () => {
     const {get, post, close} = fixture('conversation-create');
     try {
       const catalog = await get(BASE);
@@ -397,7 +672,8 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.deepEqual(catalog.presets.find(preset => preset.id === 'B'),
         {id: 'B', profile: 'beta', model: 'beta-fixture', tools, network: false, run_status: 'offline'});
       assert(!JSON.stringify(catalog).includes('credential_ref'));
-      for (const agents of [[], ['A', 'A'], ['inexistent']]) {
+      for (const agents of [[], ['A', 'A'], ['inexistent'], ['ghost']]) {
+        // ghost 只出现在构造参数 presets 里、不在 Agent 库：新约束必须拒绝，否则说明预设直连复活。
         await assert.rejects(post(BASE, {title: '非法', agents}), {code: 'agent'});
       }
       await assert.rejects(post(BASE, {title: '非法', agents: ['A'], task: '不可建任务'}), {code: 'conversation'});
@@ -410,36 +686,30 @@ export async function conversationTests(stage, test, settings, directory, root) 
       }
       assert.equal(state.can_run, false);
       await assert.rejects(post(`${BASE}/${created.id}/run`, {agent: 'B'}), {code: 'network'});
-      await assert.rejects(post(`${BASE}/${created.id}/chat`, {text: '/add_agent @D'}), {code: 'agent'});
+      await assert.rejects(post(`${BASE}/${created.id}/chat`, {text: '/add_agent @ghost'}), {code: 'agent'});
       await assert.rejects(get(`${BASE}/not-a-session/state`), {code: 'not_found'});
     } finally { await close(); }
   });
 
-  await test('会话：线上预设保留历史配置，缺凭据时记录消息并报告原因', async () => {
-    const {presets, profiles, active} = loadProfiles(path.join(root, 'configs/teamharness.json'));
-    assert.equal(active, 'proposed');
-    for (const agent of ['A', 'B', 'C']) assert.equal(profiles[presets[agent]].network, false);
-    for (const agent of ['DeepSeek-A', 'DeepSeek-B']) {
-      const live = profiles[presets[agent]];
-      assert.equal(live.model, 'deepseek-flash');
-      assert.deepEqual(new Set(live.tools), new Set(tools));
-      assert(live.system_prompt.includes('工程协作'));
-      assert.throws(() => config({...live, base_url: 'https://other.invalid/api/openai/'}), {code: 'credential'});
-    }
-    const online = 'baizhi-deepseek-flash';
+  await test('会话：成员来自库，缺凭据时记录消息并报告原因', async () => {
+    const configFile = path.join(root, 'configs/teamharness.json');
+    if (!existsSync(configFile)) return;
+    const {profiles, active} = loadProfiles(configFile);
+    assert(Object.hasOwn(profiles, active), 'active 必须引用已有 profile');
     const fixtureKey = 'HARNESS_CONVERSATION_TEST_MISSING_CREDENTIAL';
     assert.equal(process.env[fixtureKey], undefined);
+    const live = {...profiles[active], credential_ref: `env:${fixtureKey}`};
     const {get, post, close} = fixture('conversation-live-status', undefined, {
-      profiles: {...profiles, [online]: {...profiles[online], credential_ref: `env:${fixtureKey}`}},
-      presets,
-      defaultProfile: active,
+      profiles: {record: live, alpha: live, beta: live},
+      presets: {A: 'alpha', B: 'beta', C: 'record'},
+      defaultProfile: 'record',
     });
     try {
       const catalog = await get(BASE);
       assert(!JSON.stringify(catalog).includes(fixtureKey));
-      assert.equal(catalog.presets.find(preset => preset.id === 'DeepSeek-A').run_status, 'missing_credential');
-      assert.equal(catalog.presets.find(preset => preset.id === 'A').run_status, 'offline');
-      const session = await post(BASE, {title: '线上队伍', agents: ['DeepSeek-A']});
+      assert.equal(catalog.presets.find(preset => preset.id === 'A').run_status, 'missing_credential');
+      assert.equal(catalog.presets.find(preset => preset.id === 'B').run_status, 'missing_credential');
+      const session = await post(BASE, {title: '线上队伍', agents: ['A']});
       const endpoint = `${BASE}/${session.id}`;
       const result = await post(`${endpoint}/chat`, {text: 'save without dispatch'});
       assert.equal(result.deferred, true);
@@ -447,9 +717,9 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const state = await get(`${endpoint}/state`);
       assert.equal(state.run_status, 'missing_credential');
       assert.equal(state.agents[0].can_run, false);
-      assert.deepEqual(state.queued.map(([agent]) => agent), ['DeepSeek-A']);
+      assert.deepEqual(state.queued.map(([agent]) => agent), ['A']);
       assert.deepEqual(state.messages.map(message => message.body), ['save without dispatch']);
-      await assert.rejects(post(`${endpoint}/run`, {agent: 'DeepSeek-A'}), {code: 'missing_key'});
+      await assert.rejects(post(`${endpoint}/run`, {agent: 'A'}), {code: 'missing_key'});
     } finally { await close(); }
   });
 

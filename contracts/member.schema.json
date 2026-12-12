@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teamharness.local/contracts/member.schema.json",
+  "title": "MemberRole",
+  "description": "会话成员的绑定与设置投影。资格判定见领域层 membership；本契约只描述形状。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["workspace_prompt", "workspace_prompt_available"],
+  "properties": {
+    "agent_ref": { "anyOf": [{ "$ref": "#/$defs/ref" }, { "type": "null" }] },
+    "workspace_prompt": { "type": ["string", "null"] },
+    "workspace_prompt_available": { "type": "boolean" }
+  },
+  "$defs": {
+    "ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools", "available_tools", "core_tools"],
+      "properties": {
+        "tools": { "type": "array", "items": { "type": "string" } },
+        "available_tools": { "type": "array", "items": { "type": "string" } },
+        "core_tools": { "type": "array", "items": { "type": "string" } },
+        "unsupported_tools": { "type": "array", "items": { "type": "string" } },
+        "restricted_tools": { "type": "array", "items": { "type": "string" } },
+        "availability": { "enum": ["configured", "offline"] },
+        "writable": { "type": "boolean" },
+        "writable_reason": { "type": ["string", "null"] },
+        "writable_message": { "type": ["string", "null"] },
+        "active_tools": { "type": "array", "items": { "type": "string" } },
+        "granted_tools": { "type": "array", "items": { "type": "string" } },
+        "permission_mode": { "type": "string" },
+        "agents_md": { "type": ["string", "null"] }
+      }
+    },
+    "configFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent"],
+      "properties": {
+        "agent": { "type": "string" },
+        "filename": { "type": ["string", "null"] },
+        "available": { "type": "boolean" },
+        "chars": { "type": "integer" },
+        "reason": { "type": ["string", "null"] },
+        "message": { "type": ["string", "null"] }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session": { "type": "string" },
+        "source": { "type": "string" },
+        "agents": { "type": "array", "items": { "type": "string" } },
+        "roster": { "type": "array", "items": { "type": "string" } },
+        "consistent": { "type": "boolean" },
+        "workspace_prompt": { "type": ["object", "null"] },
+        "workspace_prompt_text": { "type": ["object", "null"] },
+        "workspace_prompt_errors": { "type": ["object", "null"] },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/configFile" } },
+        "workspace": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

@@ -221,22 +221,46 @@ export class Ledger {
       created_at: Number(row.created_at), closed_at: row.closed_at ? Number(row.closed_at) : null};
   }
 
-  listTasks({status} = {}) {
-    const rows = status ? this.db.prepare('SELECT * FROM ledger_task WHERE status=? ORDER BY created_at DESC').all(status)
-      : this.db.prepare('SELECT * FROM ledger_task ORDER BY created_at DESC').all();
+  listTasks({status, limit = 200} = {}) {
+    ensure(Number.isInteger(limit) && limit > 0 && limit <= 1000, 'config', 'limit 须为 1–1000');
+    const rows = status
+      ? this.db.prepare('SELECT * FROM ledger_task WHERE status=? ORDER BY created_at DESC LIMIT ?').all(status, limit)
+      : this.db.prepare('SELECT * FROM ledger_task ORDER BY created_at DESC LIMIT ?').all(limit);
     return rows.map(row => ({...row, participants: parse(row.participants, [])}));
   }
 
   updateTask(id, patch = {}) {
     const allowed = new Set(['title', 'goal', 'acceptance', 'owner', 'participants', 'priority']);
+    ensure(patch && typeof patch === 'object' && !Array.isArray(patch), 'task', '任务更新须为对象');
     ensure(Object.keys(patch).every(key => allowed.has(key)), 'task', '任务更新字段不合法');
+    for (const field of ['title', 'goal', 'acceptance', 'owner']) {
+      ensure(patch[field] === undefined || typeof patch[field] === 'string', 'task', `${field} 须为字符串`);
+    }
+    ensure(patch.participants === undefined || (Array.isArray(patch.participants) &&
+      patch.participants.every(member => typeof member === 'string' && member.trim())),
+    'task', 'participants 须为非空成员名数组');
+    ensure(patch.priority === undefined || (Number.isInteger(patch.priority) && patch.priority >= 0 &&
+      patch.priority <= 9), 'task', '优先级须为0–9的整数');
     return this.store.transaction(() => {
       const task = this.getTask(id);
       ensure(task, 'not_found', `任务不存在: ${id}`);
       ensure(task.status === 'active', 'task', '已结束任务不可更新');
       const next = {...task};
-      for (const field of allowed) if (patch[field] !== undefined) {
-        next[field] = field === 'participants' ? patch[field].map(text).filter(Boolean) : text(patch[field]);
+      const required = ['title', 'goal', 'acceptance', 'owner'];
+      // 与 createTask 同一套约束：必填字段不得清空，participants/assignee 必须是数组。
+      for (const field of allowed) {
+        if (patch[field] === undefined) continue;
+        if (field === 'participants') {
+          ensure(Array.isArray(patch[field]), 'task', 'participants 须为数组');
+          next.participants = patch[field].map(text).filter(Boolean);
+          ensure(next.participants.length, 'task', 'participants 不能为空');
+        } else if (required.includes(field)) {
+          const value = text(patch[field]);
+          ensure(value, 'task', `${field} 不能为空`);
+          next[field] = value;
+        } else {
+          next[field] = text(patch[field]);
+        }
       }
       if (typeof patch.priority === 'number') next.priority = patch.priority;
       ensure(Number.isInteger(next.priority) && next.priority >= 0 && next.priority <= 9,
@@ -322,7 +346,8 @@ export class Ledger {
       created_at: Number(row.created_at), closed_at: row.closed_at ? Number(row.closed_at) : null};
   }
 
-  listEvents({taskId, parentEventId, status, kind} = {}) {
+  listEvents({taskId, parentEventId, status, kind, limit = 200} = {}) {
+    ensure(Number.isInteger(limit) && limit > 0 && limit <= 1000, 'config', 'limit 须为 1–1000');
     const filters = [];
     const params = [];
     if (taskId !== undefined) { filters.push('task_id=?'); params.push(taskId); }
@@ -330,20 +355,29 @@ export class Ledger {
     if (status) { filters.push('status=?'); params.push(status); }
     if (kind) { filters.push('kind=?'); params.push(kind); }
     const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
-    return this.db.prepare(`SELECT * FROM ledger_event ${where} ORDER BY created_at DESC`).all(...params)
-      .map(row => ({...row, assignee: parse(row.assignee, [])}));
+    return this.db.prepare(`SELECT * FROM ledger_event ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, limit).map(row => ({...row, assignee: parse(row.assignee, [])}));
   }
 
   updateEvent(id, patch = {}) {
     const allowed = new Set(['title', 'spec', 'assignee']);
+    ensure(patch && typeof patch === 'object' && !Array.isArray(patch), 'event', '事件更新须为对象');
     ensure(Object.keys(patch).every(key => allowed.has(key)), 'event', '事件更新字段不合法');
+    for (const field of ['title', 'spec']) {
+      ensure(patch[field] === undefined || typeof patch[field] === 'string', 'event', `${field} 须为字符串`);
+    }
+    ensure(patch.assignee === undefined || (Array.isArray(patch.assignee) &&
+      patch.assignee.every(member => typeof member === 'string' && member.trim())),
+    'event', 'assignee 须为成员名数组');
     return this.store.transaction(() => {
       const event = this.getEvent(id);
       ensure(event, 'not_found', `事件不存在: ${id}`);
       ensure(!['done', 'rejected'].includes(event.status), 'event', '已结束事件不可更新');
       const title = patch.title === undefined ? event.title : text(patch.title);
       const spec = patch.spec === undefined ? event.spec : text(patch.spec);
+      ensure(patch.assignee === undefined || Array.isArray(patch.assignee), 'event', 'assignee 须为数组');
       const assignee = patch.assignee === undefined ? event.assignee : patch.assignee.map(text).filter(Boolean);
+      // 创建允许暂未指派；更新同样允许空名单，不阻止先编辑后分工。
       ensure(title, 'event', '事件标题不能为空');
       this.db.prepare('UPDATE ledger_event SET title=?,spec=?,assignee=?,revision=? WHERE id=?')
         .run(title, spec, json(assignee), event.revision + 1, id);
@@ -417,14 +451,15 @@ export class Ledger {
       decided_at: row.decided_at ? Number(row.decided_at) : null};
   }
 
-  listReviews({eventId, verdict} = {}) {
+  listReviews({eventId, verdict, limit = 200} = {}) {
     const filters = [];
     const params = [];
     if (eventId) { filters.push('event_id=?'); params.push(eventId); }
     if (verdict) { filters.push('verdict=?'); params.push(verdict); }
+    ensure(Number.isInteger(limit) && limit > 0 && limit <= 1000, 'config', 'limit 须为 1–1000');
     const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
-    return this.db.prepare(`SELECT * FROM ledger_review ${where} ORDER BY created_at DESC`)
-      .all(...params);
+    return this.db.prepare(`SELECT * FROM ledger_review ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, limit);
   }
 
   decideReview(id, {reviewer, passed, evidence}) {
@@ -554,6 +589,24 @@ export class Ledger {
     });
   }
 
+  /** 对账用：把一批不在 Agent 库里的成员停用（不要求保留最后一名），并写 agent_removed 流。 */
+  deactivateAgents(agents, reason = '不在 Agent 库') {
+    const names = (Array.isArray(agents) ? agents : [agents]).map(text).filter(Boolean);
+    if (!names.length) return [];
+    return this.store.transaction(() => names.filter(actor => {
+      const existing = this.db.prepare('SELECT active FROM ledger_roster WHERE team_id=? AND agent=?')
+        .get(this.teamId, actor);
+      if (!existing || existing.active !== 1) return false;
+      this.db.prepare('UPDATE ledger_roster SET active=0 WHERE team_id=? AND agent=?')
+        .run(this.teamId, actor);
+      this.writeStream({kind: 'agent_removed', refId: actor, source: 'harness',
+        summary: `${actor} 已从本会话移除（${reason}）`,
+        indexText: ['agent', actor, 'removed', reason].join('\n'),
+        payload: {agent: actor, reason}});
+      return true;
+    }));
+  }
+
   appendMessage({kind, source, targets = [], taskId = null, eventId = null, replyTo = null,
     points = [], text: body, externalId = null}) {
     ensure(MESSAGE_KIND.has(kind), 'message', '消息类型不合法');
@@ -668,7 +721,8 @@ export class Ledger {
       const label = isSpeech ? `Agent ${row.source} 向用户回复` : `team_broadcast #${row.seq} ${row.source}`;
       const text = isSpeech ? `[speech #${row.seq}] ${label}\n${row.body}` : `[${label}] ${row.body}`;
       return {seq: row.seq, source: row.source, message: {role: 'user', timestamp: row.at,
-        teamBroadcastSeq: row.seq, content: [{type: 'text', text}]}};
+        teamBroadcastSeq: row.seq, streamKind: row.kind, streamSource: row.source,
+        content: [{type: 'text', text}]}};
     });
   }
 
@@ -681,6 +735,7 @@ export class Ledger {
     const unread = this.inbox(agent, {since: inboxCursor, withStreamSeq: true});
     const direct = unread.filter(message => message.stream_seq !== null).map(message => ({
       seq: message.stream_seq, message: {role: 'user', timestamp: message.created_at,
+        streamKind: 'direct', streamSource: message.source,
         content: [{type: 'text', text: this.renderInbox(message)}]}
     }));
     const broadcasts = this.broadcastEntries(agent, broadcastCursor);
@@ -698,23 +753,33 @@ export class Ledger {
     const sharedKinds = ['task_created', 'task_updated', 'task_closed', 'event_created',
       'event_updated', 'event_closed', 'direct_exchange', 'chat', 'user', 'system',
       'handoff', 'agent_waiting', 'agent_added', 'agent_removed', 'review_requested', 'review_result'];
+    // 必须按游标升序取：DESC LIMIT 只取最新 N 条、却把游标推到最新，会把中间未投递的事件永久跳过。
     const rows = this.db.prepare(`SELECT * FROM stream
       WHERE team_id=? AND seq>? AND (source IS NULL OR source!=?)
       AND kind IN (${sharedKinds.map(() => '?').join(',')})
       AND (kind NOT IN ('review_requested','review_result') OR
         CASE kind WHEN 'review_requested' THEN json_extract(payload, '$.review.reviewer')
           ELSE json_extract(payload, '$.review.requester') END = ?)
-      ORDER BY seq DESC LIMIT ?`).all(this.teamId, Number(chatCursor) || 0, agent, ...sharedKinds, agent, chatLimit)
-      .reverse();
+      ORDER BY seq ASC LIMIT ?`).all(this.teamId, Number(chatCursor) || 0, agent, ...sharedKinds, agent, chatLimit);
     const entries = rows.map(row => {
       const payload = parse(row.payload, {});
       let body = row.summary;
       if (row.kind === 'chat' || row.kind === 'user') {
         body = payload.message?.body || payload.message?.text || payload.text || row.summary;
+        // 定向提示：本条点名了别人，就明确告诉没被点名的成员「不必回复」（消息本身仍广播给全体）。
+        if (row.kind === 'user') {
+          const mentioned = [...String(body).matchAll(/(?:^|[\s,，;；])@([\p{L}\p{N}_-]+)(?![\p{L}\p{N}_-])/gu)]
+            .map(match => match[1]);
+          const addressed = mentioned.map(name => name.toLowerCase());
+          if (addressed.length && !addressed.includes('all') && !addressed.includes(agent.toLowerCase())) {
+            body += `\n（本条点名 ${mentioned.map(name => `@${name}`).join(' ')}，你不必回复）`;
+          }
+        }
       } else if (row.kind === 'review_requested' || row.kind === 'review_result') {
         body = `${row.ref_id} ${row.summary}\n${payload.review?.note || payload.review?.evidence || ''}`;
       }
       return {seq: row.seq, message: {role: 'user', timestamp: row.at, teamChatSeq: row.seq,
+        streamKind: row.kind, streamSource: row.source,
         content: [{type: 'text', text: `[${row.kind} #${row.seq}] ${body}`}]}};
     });
     const interAgent = this.interAgentEntries(agent, inboxCursor, broadcastCursor);

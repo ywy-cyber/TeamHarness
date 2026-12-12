@@ -1,13 +1,12 @@
 //! 有效成员判定与会话对账。
 //!
-//! 上游删了，下游必须消失：成员满足任一条件才算有效——
-//! a) 在 config 的 `agent_presets` 里；
-//! b) 在 Agent 库里存在该 id 的任意版本（根目录 catalog 的 `agent-library:<id>:<version>`）。
+//! 上游删了，下游必须消失：成员唯一合法来源是 Agent 库——
+//! 在 Agent 库里存在该 id 的任意版本（根目录 catalog 的 `agent-library:<id>:<version>`）。
+//! config 的 `agent_presets` 不再放行（与 Node 现役的 library-only 约束一致）。
 //!
 //! 会话层不再读取 `agent-role:<agent>` 版本绑定：旧记录保留作历史，但不参与成员判定、
 //! 模型解析或提示词解析（版本属于 harness 层 / Agent 库）。
-//! a/b 都不满足的成员在会话打开与派发前被移除，同时写一条 `system` 流。
-//! 旧配置完全没有 `agent_presets` 时沿用冻结的 A/B/C 夹具口径，不把历史夹具全部判废。
+//! 不在库里的成员在会话打开与派发前被移除，同时写一条 `system` 流。
 
 use crate::{Host, now, session_config, sqlite::{Database, Value::{Integer, Text}}};
 use serde_json::{Value, json};
@@ -15,7 +14,6 @@ use std::{collections::BTreeSet, env, fs, path::PathBuf};
 use teamharness_sqlite_new_task::Transaction;
 
 const CONFIG_ENV: &str = "TEAMHARNESS_CANDIDATE_PROVIDER_CONFIG";
-const LEGACY_PRESETS: [&str; 3] = ["A", "B", "C"];
 
 pub struct Catalog {
     presets: BTreeSet<String>,
@@ -94,17 +92,12 @@ impl Catalog {
     }
 
     pub fn valid(&self, _host: &Host<'_>, agent: &str) -> Result<bool, String> {
-        Ok(self.presets.contains(agent)
-            || (self.presets.is_empty() && LEGACY_PRESETS.contains(&agent))
-            || self.library.contains(agent))
+        // 与 Node 现役一致：会话成员唯一来源是 Agent 库，config 预设不再放行。
+        Ok(self.library.contains(agent))
     }
 
     fn candidates(&self, host: &Host<'_>) -> Result<BTreeSet<String>, String> {
-        let mut candidates = self.presets.clone();
-        if candidates.is_empty() {
-            candidates.extend(LEGACY_PRESETS.iter().map(|agent| (*agent).to_owned()));
-        }
-        candidates.extend(self.library.iter().cloned());
+        let mut candidates = self.library.clone();
         candidates.extend(session_config::roster(&host.db, host.team())?);
         Ok(candidates)
     }
@@ -158,10 +151,10 @@ pub fn reconcile(host: &Host<'_>) -> Result<Vec<String>, String> {
                 &[Text(host.team()), Text(agent)])?;
             host.db.run(c"UPDATE team_dispatch SET status='discarded'
                 WHERE agent=? AND status IN ('pending','claimed')", &[Text(agent)])?;
-            let summary = format!("成员 {agent} 已不在 Agent 配置中，已从本会话移除");
+            let summary = format!("成员 {agent} 已不在 Agent 库中，已从本会话移除");
             let index = format!("system\n{agent}\nremoved\n{summary}");
             transaction.stream("system", agent, "", "invalid_member", &summary, &index,
-                json!({"agent":agent,"reason":"not_in_presets_or_library"}))?;
+                json!({"agent":agent,"reason":"not_in_library"}))?;
         }
         let remaining = if let Some(config) = config.as_mut() {
             config.workspace_prompt.retain(|agent, _| !invalid.contains(agent));

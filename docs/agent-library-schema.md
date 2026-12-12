@@ -92,8 +92,8 @@ node --test tests/agent-library-consumption.test.mjs
   - `src/interfaces/web/components/harness/agent-library.tsx`（「现有 Agents」只列库内版本）
   - 正式冻结配置 `configs/teamharness.json` **未动**。
 - 样例预设：`agent_presets` 只剩 `{"sample": "baizhi-deepseek-flash"}`，并附 `agent_presets_note`
-  说明「仅作新建会话的兜底样例」。新建会话的成员校验按 config 预设取，因此现在只能选 `sample`。
-- 兜底规则：saved 会话的成员在 `agent_presets` 里查不到时，回退 `activeProfile`（若该
+  说明「仅作旧夹具/兼容用」。成员来源已收敛为 Agent 库：新建会话与 `/add_agent` 只接受 `agent-library:<id>:*` 里存在的 id，config 预设不再放行。
+- 对账规则：saved 会话的成员在 Agent 库里查不到时，从会话移除并写一条 `system` 流（Node 与 Rust 同口径）。旧实现回退 `activeProfile`（若该
   profile 存在），否则回退 config 的 `active`；回退后仍按该 profile 的 `network` 校验。只有连
   active/activeProfile 都不存在时才报 `provider_config: 成员未配置模型`。`candidateProvider`
   （provider-settings.mjs）与派发预检（run-preflight.mjs）同口径；后者用本库的

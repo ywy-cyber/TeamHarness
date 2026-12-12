@@ -24,13 +24,57 @@ async function barrier(promise) {
 function fixture(directory, name, settings, options = {}) {
   const databasePath = path.join(directory, `${name}.sqlite`);
   const store = new Store(databasePath);
-  const app = new Application(store, {...settings, tools, timeout_ms: 5000}, options);
+  // Application 默认不再有参与者（成员只能来自 Agent 库），夹具显式给出 A/B/C。
+  const app = new Application(store, {...settings, tools, timeout_ms: 5000},
+    {participants: ['A', 'B', 'C'], ...options});
   return {app, store, databasePath,
     post: (resource, body) => app.dispatch('POST', `${route}/${resource}`, body)};
 }
 
 export async function sessionBroadcastTests(stage, test, settings, directory) {
   if (!['all', 'session-broadcast'].includes(stage)) return;
+  await test('派发补位计入仍在执行的成员，四人队伍始终不超过并发上限', async () => {
+    const gates = new Map();
+    const twoStarted = hold();
+    const threeStarted = hold();
+    let active = 0;
+    let peak = 0;
+    let finishing = false;
+    const {app, store, post} = fixture(directory, 'dispatch-concurrency-budget', settings, {
+      participants: ['A', 'B', 'C', 'D'], maxConcurrency: 2,
+      settingsForAgent: agent => ({...settings, tools, model: `limit-${agent}`, timeout_ms: 5000}),
+      transport: async (url, request) => {
+        const agent = JSON.parse(request.body).model.replace('limit-', '');
+        const gate = hold();
+        gates.set(agent, gate);
+        active += 1;
+        peak = Math.max(peak, active);
+        if (gates.size >= 2) twoStarted.resolve();
+        if (gates.size >= 3) threeStarted.resolve();
+        try {
+          if (!finishing) await gate.promise;
+          return callReply('stop_working', {action: 'stop', reason: '限流验证完成'}, `limit-${agent}`);
+        } finally { active -= 1; }
+      }});
+    try {
+      await post('chat', {text: '执行并发容量验证'});
+      await barrier(twoStarted.promise);
+      assert.equal(gates.size, 2);
+      gates.get('A').resolve();
+      await barrier(threeStarted.promise);
+      await delay(20);
+      assert.equal(gates.size, 3, '释放一个名额只能启动一个等待成员');
+      assert.equal(peak, 2);
+    } finally {
+      finishing = true;
+      for (const gate of gates.values()) gate.resolve();
+      await app.teamService.work;
+      store.close();
+    }
+    assert.equal(gates.size, 4);
+    assert.equal(peak, 2);
+  });
+
   await test('会话问候：中英文均并行唤醒全员，每位可运行成员各显式回应一次', async () => {
     const requests = [];
     const status = new Map();

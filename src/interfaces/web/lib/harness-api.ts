@@ -64,48 +64,118 @@ export interface AgentState {
   can_run?: boolean;
 }
 
-export interface Conversation {
-  id: string;
-  title: string;
-  created_at: number | null;
-  /** 会话绑定的工作区绝对路径；旧服务不返回该字段。 */
-  workspace?: string | null;
-}
+// 契约的权威定义在 contracts/*.schema.json，类型由 scripts/generate-contract-types.mjs 生成。
+// 这里只做「读侧兼容视图」：旧记录缺 personal_prompt 时仍能降级显示，但不重新定义字段清单。
+import type {
+  AgentDraft,
+  AgentModel,
+  AgentRef,
+  AgentVersion as AgentVersionContract,
+  Conversation,
+  SessionPreset,
+} from "./contracts.generated";
 
-export interface AgentPreset {
-  id: string;
-  profile: string;
-  model: string;
-  tools: string[];
-  network: boolean;
-}
+export type {AgentDraft, AgentRef, Conversation};
+export type {SessionPreset};
 
-export interface AgentRef { id: string; version: number }
-/** Agent 版本自带的基础模型配置（新 schema 的 `model` 对象，字段全部按可选处理以便降级）。 */
-export interface AgentModelSettings {
-  provider_id?: string;
-  base_url?: string;
-  api?: string;
-  credential_ref?: string;
-  network?: boolean;
-  name?: string;
-}
-/**
- * Agent 版本记录同时容忍两种契约：
- * - 旧（现役 Node）：`{id, version, profile, prompt}`
- * - 新（canonical schema）：`{id, version, personal_prompt, model, profile?, tools?, created_at}`
- */
-export interface AgentVersion extends AgentRef {
-  profile?: string;
-  prompt?: string;
+/** 契约里的 model 是必填对象；读侧一律按可选处理以兼容旧记录。 */
+export type AgentModelSettings = Partial<AgentModel>;
+/** 旧记录只有 {id,version,profile,prompt}；personal_prompt 允许缺省。 */
+export type AgentVersionView = Omit<AgentVersionContract, "personal_prompt" | "model"> & {
   personal_prompt?: string;
+  prompt?: string;
   model?: AgentModelSettings | null;
-  tools?: string[];
-  created_at?: number | null;
+};
+export type AgentVersion = AgentVersionView;
+export type AgentLibrary = {versions: AgentVersionView[]; profiles: string[]};
+export type AgentPreset = SessionPreset;
+
+/** 该成员在当前会话下的上下文快照（只读预览，不触发模型）。 */
+export interface AgentMessage {
+  role: string;
+  content?: unknown;
+  timestamp?: number;
+  teamChatSeq?: number;
+  teamBroadcastSeq?: number;
 }
-export interface AgentLibrary { versions: AgentVersion[]; profiles: string[] }
-/** 旧写入口的草稿形状：两种后端都接受。 */
-export interface AgentDraft { id: string; profile: string; prompt: string }
+/** Agent 视角的聊天记录：它看到的共享流 + 它发出的消息 + 最近一轮思考。 */
+export interface TranscriptEntry {
+  kind: string;
+  seq?: number;
+  from?: string | null;
+  to?: string[];
+  name?: string;
+  text: string;
+}
+export interface AgentTranscript {
+  agent: string;
+  session: string | null;
+  cursors: {chat: number; inbox: number; broadcast: number};
+  conversation: TranscriptEntry[];
+  last_run: TranscriptEntry[];
+}
+const isAgentTranscript = (value: unknown): value is AgentTranscript => {
+  const transcript = value as AgentTranscript | null;
+  return !!transcript && typeof transcript === "object" && typeof transcript.agent === "string" &&
+    Array.isArray(transcript.conversation) && Array.isArray(transcript.last_run);
+};
+export interface AgentContext {
+  agent: string;
+  session: string | null;
+  system_prompt: string;
+  model: {provider_id?: string; model?: string; network?: boolean};
+  tools: string[];
+  cursors: {chat: number; inbox: number; broadcast: number};
+  role_messages: AgentMessage[];
+  preloaded: AgentMessage[];
+  messages: AgentMessage[];
+}
+const isAgentContext = (value: unknown): value is AgentContext => {
+  const context = value as AgentContext | null;
+  return !!context && typeof context === "object" && typeof context.agent === "string" &&
+    typeof context.system_prompt === "string" && Array.isArray(context.messages) &&
+    Array.isArray(context.tools);
+};
+
+/** Harness 层配置：system prompt 与模型供应商（凭据只给引用名）。 */
+export interface HarnessProfileView {
+  name: string;
+  provider_id?: string;
+  model?: string;
+  network?: boolean;
+  base_url?: string;
+  credential_ref?: string;
+  key_present?: boolean;
+}
+export interface HarnessProfileDraft {
+  name: string;
+  provider_id: string;
+  base_url: string;
+  model: string;
+  network: boolean;
+  /** 只在需要更新时传；留空表示沿用已保存的凭据。 */
+  key?: string;
+}
+export interface HarnessConfig {
+  config_file: string | null;
+  revision?: string;
+  system_prompt: {prompt: string; source: string; version: number; editable: boolean};
+  profiles: HarnessProfileView[];
+  active: string | null;
+}
+export function harnessApi() {
+  return {
+    read: (signal: AbortSignal) => request<HarnessConfig>("v2/harness", {signal, cache: "no-store"}),
+    savePrompt: (prompt: string, revision?: string) => request<HarnessConfig>("v2/harness", {
+      method: "PATCH", body: JSON.stringify({system_prompt: prompt,
+        ...(revision ? {expected_revision: revision} : {})})}),
+    saveProfiles: (profiles: HarnessProfileDraft[], revision?: string) => request<HarnessConfig>("v2/harness", {
+      method: "PATCH", body: JSON.stringify({profiles,
+        ...(revision ? {expected_revision: revision} : {})})}),
+  };
+}
+
+
 export interface MemberRole { agent_ref?: AgentRef | null; workspace_prompt: string | null; workspace_prompt_available: boolean }
 /** 会话层不再绑定版本：只允许清除旧的 workspace prompt 指定。 */
 export type MemberRolePatch = { workspace_prompt?: null };
@@ -166,7 +236,12 @@ export interface HarnessState {
   stream: StreamEntry[];
   agents: AgentState[];
   running: string[];
-  queued: string[];
+  /** 后端返回 [agent, context] 二元组，不是纯字符串数组。 */
+  queued: Array<[string, unknown]>;
+  /** 会话级运行状态与待核对派发（旧服务可能不返回）。 */
+  run_status?: "ready" | "offline" | "missing_credential";
+  reviews?: unknown[];
+  dispatch_needs_check?: unknown[];
 }
 
 export interface SearchHit {
@@ -424,7 +499,8 @@ export function conversationApi(sessionId: string) {
   const permission = (init: RequestInit) => request<SessionPermission>(`${prefix}/permission`, init,
     isSessionPermission, "会话权限回执不完整", "会话权限回执不是有效 JSON");
   return {
-    state: () => request<HarnessState>(`${prefix}/state`),
+    state: (signal?: AbortSignal) => request<HarnessState>(`${prefix}/state`,
+      signal ? {signal, cache: "no-store"} : {cache: "no-store"}),
     permission: (signal: AbortSignal) => permission({signal, cache: "no-store"}),
     /** 新旧契约共用的切档入口；旧服务只接受 read-only。 */
     setMode: (mode: string) => permission({method: "PATCH", body: JSON.stringify({mode})}),
@@ -441,6 +517,14 @@ export function conversationApi(sessionId: string) {
       isWritableMemberTools, "成员工具保存回执无效", "成员工具保存回执无效"),
     updateMemberRole: (agent: string, patch: MemberRolePatch) =>
       role(agent, {method: "PATCH", body: JSON.stringify(patch)}),
+    /** 该成员在当前会话下的聊天记录（它视角的共享流 + 最近一轮过程）。 */
+    transcript: (agent: string, signal: AbortSignal) => request<AgentTranscript>(
+      `${prefix}/agents/${encodeURIComponent(agent)}/transcript`, {signal, cache: "no-store"},
+      isAgentTranscript, "聊天记录响应无效", "聊天记录响应不是有效 JSON"),
+    /** 该成员在当前会话下的真实上下文（只读预览，不触发模型）。 */
+    context: (agent: string, signal: AbortSignal) => request<AgentContext>(
+      `${prefix}/agents/${encodeURIComponent(agent)}/context`, {signal, cache: "no-store"},
+      isAgentContext, "上下文响应无效", "上下文响应不是有效 JSON"),
     trace: (signal: AbortSignal) => request<ConversationTrace>(`${prefix}/trace?recent=1&limit=200`, {signal}),
     chat: (text: string, requestId?: string) =>
       request<ChatResult>(`${prefix}/chat`, {

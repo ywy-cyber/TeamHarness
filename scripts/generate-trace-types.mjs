@@ -21,7 +21,8 @@ function definition(name, node) {
 
 const output = [definition('TraceEvent', schema.$defs.event), definition('ConversationTrace', schema)].join('\n\n') + '\n';
 if (process.argv.includes('--check')) {
-  if (readFileSync(destination, 'utf8') !== output) throw new Error('Trace protocol types are out of date');
+  const normalize = text => text.replace(/\r\n/g, '\n');
+  if (normalize(readFileSync(destination, 'utf8')) !== normalize(output)) throw new Error('Trace protocol types are out of date');
 } else {
   writeFileSync(destination, output);
 }

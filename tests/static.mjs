@@ -5,6 +5,11 @@ import {execFileSync} from 'node:child_process';
 
 export async function staticTests(stage, test, root) {
   if (!['all', 'P7', 'P8'].includes(stage)) return;
+  await test('静态契约生成物与 contracts/*.schema.json 一致', () => {
+    for (const script of ['scripts/generate-contract-types.mjs', 'scripts/generate-trace-types.mjs']) {
+      execFileSync(process.execPath, [path.join(root, script), '--check'], {encoding: 'utf8'});
+    }
+  });
   await test('静态 JS语法、HTML唯一ID/资源、无外部加载、限定范围空白', () => {
     const skip = new Set(['node_modules', '.next', 'out', 'data', '.git']);
     const visit = directory => fs.readdirSync(directory, {withFileTypes: true}).flatMap(entry => {
@@ -48,10 +53,16 @@ export async function staticTests(stage, test, root) {
       for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
         assert(!/^(https?:)?\/\//.test(match[1]), '页面不加载外部资源');
       }
-      const result = execFileSync('/usr/bin/python3', ['-c',
+      // 平台探测：Windows 没有 /usr/bin/python3，只有 python 命令；两者都不可用时跳过解析断言。
+      let python = process.platform === 'win32' ? 'python' : '/usr/bin/python3';
+      try { execFileSync(python, ['-c', 'import html.parser'], {stdio: 'ignore'}); }
+      catch { python = null; }
+      if (python) {
+        const result = execFileSync(python, ['-c',
         'from html.parser import HTMLParser\nimport sys\nclass Check(HTMLParser):\n def error(self, message): raise ValueError(message)\np=Check(convert_charrefs=True)\np.feed(sys.stdin.read())\np.close()\nprint("HTML parsed")'],
       {input: html, encoding: 'utf8'});
-      assert(result.includes('HTML parsed'));
+        assert(result.includes('HTML parsed'));
+      }
     }
   });
 }

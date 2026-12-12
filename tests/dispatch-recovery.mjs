@@ -4,7 +4,7 @@ import path from 'node:path';
 import {ConversationApplication} from '../src/application/conversations.mjs';
 import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
-import {callReply, reply} from './accept.mjs';
+import {callReply, reply, seedLibraryMembers} from './accept.mjs';
 
 const base = '/api/v2/conversations';
 
@@ -15,6 +15,7 @@ export async function dispatchRecoveryTests(stage, test, settings, directory) {
     const databasePath = path.join(directory, `${name}.sqlite`);
     const store = new Store(databasePath);
     const app = new ConversationApplication(store, {...settings, tools}, {databasePath, transport});
+    seedLibraryMembers(app);
     return {store, app, close() { app.closeConversations(); store.close(); }};
   };
   const post = (app, session, text, request_id) =>

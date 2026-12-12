@@ -34,7 +34,8 @@ export class Tasks {
     ensure(Array.isArray(task.deps) && new Set(task.deps).size === task.deps.length, 'dependency', '依赖须唯一');
     ensure(Array.isArray(task.resources) && task.resources.every(value => typeof value === 'string' &&
       value && !path.isAbsolute(value) && !value.split('/').includes('..')), 'resource', '资源须为工作区内相对路径');
-    task.resources = [...new Set(task.resources.map(value => path.normalize(value).replace(/\/$/, '') || '.'))];
+    task.resources = [...new Set(task.resources.map(value =>
+      path.normalize(value).replace(/\\/g, '/').replace(/\/$/, '') || '.'))];
     ensure(typeof task.authorized === 'boolean', 'permission', '授权须明确布尔值，仅用户入口可设');
     ensure(Array.isArray(task.items), 'task', 'items须为列表');
     const ids = task.items.map(item => item.id);

@@ -162,6 +162,9 @@ async function safePath(root, requested, signal) {
   let current = root;
   signal?.throwIfAborted();
   ensure(await fs.realpath(root) === root, 'symlink', '授权工作区已不再是原路径');
+  // 凭据文件是明文密钥，一律拒绝工具访问（即使它在授权工作区内）。
+  // 同时覆盖原子写入的 UUID 临时文件以及可能的备份后缀。
+  ensure(!/\.credentials\.json(?:$|\.)/i.test(relative.split(path.sep).join('/')), 'path', '拒绝访问凭据文件');
   for (const piece of relative.split(path.sep).filter(Boolean)) {
     signal?.throwIfAborted();
     current = path.join(current, piece);

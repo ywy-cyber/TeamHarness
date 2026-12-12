@@ -20,6 +20,12 @@ const projectFields = new Set(['system_prompt', 'timeout_ms', 'max_output', 'max
 const envReference = /^env:[A-Z_][A-Z0-9_]*$/;
 const baizhiReference = 'auth_tokens:baizhi_api_key';
 const baizhiEndpoint = 'https://ai-api-gateway.app.baizhi.cloud/api/openai';
+const knownSecrets = new Set();
+
+/** 解析出的真实密钥登记进脱敏表，保证任何出口都能按值精确替换。 */
+export function registerSecret(value) {
+  if (typeof value === 'string' && value.trim().length >= 8) knownSecrets.add(value.trim());
+}
 
 function isBaizhiCredential(settings) {
   return settings.credential_ref === baizhiReference && settings.provider_id === 'baizhi' &&
@@ -28,13 +34,17 @@ function isBaizhiCredential(settings) {
 
 export function resolveCredential(settings) {
   if (envReference.test(settings.credential_ref)) {
-    return process.env[settings.credential_ref.slice(4)]?.trim() || null;
+    const value = process.env[settings.credential_ref.slice(4)]?.trim() || null;
+    if (value) registerSecret(value);
+    return value;
   }
   if (!isBaizhiCredential(settings)) return null;
   try {
     const filename = path.join(os.homedir(), 'Documents', 'Fuhua', 'auth_tokens.json');
     const key = JSON.parse(fs.readFileSync(filename, 'utf8')).baizhi_api_key;
-    return typeof key === 'string' ? key.trim() || null : null;
+    const value = typeof key === 'string' ? key.trim() || null : null;
+    if (value) registerSecret(value);
+    return value;
   } catch {
     return null;
   }
@@ -89,6 +99,10 @@ export function config(input, project = {}, explicit = {}) {
   if (input.tools) ensure(result.tools.every(tool => input.tools.includes(tool)), 'permission', '显式覆盖不得扩大工具权限');
   if (input.network === false) ensure(!result.network, 'permission', '覆盖不得放大网络权限');
   ensure(!explicit.credential_ref || explicit.credential_ref === input.credential_ref, 'permission', '覆盖不得改凭据');
+  // 端点与模型同样属于权限敏感项：覆盖层只能沿用，不能把凭据发往别的主机或换模型。
+  for (const field of ['provider_id', 'base_url', 'model', 'api']) {
+    ensure(explicit[field] === undefined || explicit[field] === input[field], 'permission', `覆盖不得改 ${field}`);
+  }
   return result;
 }
 
@@ -122,8 +136,13 @@ export function effectiveConfig(value) {
 }
 
 export function redact(text) {
-  return String(text).replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
-    .replace(/sk-[A-Za-z0-9_-]+/g, '[REDACTED]');
+  let output = String(text);
+  // 优先按「已解析过的真实密钥值」精确替换，覆盖非 sk- 形态的密钥。
+  for (const secret of knownSecrets) output = output.split(secret).join('[REDACTED]');
+  // 形态兜底收紧：要求足够长的密码片段，避免把 disk-space / risk-averse 这类普通词误伤。
+  return output
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/sk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]');
 }
 
 export function redactValue(value) {

@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { agentTheme } from "@/lib/agent-theme";
 import { RunTracePanel } from "@/components/harness/run-trace-panel";
 import {
   clock,
@@ -175,10 +176,10 @@ function TaskPanel({ state }: { state: HarnessState }) {
 function MessageCard({ message }: { message: DirectMessage }) {
   const mounted = [message.task_id, message.event_id].filter(Boolean);
   return (
-    <article className="space-y-2 border-b border-border p-3 wrap-anywhere">
+    <article {...agentTheme(message.source)} className="space-y-2 rounded-sm border-b border-border p-3 wrap-anywhere">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
-          <span className="font-medium text-foreground/85">{message.source}</span>
+          <span className="agent-identity font-medium text-foreground/85">{message.source}</span>
           <ArrowRight className="size-3 text-muted-foreground/60" />
           <span className="truncate text-muted-foreground">{message.targets.join("、")}</span>
         </div>
@@ -236,9 +237,11 @@ function MessagesPanel({ state }: { state: HarnessState }) {
 function AgentsPanel({
   state,
   onRunAgent,
+  onSelectAgent,
 }: {
   state: HarnessState;
   onRunAgent: (agent: string) => Promise<void>;
+  onSelectAgent?: (agent: string) => void;
 }) {
   return (
     <div className="space-y-2 p-3">
@@ -250,10 +253,17 @@ function AgentsPanel({
         return (
           <article
             key={agent.agent}
-            className={cn("border-b border-l border-border p-3 wrap-anywhere", running && "border-l-primary/60")}
+            {...agentTheme(agent.agent)}
+            className="relative rounded-sm border-b border-border p-3 wrap-anywhere"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="min-w-0 text-[12.5px] font-medium">{agent.agent}</span>
+              {onSelectAgent ? (
+                <button type="button" aria-label={`查看 ${agent.agent} 在当前会话下的上下文`}
+                  onClick={() => onSelectAgent(agent.agent)}
+                  className="agent-identity min-w-0 cursor-pointer text-left text-[12.5px] font-semibold after:absolute after:inset-0 after:rounded-sm after:content-[''] hover:underline focus-visible:outline-none focus-visible:after:outline focus-visible:after:outline-primary">
+                  {agent.agent}
+                </button>
+              ) : <span className="agent-identity min-w-0 text-[12.5px] font-semibold">{agent.agent}</span>}
               <StatusPill status={running ? "running" : agent.state} />
             </div>
             <p className="mt-2 font-mono text-[10px] text-muted-foreground/70">
@@ -264,7 +274,7 @@ function AgentsPanel({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="mt-2 h-7 w-full border-white/[0.08] text-[11px]"
+                className="relative z-10 mt-2 h-7 w-full border-white/[0.08] text-[11px]"
                 onClick={() => void onRunAgent(agent.agent)}
               >
                 唤醒一轮
@@ -383,12 +393,14 @@ export function WorkTrace({
   sessionId,
   state,
   onRunAgent,
+  onSelectAgent,
   onSearch,
   onClose,
 }: {
   sessionId: string;
   state: HarnessState;
   onRunAgent: (agent: string) => Promise<void>;
+  onSelectAgent?: (agent: string) => void;
   onSearch: (query: string, include: string[]) => Promise<SearchResult>;
   onClose: () => void;
 }) {
@@ -445,7 +457,7 @@ export function WorkTrace({
         </TabsContent>
         <TabsContent value="agents" className="min-h-0 flex-1">
           <ScrollArea className="h-full">
-            <AgentsPanel state={state} onRunAgent={onRunAgent} />
+            <AgentsPanel state={state} onRunAgent={onRunAgent} onSelectAgent={onSelectAgent} />
           </ScrollArea>
         </TabsContent>
         <TabsContent value="runs" className="min-h-0 flex-1">

@@ -17,6 +17,7 @@
 /doc_project_startup/runtime/
 /configs/*.local.json
 /configs/teamharness.json
+/configs/teamharness.credentials.json
 /src/interfaces/web/.next/
 /src/interfaces/web/out/
 **/.env

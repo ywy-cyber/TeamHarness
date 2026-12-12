@@ -52,6 +52,11 @@ export function wireRequest(settings, context) {
 
 export function assistant(settings, message = {}, stopReason = 'stop', names = new Map()) {
   const content = [];
+  // 部分 provider（deepseek-reasoner 等）会返回思考内容；保留成 thinking 块供上下文查看展示。
+  const reasoning = message.reasoning_content ?? message.reasoning;
+  if (typeof reasoning === 'string' && reasoning.trim()) {
+    content.push({type: 'thinking', thinking: String(reasoning)});
+  }
   if (message.content) content.push({type: 'text', text: String(message.content)});
   if (stopReason === 'length' && message.tool_calls?.length) {
     const error = new HarnessError('truncated_tool_call', '模型达到输出上限，整批工具未执行');

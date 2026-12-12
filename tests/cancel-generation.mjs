@@ -3,7 +3,7 @@ import path from 'node:path';
 import {ConversationApplication} from '../src/application/conversations.mjs';
 import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
-import {callReply, reply} from './accept.mjs';
+import {callReply, reply, seedLibraryMembers} from './accept.mjs';
 
 const route = '/api/v2/conversations/default';
 
@@ -13,6 +13,8 @@ function fixture(directory, filename, settings, transport, participants) {
   const tools = ledgerTools(null, {actor: 'A'}).map(tool => tool.name);
   const app = new ConversationApplication(store, {...settings, tools, timeout_ms: 5000},
     {databasePath, transport, participants});
+  // 成员只能来自 Agent 库：按本用例期望的成员建档并入队（构造函数只用库 id 播种）。
+  seedLibraryMembers(app, participants?.length ? participants : ['A', 'B', 'C']);
   return {app, store, post: (resource, body = {}) => app.dispatch('POST', `${route}/${resource}`, body),
     get: resource => app.dispatch('GET', `${route}/${resource}`)};
 }

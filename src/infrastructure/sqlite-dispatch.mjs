@@ -1,3 +1,5 @@
+import {ensure} from './config.mjs';
+
 export class SqliteDispatch {
   constructor(store) {
     this.database = store.database;
@@ -81,6 +83,22 @@ export class SqliteDispatch {
       UPDATE team_dispatch SET status = 'discarded'
       WHERE generation < ? AND status IN ('pending', 'claimed')
     `).run(generation);
+  }
+
+  /** 对账用：把一个成员的未完成派发全部作废（任意 generation），避免幽灵成员残留。 */
+  discardAgent(agent) {
+    return Number(this.database.prepare(`
+      UPDATE team_dispatch SET status = 'discarded'
+      WHERE agent = ? AND status IN ('pending', 'claimed', 'needs_check')
+    `).run(agent).changes);
+  }
+
+  /** 核对入口：把 needs_check 的记录裁决为 finished 或 discarded（解除对该 Agent 的阻塞）。 */
+  resolve(id, status) {
+    ensure(['finished', 'discarded'].includes(status), 'config', '只能裁决为 finished 或 discarded');
+    return Number(this.database.prepare(`
+      UPDATE team_dispatch SET status = ? WHERE id = ? AND status = 'needs_check'
+    `).run(status, id).changes);
   }
 
   recover(isAlive) {

@@ -10,14 +10,41 @@ import {reply, callReply} from './accept.mjs';
 export async function executionTests(stage, test, settings, directory) {
   const allowed = {...settings, tools: ['read', 'write', 'edit', 'exec']};
   if (stage === 'P2' || stage === 'all') {
+    await test('凭据正式文件及原子写入临时文件均拒绝工具读写', async () => {
+      const isolated = path.join(directory, 'credential-tool-boundary');
+      fs.mkdirSync(isolated);
+      const pool = basicTools({...allowed, workspace: fs.realpathSync(isolated)});
+      for (const filename of ['teamharness.credentials.json', 'teamharness.credentials.json.tmp',
+        'teamharness.credentials.json.1234-abcd.tmp', 'TEAMHARNESS.CREDENTIALS.JSON.5678.TMP']) {
+        fs.writeFileSync(path.join(isolated, filename), 'fixture-private-content');
+        for (const [tool, args] of [
+          ['read', {path: filename}],
+          ['write', {path: filename, content: 'must not overwrite'}],
+          ['edit', {path: filename, old: 'fixture', replacement: 'must not change'}],
+        ]) {
+          const result = await pool.invoke(tool, args);
+          assert.equal(result.ok, false, `${tool} must reject ${filename}`);
+          assert.equal(result.error.code, 'path');
+        }
+        assert.equal(fs.readFileSync(path.join(isolated, filename), 'utf8'), 'fixture-private-content');
+      }
+      fs.writeFileSync(path.join(isolated, 'ordinary.json'), '{}');
+      assert.equal((await pool.invoke('read', {path: 'ordinary.json'})).ok, true);
+    });
+
     await test('P2 参数先验、路径/链接越界、旧内容不匹配不覆盖', async () => {
       const pool = basicTools(allowed);
       assert.equal((await pool.invoke('write', {path: 'fixture.txt', content: 'old'})).ok, true);
       assert.equal((await pool.invoke('edit', {path: 'fixture.txt', old: 'missing', replacement: 'wrong'})).ok, false);
       assert.equal(fs.readFileSync(path.join(directory, 'fixture.txt'), 'utf8'), 'old');
       assert.equal((await pool.invoke('read', {path: '../README.md'})).error.code, 'path_escape');
-      fs.symlinkSync(path.dirname(directory), path.join(directory, 'outside'));
-      assert.equal((await pool.invoke('read', {path: 'outside/README.md'})).error.code, 'symlink');
+      try {
+        fs.symlinkSync(path.dirname(directory), path.join(directory, 'outside'));
+        assert.equal((await pool.invoke('read', {path: 'outside/README.md'})).error.code, 'symlink');
+      } catch (error) {
+        // Windows 未开开发者模式时无法创建符号链接：EPERM/EACCES 视为平台限制跳过。
+        if (!['EPERM', 'EACCES', 'UNKNOWN'].includes(error.code)) throw error;
+      }
       let called = false;
       const custom = new ToolPool({...settings, tools: ['custom']});
       custom.register('custom', 'test', objectSchema({name: {type: 'string'}}), () => { called = true; });
@@ -31,9 +58,12 @@ export async function executionTests(stage, test, settings, directory) {
     });
     await test('P2 exec拒绝shell、非零失败、取消不写、输出限长', async () => {
       const pool = basicTools(allowed);
-      assert.equal((await pool.invoke('exec', {command: '/bin/sh', args: ['-c', 'echo unsafe']})).ok, false);
-      assert.equal((await pool.invoke('exec', {command: '/usr/bin/false', args: []})).ok, false);
-      assert.equal((await pool.invoke('exec', {command: '/bin/echo', args: ['ok']})).ok, true);
+      // exec 只在 POSIX 启用（src/infrastructure/tools.mjs 在 win32 直接拒绝），Windows 跳过三条断言。
+      if (process.platform !== 'win32') {
+        assert.equal((await pool.invoke('exec', {command: '/bin/sh', args: ['-c', 'echo unsafe']})).ok, false);
+        assert.equal((await pool.invoke('exec', {command: '/usr/bin/false', args: []})).ok, false);
+        assert.equal((await pool.invoke('exec', {command: '/bin/echo', args: ['ok']})).ok, true);
+      }
       const controller = new AbortController(); controller.abort();
       assert.equal((await pool.invoke('write', {path: 'cancelled.txt', content: 'x'}, {signal: controller.signal})).ok, false);
       assert(!fs.existsSync(path.join(directory, 'cancelled.txt')));

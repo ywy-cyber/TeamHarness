@@ -11,6 +11,8 @@ import { COMMAND_LABELS, agentLibrary, conversations, mergeAgentIds, type AgentV
 import { ChatStream } from "@/components/harness/chat-stream";
 import { AgentSettingsControl } from "@/components/harness/agent-settings";
 import { AgentLibraryControl } from "@/components/harness/agent-library";
+import { HarnessAdminControl } from "@/components/harness/harness-admin";
+import { ContextViewer } from "@/components/harness/context-viewer";
 import { SessionPermissionDialog } from "@/components/harness/session-permission";
 import { SessionAdminControl } from "@/components/harness/session-admin";
 import { Composer } from "@/components/harness/composer";
@@ -64,28 +66,54 @@ export function HarnessConsole() {
 
   useEffect(() => {
     let active = true;
-    void conversations.list().then((result) => {
-      if (!active) return;
-      const id = new URLSearchParams(location.search).get("session");
-      setCurrent(result.sessions.find((session) => session.id === id) ?? defaultSession);
-      setCatalog(result);
-    }).catch((reason) => {
-      if (active) toast.error(`会话列表加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
-    }).finally(() => {
-      if (active) setInitialized(true);
-    });
-    return () => { active = false; };
+    const load = (initial: boolean) => {
+      void conversations.list().then((result) => {
+        if (!active) return;
+        if (initial) {
+          const id = new URLSearchParams(location.search).get("session");
+          setCurrent(result.sessions.find((session) => session.id === id) ?? defaultSession);
+        } else {
+          // 定时同步：外部新建/删除会话后下拉要跟上；当前会话被删则退回默认会话。
+          setCurrent((previous) => {
+            if (result.sessions.some((session) => session.id === previous.id)) return previous;
+            const url = new URL(location.href);
+            url.searchParams.delete("session");
+            history.replaceState(null, "", url);
+            return defaultSession;
+          });
+        }
+        setCatalog(result);
+      }).catch((reason) => {
+        if (active && initial) toast.error(`会话列表加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
+      }).finally(() => {
+        if (active && initial) setInitialized(true);
+      });
+    };
+    load(true);
+    const timer = setInterval(() => load(false), 10000);
+    return () => { active = false; clearInterval(timer); };
   }, []);
 
-  // 库内 Agent 只用于补全与新建会话候选；读取失败就退回只用配置预设，不影响输入。
+  // 库内 Agent 用于补全与新建会话候选；成员只能来自 Agent 库，读取失败不影响输入。
   useEffect(() => {
     const controller = new AbortController();
-    void agentLibrary.list(controller.signal).then((result) => {
-      if (!controller.signal.aborted) setLibraryVersions(result.versions);
-    }).catch(() => {
-      if (!controller.signal.aborted) setLibraryVersions([]);
-    });
-    return () => controller.abort();
+    const load = () => {
+      void agentLibrary.list(controller.signal).then((result) => {
+        if (!controller.signal.aborted) setLibraryVersions(result.versions);
+      }).catch((reason) => {
+        if (!controller.signal.aborted) {
+          setLibraryVersions([]);
+          toast.error(`Agent 库读取失败：${reason instanceof Error ? reason.message : String(reason)}`);
+        }
+      });
+    };
+    load();
+    // Agents 管理里新建/修改后，让 @ 补全与新建会话候选立即跟上。
+    window.addEventListener("harness:agent-library-changed", load);
+    return () => {
+      window.removeEventListener("harness:agent-library-changed", load);
+      controller.abort();
+    };
   }, []);
 
   function select(session: Conversation) {
@@ -118,10 +146,11 @@ export function HarnessConsole() {
 function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
-  const { state, connected, send, stop, runAgent, search } = useHarness(session.id);
+  const { state, connected, error, refresh, send, stop, runAgent, search } = useHarness(session.id);
   const [traceOpen, setTraceOpen] = useState(true);
   const [settingsRequest, setSettingsRequest] = useState<{agent?: string} | null>(null);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [viewingAgent, setViewingAgent] = useState<string | null>(null);
   const active = state?.tasks.filter((task) => task.status === "active").length ?? 0;
   const running = state?.running.length ?? 0;
 
@@ -182,6 +211,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           <Terminal className="size-4 shrink-0 text-primary" aria-hidden="true" />
           <span className="hidden truncate text-sm font-semibold sm:inline">TeamHarness</span>
         </div>
+        <HarnessAdminControl />
         <AgentLibraryControl />
         {controls}
 
@@ -241,9 +271,26 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
             </div>
           </div>
 
-          {state ? <ChatStream state={state} /> : <LoadingState />}
-          <Composer onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
-            libraryAgents={libraryAgents} />
+          {viewingAgent ? (
+            <ContextViewer sessionId={session.id} agent={viewingAgent}
+              onBack={() => setViewingAgent(null)} />
+          ) : (
+            <>
+              {state
+                ? <ChatStream state={state} />
+                : error
+                  ? (
+                    <div role="alert" className="terminal-gutter flex min-h-0 flex-1 flex-col items-start gap-2 py-6 text-sm">
+                      <p className="text-rose-300">会话状态加载失败：{error}</p>
+                      <button type="button" onClick={() => void refresh(true)}
+                        className="rounded-sm border border-border px-3 py-1.5 text-xs hover:bg-white/[0.04]">重试</button>
+                    </div>
+                  )
+                  : <LoadingState />}
+              <Composer onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
+                libraryAgents={libraryAgents} />
+            </>
+          )}
         </section>
 
         {traceOpen && (
@@ -277,6 +324,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
               sessionId={session.id}
               state={state}
               onRunAgent={handleRun}
+              onSelectAgent={(agent) => setViewingAgent(agent)}
               onSearch={search}
               onClose={() => setTraceOpen(false)}
             />
