@@ -7,8 +7,8 @@
 !/scripts/
 !/src/
 !/tests/
-/devlog.md
-/construction_notes.md
+!/devlog.md
+!/construction_notes.md
 /tmp/
 /credentials/
 /backend/data/
