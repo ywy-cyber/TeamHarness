@@ -46,6 +46,44 @@ const choice = (finishReason, message) => ({ok: true,
 const toolCall = (id, name, args) => ({id, type: 'function', function: {name, arguments: args}});
 
 export async function providerTests(stage, test, settings) {
+  if (['P1', 'all'].includes(stage)) await test('跨工具回合共享一次恢复额度，第二次截断不得重新压缩或重复工具', async () => {
+    const configured = config({...settings, max_output: 100, compaction: {
+      enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});
+    let calls = 0;
+    let forced = 0;
+    let executed = 0;
+    const result = await runAgent(configured, '跨回合恢复额度测试', {
+      tools: [{...tool('once_probe'), execute: async () => { executed++; return {content: [{type: 'text', text: 'committed'}]}; }}],
+      prepareProviderContext: async (context, signal, roles, force) => { if (force) forced++; return context; },
+      transport: async () => {
+        calls++;
+        if (calls === 2) return callReply('once_probe', {}, 'once-after-recovery');
+        return {ok: true, json: async () => ({choices: [{finish_reason: 'length', message: {content: 'partial'}}],
+          usage: {prompt_tokens: 100, completion_tokens: 2}})};
+      },
+    });
+    assert.equal(result.status, 'error');
+    assert.equal(calls, 3);
+    assert.equal(forced, 1);
+    assert.equal(executed, 1);
+  });
+  if (['P1', 'all'].includes(stage)) await test('非溢出HTTP错误不触发恢复且正文不进入错误和运行事件', async () => {
+    const configured = config({...settings, compaction: {
+      enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});
+    for (const status of [400, 413, 422, 429, 500]) {
+      let calls = 0;
+      let forced = 0;
+      const marker = 'PRIVATE_PROVIDER_BODY_FIXTURE';
+      const result = await runAgent(configured, '错误正文隔离', {
+        prepareProviderContext: async (context, signal, roles, force) => { if (force) forced++; return context; },
+        transport: async () => { calls++; return {ok: false, status, text: async () => `${marker}: invalid parameter or service unavailable`}; },
+      });
+      assert.equal(result.status, 'error');
+      assert.equal(calls, 1);
+      assert.equal(forced, 0);
+      assert(!JSON.stringify(result).includes(marker));
+    }
+  });
   if (['P1', 'all'].includes(stage)) await test('恢复压缩失败或取消后不再请求模型，截断工具整批仍零执行', async () => {
     const configured = config({...settings, max_output: 100, compaction: {
       enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});

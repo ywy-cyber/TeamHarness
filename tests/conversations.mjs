@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {createServer} from 'node:http';
 import {atomicWriteFileSync} from '../src/infrastructure/atomic-file.mjs';
 import {existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
@@ -41,6 +42,135 @@ export async function conversationTests(stage, test, settings, directory, root) 
         store.close();
       }};
   };
+
+  await test('真实本机HTTP挂起摘要在停止后断开连接，客户端释放压缩锁', async () => {
+    const started = Promise.withResolvers();
+    const disconnected = Promise.withResolvers();
+    const server = createServer((request, response) => {
+      request.resume();
+      response.on('close', () => disconnected.resolve());
+      started.resolve();
+      // 不发送响应，必须由取消信号结束请求。
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const endpoint = `http://127.0.0.1:${server.address().port}/summary`;
+    const handle = fixture('summary-real-http-cancel', async (url, request) =>
+      fetch(endpoint, {method: 'POST', body: '{}', signal: request.signal}),
+    {profiles: {alpha: {...settings, tools, timeout_ms: 10000, compaction: {
+      enabled: false, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 20}}}});
+    let outcome;
+    try {
+      const record = await handle.post(BASE, {title: '真实HTTP取消', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const history = new ContextHistory(service.store, 'agent:A');
+      history.append(['earlier '.repeat(200), 'recent '.repeat(100)].map(text => ({
+        role: 'user', content: [{type: 'text', text}], timestamp: 0})));
+      const before = history.read();
+      outcome = service.compactAgent('A').then(value => ({value}), error => ({error}));
+      await started.promise;
+      const at = Date.now();
+      service.stop('真实HTTP取消验收');
+      assert.equal((await outcome).error.code, 'control_stop');
+      await disconnected.promise;
+      assert.equal(service.compacting.size, 0);
+      assert.deepEqual(history.read(), before);
+      fs.writeFileSync(path.join(directory, 'summary-http-cancel.json'), JSON.stringify({
+        connectionClosed: true, taskEnded: true, lockReleased: true, historyUnchanged: true,
+        elapsedMs: Date.now() - at,
+      }, null, 2), 'utf8');
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      if (outcome) await outcome;
+      await handle.close();
+    }
+  });
+
+  await test('遵循取消信号的摘要请求立即结束并释放锁，随后可重新压缩', async () => {
+    const started = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    let requests = 0;
+    const handle = fixture('summary-abort-completes', async (url, request) => {
+      if (++requests > 1) return reply('fresh checkpoint after cancellation')();
+      started.resolve();
+      return new Promise((resolve, reject) => {
+        const cancel = () => { aborted.resolve(); reject(request.signal.reason); };
+        if (request.signal.aborted) cancel();
+        else request.signal.addEventListener('abort', cancel, {once: true});
+      });
+    }, {profiles: {alpha: {...settings, tools, compaction: {
+      enabled: false, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 20}}}});
+    try {
+      const record = await handle.post(BASE, {title: '摘要及时取消', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const history = new ContextHistory(service.store, 'agent:A');
+      history.append(['earlier '.repeat(200), 'recent '.repeat(100)].map(text => ({
+        role: 'user', content: [{type: 'text', text}], timestamp: 0})));
+      const first = service.compactAgent('A').then(value => ({value}), error => ({error}));
+      await started.promise;
+      service.stop('停止手动摘要');
+      await aborted.promise;
+      assert.equal((await first).error.code, 'control_stop');
+      assert.equal(service.compacting.size, 0);
+      assert.equal(history.read().entries.filter(entry => entry.type === 'compaction').length, 0);
+      const next = await service.compactAgent('A');
+      assert.equal(next.status, 'compacted');
+      assert.equal(service.compacting.size, 0);
+      assert.equal(history.read().entries.filter(entry => entry.type === 'compaction').length, 1);
+    } finally { await handle.close(); }
+  });
+
+  await test('手动摘要在途停止或屏蔽后迟到结果不得落盘，压缩锁最终释放', async () => {
+    const cancellationObservations = [];
+    for (const mode of ['stop', 'block', 'remove', 'mention', 'block-restore']) {
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let providerSignal;
+      const handle = fixture(`manual-summary-${mode}`, async (url, request) => {
+        providerSignal = request.signal;
+        started.resolve();
+        await release.promise;
+        return reply('late summary must not commit')();
+      }, {profiles: {alpha: {...settings, tools, compaction: {
+        enabled: false, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 20}}}});
+      let outcome;
+      try {
+        const record = await handle.post(BASE, {title: '手动压缩取消边界', agents: ['A', 'B']});
+        const service = handle.app.conversationApps.get(record.id).application.teamService;
+        const history = new ContextHistory(service.store, 'agent:A');
+        history.append(['old context '.repeat(200), 'recent context '.repeat(100)].map(text => ({
+          role: 'user', content: [{type: 'text', text}], timestamp: 0})));
+        const before = history.read();
+        outcome = service.compactAgent('A').then(value => ({value}), error => ({error}));
+        await started.promise;
+        if (mode === 'stop') service.stop('摘要期间用户停止');
+        else if (mode === 'block' || mode === 'block-restore') {
+          service.agentReception('A', {blocked: true});
+          if (mode === 'block-restore') service.agentReception('A', {blocked: false});
+        }
+        else if (mode === 'remove') await service.chat('/remove_agent @A', {run: false});
+        else await service.chat('@A 中断手动摘要', {run: false});
+        assert.equal(providerSignal.aborted, true, `${mode} 必须传播至供应商请求`);
+        cancellationObservations.push({mode, providerRequestAborted: providerSignal.aborted,
+          compactingBeforeResponse: service.compacting.size});
+        fs.writeFileSync(path.join(directory, 'manual-summary-cancellation-observations.json'),
+          JSON.stringify(cancellationObservations, null, 2), 'utf8');
+        release.resolve();
+        const result = await outcome;
+        assert(result.error, mode);
+        assert.equal(result.error.code, mode.startsWith('block') ? 'agent_blocked' : 'control_stop');
+        assert.deepEqual(history.read(), before);
+        assert.equal(service.compacting.size, 0);
+      } finally {
+        release.resolve();
+        if (outcome) await outcome;
+        await handle.close();
+      }
+    }
+  });
 
   await test('工具已执行后提前length触发真实Pi压缩并恢复，不重放事项创建', async () => {
     let calls = 0;

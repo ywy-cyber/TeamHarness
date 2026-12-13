@@ -247,18 +247,25 @@ export class TeamService {
             summary: `Agent ${agent} ${patch.blocked ? '已被屏蔽，不接收消息' : '已恢复接收消息'}，不补投此前消息`,
             payload: {agent, blocked: patch.blocked}});
         });
-        if (patch.blocked) this.runtime.hardStopActor(agent, '用户暂时屏蔽');
+        if (patch.blocked) {
+          this.cancelCompaction(agent, '用户暂时屏蔽', 'agent_blocked');
+          this.runtime.hardStopActor(agent, '用户暂时屏蔽');
+        }
         this.armWaitTimer();
       }
     }
     return {agent, blocked: this.ledger.isAgentBlocked(agent)};
   }
 
+  cancelCompaction(agent, reason, code = 'control_stop') {
+    this.compacting?.get(agent)?.abort(Object.assign(new Error(reason), {code}));
+  }
+
   async compactAgent(agent, {instructions} = {}) {
     ensure(this.isMember(agent), 'not_found', `不是队伍成员: ${agent}`);
     ensure(instructions === undefined || (typeof instructions === 'string' && instructions.length <= 4000),
       'config', '压缩侧重点须为不超过4000字符的字符串');
-    this.compacting ??= new Set();
+    this.compacting ??= new Map();
     const available = () => {
       ensure(!this.running.has(agent) && !this.dispatches.hasOutstanding(this.generation.current(), agent),
         'session_busy', 'Agent 正在运行或有待处理派发，不能手动压缩');
@@ -270,10 +277,12 @@ export class TeamService {
     const effective = () => this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent);
     const settings = effective();
     const settingsSnapshot = JSON.stringify(settings);
-    this.compacting.add(agent);
+    const controller = new AbortController();
+    this.compacting.set(agent, controller);
     try {
       const result = await new ContextHistory(this.store, `agent:${agent}`).compact(settings, {
-        ...settings.compaction, instructions, transport: this.transport, snapshot: () => this.teammateSnapshot(agent),
+        ...settings.compaction, instructions, signal: controller.signal,
+        transport: this.transport, snapshot: () => this.teammateSnapshot(agent),
         beforeCommit: () => {
           this.generation.requireCurrent(generation);
           available();
@@ -315,6 +324,7 @@ export class TeamService {
       }
       onStop(generation);
     });
+    for (const agent of this.compacting?.keys() ?? []) this.cancelCompaction(agent, reason);
     this.armWaitTimer();
     return stopped;
   }
@@ -351,6 +361,7 @@ export class TeamService {
         this.dispatches.interruptActor(current, agent, this.ledger.userMessageSeq(message.id));
         this.ledger.clearAgentWait(agent);
         this.ledger.putAgentState(agent, {state: 'idle'});
+        this.cancelCompaction(agent, '用户 @ 打断');
         return this.runtime.hardStopActor(agent, '用户 @ 打断');
       });
     });

@@ -63,6 +63,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 直接复用已安装 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。除 agent-core/pi-ai 外，现在压缩功能同样需要 `PI_MODULES_ROOT` 下的 `pi-coding-agent@1.7.0`。
 
 - 手动：`/compact @Agent [摘要侧重点]`，或右侧成员卡片「压缩上下文」。接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
+- 取消：手动压缩登记独立取消控制器；`/stop`、屏蔽、移除成员和定向 `@` 打断会取消对应摘要请求。取消不替代提交闸门，迟到结果仍须通过代次、配置与历史版本校验。网络实现若忽略取消信号，任务会保留锁直到实际结束，不冒报完成；无法保证供应商服务器立即停止生成或计费。本地 HTTP 断连已测，真实供应商计费未测。此任务生命周期改进参考 [Codex CompactTask](https://github.com/openai/codex/blob/main/codex-rs/core/src/tasks/compact.rs) 的取消令牌设计，不代表整个 Harness 已与 Codex 对齐。
 - 自动：在供应商 profile 显式配置 `compaction`，例如 `{"enabled":true,"contextWindow":65536,"reserveTokens":16384,"keepRecentTokens":20000}`。窗口必须按实际模型填写；示例不代表模型能力检测结果。未配置时不自动触发。项目覆盖层不可扩大该配置。
 - 预算：团队运行启用自动压缩后，以 token 窗口替代旧 `max_context_chars` 字符闸门；固定规范与个人提示词计入触发及发送前检查。未启用自动压缩或非团队运行仍保留原字符闸门。预留量必须覆盖 `max_output`。
 - 触发：模型请求前按 Pi token 估算及预留阈值检查，工具结果已追加后再切分，不拆工具结果。旧历史生成摘要并保留近期消息；再次压缩合并旧摘要。
