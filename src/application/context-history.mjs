@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {compactEntries} from '../infrastructure/compaction.mjs';
 import {piCompaction} from '../infrastructure/pi.mjs';
 import {ensure} from '../infrastructure/config.mjs';
+import {ContextLog} from '../infrastructure/context-log.mjs';
 
 /** 每次运行持有独立的原始消息游标；压缩不重写 Agent 内部历史。 */
 export function contextProjection(history, {settings, transport, beforeCommit, snapshot, initialMessages = []} = {}) {
@@ -37,33 +38,38 @@ export function contextProjection(history, {settings, transport, beforeCommit, s
 
 /** 仅保存模型上下文的追加日志；压缩投影与原始审计历史分离。 */
 export class ContextHistory {
+  static peek(store, id) { return ContextLog.peek(store, `context-history:${id}`); }
+
   constructor(store, id) {
     this.store = store;
     this.key = `context-history:${id}`;
+    this.log = new ContextLog(store, this.key);
   }
 
-  read() { return this.store.get(this.key) ?? {revision: 0, entries: []}; }
+  read() { return this.log.read(); }
+
+  readActive() { return this.log.read({active: true}); }
+
+  metadata() { return this.log.metadata(); }
 
   append(messages) {
     return this.store.transaction(() => {
-      const record = this.read();
-      for (const message of messages) {
-        const entry = {type: 'message', id: randomUUID(), parentId: record.entries.at(-1)?.id ?? null,
+      const meta = this.metadata();
+      let parentId = meta.last_id;
+      const entries = messages.map(message => {
+        const entry = {type: 'message', id: randomUUID(), parentId,
           timestamp: new Date().toISOString(), message};
-        record.entries.push(entry);
-      }
-      if (messages.length) {
-        record.revision++;
-        this.store.put(this.key, record);
-      }
-      return record;
+        parentId = entry.id;
+        return entry;
+      });
+      return this.log.append(entries, meta.revision);
     });
   }
 
   async project() {
     const pi = await piCompaction();
     // Agent 核心不认识 coding-agent 专用的 compactionSummary 角色，沿用 Pi 官方转换。
-    const entries = this.read().entries;
+    const entries = this.readActive().entries;
     const messages = [...pi.buildSessionProjection(entries).messages];
     const checkpoint = entries.findLast(entry => entry.type === 'compaction');
     const summary = messages.findIndex(message => message.role === 'compactionSummary');
@@ -72,20 +78,18 @@ export class ContextHistory {
   }
 
   async compact(settings, {beforeCommit = () => {}, snapshot, ...options} = {}) {
-    const before = this.read();
+    const before = this.readActive();
     const result = await compactEntries(settings, before.entries, options);
     if (!result) return {status: 'not_needed'};
     if (options.signal?.aborted) throw options.signal.reason ?? new Error('压缩已取消');
     return this.store.transaction(() => {
       beforeCommit();
-      const current = this.read();
+      const current = this.metadata();
       ensure(current.revision === before.revision, 'conflict', '摘要生成期间上下文已改变，未提交压缩');
-      const entry = {type: 'compaction', id: randomUUID(), parentId: current.entries.at(-1)?.id ?? null,
+      const entry = {type: 'compaction', id: randomUUID(), parentId: current.last_id,
         timestamp: new Date().toISOString(), ...result,
         ...(snapshot ? {teamSnapshot: snapshot()} : {})};
-      current.entries.push(entry);
-      current.revision++;
-      this.store.put(this.key, current);
+      this.log.append([entry], before.revision);
       return {status: 'compacted', id: entry.id, ...result};
     });
   }

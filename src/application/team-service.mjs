@@ -903,11 +903,10 @@ export class TeamService {
       reviews: this.ledger.listReviews(),
       agents: participants.map(agent => {
         const status = this.agentRunStatus(agent);
-        const checkpoints = new ContextHistory(this.store, `agent:${agent}`).read().entries
-          .filter(entry => entry.type === 'compaction');
+        const historyMeta = ContextHistory.peek(this.store, `agent:${agent}`);
         return {...this.ledger.agentState(agent), blocked: this.ledger.isAgentBlocked(agent), wait: this.ledger.agentWait(agent) ?? null,
           compaction: {enabled: Boolean(this.baseAgentSettings(agent)?.compaction?.enabled),
-            checkpoints: checkpoints.length, last_at: checkpoints.at(-1)?.timestamp ?? null,
+            checkpoints: historyMeta.checkpoint_count, last_at: historyMeta.checkpoint_at,
             busy: Boolean(this.compacting?.has(agent))},
           can_run: status === 'ready', run_status: status};
       })

@@ -10,11 +10,45 @@ import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {ContextHistory, contextProjection} from '../src/application/context-history.mjs';
 import {callReply, reply} from './accept.mjs';
+import {piCompaction} from '../src/infrastructure/pi.mjs';
 
 const BASE = '/api/v2/conversations';
 
 export async function conversationTests(stage, test, settings, directory, root) {
   if (!['all', 'conversations'].includes(stage)) return;
+  await test('损坏父链及自指悬空未来压缩边界拒绝迁移，追加失败整批回滚', async () => {
+    const store = new Store(path.join(directory, 'invalid-history-boundaries.sqlite'));
+    const msg = (id, parentId) => ({type: 'message', id, parentId, timestamp: new Date(0).toISOString(),
+      message: {role: 'user', timestamp: 0, content: [{type: 'text', text: id}]}});
+    const checkpoint = firstKeptEntryId => ({type: 'compaction', id: 'c', parentId: 'b',
+      firstKeptEntryId, timestamp: new Date(0).toISOString(), summary: 'summary', tokensBefore: 10});
+    try {
+      const cases = [
+        [msg('a', null), msg('b', 'missing')],
+        [msg('a', null), msg('b', 'b')],
+        [msg('a', null), msg('b', null)],
+        [msg('a', null), msg('b', 'a'), msg('d', 'a')],
+        ...['c', 'missing', 'future'].map(boundary => [msg('a', null), msg('b', 'a'), checkpoint(boundary), msg('future', 'c')]),
+      ];
+      for (const [index, entries] of cases.entries()) {
+        const id = `bad-${index}`;
+        const legacy = {revision: 1, entries};
+        store.put(`context-history:${id}`, legacy);
+        const history = new ContextHistory(store, id);
+        assert.throws(() => history.read(), {code: 'context'});
+        for (const table of ['context_log_meta', 'context_log_entry']) {
+          assert.equal(store.database.prepare(`SELECT count(*) AS n FROM ${table} WHERE history_key=?`).get(history.key).n, 0);
+        }
+        assert.deepEqual(store.get(history.key), legacy);
+      }
+      const history = new ContextHistory(store, 'append-rollback');
+      history.append([msg('unused', null).message]);
+      const before = history.read();
+      assert.throws(() => history.log.append([msg('valid-prefix', before.entries.at(-1).id),
+        msg('invalid-tail', 'absent')], before.revision), {code: 'context'});
+      assert.deepEqual(history.read(), before);
+    } finally { store.close(); }
+  });
   const tools = ledgerTools(null, {actor: 'A'}).map(tool => tool.name);
   const fixture = (name, transport, configuration) => {
     const databasePath = path.join(directory, `${name}.sqlite`);
@@ -42,6 +76,119 @@ export async function conversationTests(stage, test, settings, directory, root) 
         store.close();
       }};
   };
+
+  await test('WAL另一连接写入期间历史读取不抢写锁，过期版本追加拒绝', async () => {
+    const filename = path.join(directory, 'history-concurrent-reader.sqlite');
+    const left = new Store(filename);
+    const right = new Store(filename);
+    try {
+      const history = new ContextHistory(left, 'concurrent');
+      const peer = new ContextHistory(right, 'concurrent');
+      history.append([{role: 'user', content: [{type: 'text', text: 'committed'}], timestamp: 0}]);
+      const before = history.read();
+      left.database.exec('PRAGMA busy_timeout=0');
+      right.database.exec('BEGIN IMMEDIATE');
+      try {
+        peer.append([{role: 'user', content: [{type: 'text', text: 'uncommitted'}], timestamp: 1}]);
+        assert.deepEqual(history.readActive(), before, '只读快照只能看到已提交记录');
+      } finally { right.database.exec('ROLLBACK'); }
+      assert.deepEqual(history.read(), before);
+      peer.append([{role: 'user', content: [{type: 'text', text: 'peer committed'}], timestamp: 2}]);
+      assert.throws(() => history.log.append([], before.revision), {code: 'conflict'});
+      assert.equal(history.read().entries.length, 2);
+    } finally { left.close(); right.close(); }
+  });
+
+  await test('连续压缩后的索引尾部投影保留工具配对，归档不丢失且摘要迭代一致', async () => {
+    const store = new Store(path.join(directory, 'tail-tool-equivalence.sqlite'));
+    try {
+      const history = new ContextHistory(store, 'tool-tail');
+      const pi = await piCompaction();
+      const user = text => ({role: 'user', content: [{type: 'text', text}], timestamp: 0});
+      const verify = async () => {
+        const full = history.read().entries;
+        const expected = pi.convertToLlm(pi.buildSessionProjection(full).messages);
+        assert.deepEqual(await history.project(), expected);
+        const calls = new Set();
+        for (const message of expected) {
+          if (message.role === 'assistant') for (const block of message.content) {
+            if (block.type === 'toolCall') calls.add(block.id);
+          }
+          if (message.role === 'toolResult') assert(calls.has(message.toolCallId), '工具结果不可孤立');
+        }
+      };
+      history.append([user('old '.repeat(2000)), user('recent turn '.repeat(100)),
+        {role: 'assistant', api: settings.api, provider: settings.provider_id, model: settings.model,
+          content: [{type: 'toolCall', id: 'kept-call', name: 'read', arguments: {path: 'fixture'}}],
+          stopReason: 'toolUse', timestamp: 0, usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0}},
+        {role: 'toolResult', toolCallId: 'kept-call', toolName: 'read',
+          content: [{type: 'text', text: 'result '.repeat(100)}], isError: false, timestamp: 0}]);
+      const originalIds = history.read().entries.map(entry => entry.id);
+      assert.equal((await history.compact(settings, {keepRecentTokens: 30,
+        transport: reply('## Goal\nfirst checkpoint')})).status, 'compacted');
+      await verify();
+      history.append([user('next history '.repeat(2000)), user('latest user turn '.repeat(100))]);
+      let merged = false;
+      assert.equal((await history.compact(settings, {keepRecentTokens: 30, transport: async (url, request) => {
+        merged = request.body.includes('first checkpoint');
+        return reply('## Goal\nsecond checkpoint')();
+      }})).status, 'compacted');
+      assert(merged, '重复压缩必须合并旧摘要');
+      await verify();
+      assert.deepEqual(history.read().entries.slice(0, originalIds.length).map(entry => entry.id), originalIds);
+      assert(history.readActive().entries.length < history.read().entries.length);
+      const revision = history.metadata().revision;
+      assert.throws(() => history.log.append([], revision - 1), {code: 'conflict'});
+      assert.equal(history.metadata().revision, revision);
+    } finally { store.close(); }
+  });
+
+  await test('逐条历史迁移保持审计，最新检查点尾部与完整Pi投影一致，损坏迁移回滚', async () => {
+    const filename = path.join(directory, 'context-row-migration.sqlite');
+    let store = new Store(filename);
+    try {
+      const message = (id, parentId, text) => ({type: 'message', id, parentId,
+        timestamp: new Date(0).toISOString(), message: {role: 'user', timestamp: 0,
+          content: [{type: 'text', text}]}});
+      const entries = [message('a', null, 'archived old'), message('b', 'a', 'first retained'),
+        {type: 'compaction', id: 'c1', parentId: 'b', timestamp: new Date(0).toISOString(),
+          summary: 'first checkpoint', firstKeptEntryId: 'b', tokensBefore: 100},
+        message('d', 'c1', 'second retained'),
+        {type: 'compaction', id: 'c2', parentId: 'd', timestamp: new Date(1).toISOString(),
+          summary: 'second checkpoint', firstKeptEntryId: 'd', tokensBefore: 80},
+        message('e', 'c2', 'latest')];
+      const legacy = {revision: 7, entries};
+      store.put('context-history:migration', legacy);
+      const changesBeforePeek = store.database.prepare('SELECT total_changes() AS n').get().n;
+      assert.deepEqual({...ContextHistory.peek(store, 'migration')}, {checkpoint_count: 2, checkpoint_at: new Date(1).toISOString()});
+      assert.equal(store.database.prepare('SELECT total_changes() AS n').get().n, changesBeforePeek);
+      assert.equal(store.database.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='context_log_meta'").get().n, 0);
+      let history = new ContextHistory(store, 'migration');
+      const pi = await piCompaction();
+      const expected = pi.convertToLlm(pi.buildSessionProjection(entries).messages);
+      assert.deepEqual(history.read(), legacy);
+      assert.deepEqual(await history.project(), expected);
+      assert.deepEqual(history.readActive().entries.map(entry => entry.id), ['d', 'c2', 'e']);
+      history.append([{role: 'user', content: [{type: 'text', text: 'new append'}], timestamp: 2}]);
+      assert.deepEqual(store.get('context-history:migration'), legacy, '迁移备份不被重写');
+      assert.equal(history.metadata().revision, 8);
+      assert.equal(history.metadata().checkpoint_count, 2);
+      store.close();
+      store = new Store(filename);
+      history = new ContextHistory(store, 'migration');
+      assert.equal(history.read().entries.length, 7);
+      assert.equal(history.readActive().entries.length, 4);
+      assert(JSON.stringify(await history.project()).includes('new append'));
+      store.put('context-history:invalid', {revision: 1, entries: [entries[0], entries[0]]});
+      const invalid = new ContextHistory(store, 'invalid');
+      assert.throws(() => invalid.read());
+      assert.equal(store.database.prepare('SELECT count(*) AS n FROM context_log_entry WHERE history_key=?')
+        .get('context-history:invalid').n, 0);
+      assert.equal(store.database.prepare('SELECT count(*) AS n FROM context_log_meta WHERE history_key=?')
+        .get('context-history:invalid').n, 0);
+      assert.equal(store.get('context-history:invalid').entries.length, 2);
+    } finally { store.close(); }
+  });
 
   await test('真实本机HTTP挂起摘要在停止后断开连接，客户端释放压缩锁', async () => {
     const started = Promise.withResolvers();
