@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {pi} from './pi.mjs';
 import {ensure, HarnessError, resolveCredential} from './config.mjs';
 
 const text = content => typeof content === 'string' ? content :
@@ -35,7 +36,13 @@ function requestContext(settings, context) {
       const calls = message.content.filter(block => block.type === 'toolCall').map(block => ({
         id: block.id, type: 'function', function: {name: encode(block.name), arguments: JSON.stringify(block.arguments)}
       }));
-      return {role: 'assistant', content: text(message.content) || null, ...(calls.length ? {tool_calls: calls} : {})};
+      const reasoning = message.content.filter(block => block.type === 'thinking')
+        .map(block => block.thinking ?? '').join('');
+      const reasoningProvider = /deepseek/i.test(settings.provider_id) ||
+        new URL(settings.base_url).hostname === 'api.deepseek.com';
+      return {role: 'assistant', content: text(message.content) || null,
+        ...(reasoningProvider && reasoning ? {reasoning_content: reasoning} : {}),
+        ...(calls.length ? {tool_calls: calls} : {})};
     }
     return {role: 'user', content: text(message.content)};
   });
@@ -193,16 +200,37 @@ export async function complete(settings, context, signal, transport, {workspaceR
       body, signal: combined, redirect: 'error'
     });
     if (!transport) onProviderResponse?.(response.status);
-    ensure(response.ok, `http_${response.status}`, `provider HTTP ${response.status}；响应正文未写入日志`);
+    if (!response.ok) {
+      const error = new HarnessError(`http_${response.status}`, `provider HTTP ${response.status}；响应正文未写入日志`);
+      if (settings.compaction?.enabled && [400, 413, 422].includes(response.status)) {
+        // 正文仅用于 Pi 原生分类，不挂到异常、日志或持久记录上。
+        const {isContextOverflow} = await pi();
+        const body = typeof response.text === 'function' ? await response.text() : '';
+        error.contextOverflow = isContextOverflow({stopReason: 'error', provider: settings.provider_id,
+          errorMessage: body.slice(0, 16384)});
+      }
+      throw error;
+    }
     if (stream) return streamedChoice(response, combined);
     const reply = await response.json();
     combined.throwIfAborted();
     ensure(reply.choices?.[0]?.message, 'response', '缺少 choices[0].message');
-    return reply.choices[0];
+    return {...reply.choices[0], providerUsage: reply.usage};
   };
   let choice = await send(request.max_tokens);
   if (choice.finish_reason === 'length' && retryOutput > request.max_tokens) {
     choice = await send(retryOutput);
   }
-  return assistant(settings, choice.message, choice.finish_reason === 'length' ? 'length' : 'stop', names);
+  const result = assistant(settings, choice.message, choice.finish_reason === 'length' ? 'length' : 'stop', names);
+  const usage = choice.providerUsage;
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  result.usageKnown = Boolean(usage && valid(usage.prompt_tokens) && valid(usage.completion_tokens));
+  if (result.usageKnown) {
+    const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
+    const cacheRead = valid(cached) ? Math.min(cached, usage.prompt_tokens) : 0;
+    result.usage = {...result.usage, input: usage.prompt_tokens - cacheRead,
+      output: usage.completion_tokens, cacheRead,
+      totalTokens: usage.prompt_tokens + usage.completion_tokens};
+  }
+  return result;
 }

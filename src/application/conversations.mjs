@@ -320,7 +320,7 @@ export class ConversationApplication extends Application {
       if (now - (entry.lastUsed ?? 0) < IDLE_CONVERSATION_MS) continue;
       const service = entry.application.teamService;
       try {
-        if (service.running.size) continue;
+        if (service.running.size || service.compacting?.size) continue;
         // 核查等待仍由该实例的定时器负责到期唤醒，关闭库会丢失自动恢复职责。
         if (service.ledger.nextWaitDeadline() !== null) continue;
         if (service.dispatches.pending(service.generation.current()).length) continue;
@@ -473,6 +473,21 @@ export class ConversationApplication extends Application {
       try { dispatchId = decodeURIComponent(resource[1]); }
       catch { ensure(false, 'not_found', '派发不存在'); }
       return application.teamService.resolveDispatch(dispatchId, body?.action);
+    }
+    if (resource.length === 3 && resource[0] === 'agents' && resource[2] === 'compact' && method === 'POST') {
+      let agent;
+      try { agent = decodeURIComponent(resource[1]); }
+      catch { ensure(false, 'not_found', 'Agent 不存在'); }
+      ensure(body && typeof body === 'object' && !Array.isArray(body) &&
+        Object.keys(body).every(key => key === 'instructions'), 'config', '压缩只接受 instructions');
+      return application.teamService.compactAgent(agent, body);
+    }
+    if (resource.length === 3 && resource[0] === 'agents' && resource[2] === 'reception' &&
+      ['GET', 'PATCH'].includes(method)) {
+      let agent;
+      try { agent = decodeURIComponent(resource[1]); }
+      catch { ensure(false, 'not_found', 'Agent 不存在'); }
+      return application.teamService.agentReception(agent, method === 'PATCH' ? body : undefined);
     }
     if (resource.length === 3 && resource[0] === 'agents' && resource[2] === 'transcript' &&
       method === 'GET') {

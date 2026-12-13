@@ -50,6 +50,27 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 构建工作台用 `pnpm --dir src/interfaces/web build`，会话专项回归用 `node src/interfaces/cli/main.mjs accept --stage conversations`。
 
+### 会话内暂时屏蔽
+
+右侧「Agent」卡片提供「暂时屏蔽／恢复接收」，替代手动唤醒。屏蔽不删除成员、不改其他会话：中止该成员当前运行，停止接收用户和队友消息，点对点发送／回复及核查邀请会返回 `agent_blocked`。恢复不自动运行，也不补投此前消息；可发送新消息或 `@成员` 继续工作。屏蔽状态随会话持久化。
+
+对应统一接口：`GET /api/v2/conversations/:session/agents/:agent/reception`；`PATCH` 同路径，正文 `{"blocked":true}` 或 `{"blocked":false}`。成员状态投影含 `blocked`。
+
+每轮运行开始时附加同组队友快照（成员、版本、配置档、运行／接收状态）；状态变化以独立 `user` 角色的 Harness 通知追加，标注非用户指令，不修改已渲染消息。此策略保留消息前缀，但不保证供应商 KV cache 实际命中率。压缩成功时，检查点会保存一份最新队友快照；失败不提交新快照。
+
+### 上下文压缩（Pi 1.7.0）
+
+直接复用已安装 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。除 agent-core/pi-ai 外，现在压缩功能同样需要 `PI_MODULES_ROOT` 下的 `pi-coding-agent@1.7.0`。
+
+- 手动：`/compact @Agent [摘要侧重点]`，或右侧成员卡片「压缩上下文」。接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
+- 自动：在供应商 profile 显式配置 `compaction`，例如 `{"enabled":true,"contextWindow":65536,"reserveTokens":16384,"keepRecentTokens":20000}`。窗口必须按实际模型填写；示例不代表模型能力检测结果。未配置时不自动触发。项目覆盖层不可扩大该配置。
+- 预算：团队运行启用自动压缩后，以 token 窗口替代旧 `max_context_chars` 字符闸门；固定规范与个人提示词计入触发及发送前检查。未启用自动压缩或非团队运行仍保留原字符闸门。预留量必须覆盖 `max_output`。
+- 触发：模型请求前按 Pi token 估算及预留阈值检查，工具结果已追加后再切分，不拆工具结果。旧历史生成摘要并保留近期消息；再次压缩合并旧摘要。
+- 保存：原始消息不删除，追加摘要检查点与保留边界。模型请求使用压缩投影，同会话同 Agent 后续运行接续；重开数据库恢复相同投影。失败、取消或并发变更不提交过期摘要。
+- 缓存：普通请求只追加；压缩时重建摘要和保留尾部，固定规范和个人提示词独立注入。摘要采用 Pi 一次性摘要策略；供应商特定缓存参数仅在适配器支持时有效，未测量 KV 命中率，不保证压缩前历史缓存继续命中。
+- 溢出恢复：启用自动压缩的团队运行中，沿用 Pi 的 `isContextOverflow`／`isRecoverableLength` 判据。HTTP 400/413/422 的正文只在内存分类，匹配明确溢出模式才允许恢复；提前 `length` 必须有可信 token 用量且输出小于原始上限。每次运行最多一次强制压缩并重新请求，不将放弃的响应加入模型历史，不重新执行已经完成的工具。该路径不叠加旧的提高输出上限重试。用量未知、401、正常输出耗尽、摘要失败或取消不自动重试。截断工具批次仍整批零执行并停止，不恢复解析半截参数。流式用量尚不识别，因此流式 `length` 不触发恢复。
+- 边界：最新单条输入无法安全压缩或压缩后仍超阈值时明确停止，不静默丢弃。Rust 命令解析模式尚未支持 `/compact`；当前正式 Node/JS 解析入口支持。
+
 ## 原语
 
 聊天框输入以 `/` 开头即由 Harness 解析，不交给模型自由发挥。普通聊天广播给当前会话全员：空闲成员立即处理，忙碌成员不中断。

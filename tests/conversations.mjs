@@ -7,6 +7,7 @@ import {ConversationApplication} from '../src/application/conversations.mjs';
 import {config, loadProfiles} from '../src/infrastructure/config.mjs';
 import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
+import {ContextHistory, contextProjection} from '../src/application/context-history.mjs';
 import {callReply, reply} from './accept.mjs';
 
 const BASE = '/api/v2/conversations';
@@ -40,6 +41,372 @@ export async function conversationTests(stage, test, settings, directory, root) 
         store.close();
       }};
   };
+
+  await test('工具已执行后提前length触发真实Pi压缩并恢复，不重放事项创建', async () => {
+    let calls = 0;
+    let summaries = 0;
+    const wires = [];
+    const handle = fixture('recover-after-tool', async (url, request) => {
+      const wire = JSON.parse(request.body);
+      if (!wire.tools?.length) { summaries++; return reply('## Goal\n保留已创建事项，不重复执行。recovery checkpoint')(); }
+      wires.push(wire);
+      if (++calls === 1) return callReply('team_event', {action: 'create', kind: 'item', title: '恢复不得重建事项'}, 'recovery-created');
+      if (calls === 2) return {ok: true, json: async () => ({
+        choices: [{finish_reason: 'length', message: {content: 'discard recovery partial'}}],
+        usage: {prompt_tokens: 500, completion_tokens: 2}})};
+      assert(JSON.stringify(wire.messages).includes('recovery checkpoint'));
+      assert(!JSON.stringify(wire.messages).includes('discard recovery partial'));
+      return callReply('stop_working', {action: 'stop', reason: '不重复执行'}, 'recovery-stop');
+    }, {profiles: {alpha: {...settings, tools, max_output: 100, compaction: {
+      enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 100}}}});
+    try {
+      const record = await handle.post(BASE, {title: '真实压缩恢复', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const history = new ContextHistory(service.store, 'agent:A');
+      history.append([{role: 'user', content: [{type: 'text', text: 'old safe context '.repeat(200)}], timestamp: 0}]);
+      const result = await handle.post(`${BASE}/${record.id}/run`, {agent: 'A', prompt: '创建一次测试事项。'+ '继续当前回合，不重做旧操作。'.repeat(50)});
+      assert.equal(result.status, 'ended');
+      assert.equal(summaries, 1);
+      assert.equal(calls, 3);
+      assert.equal(service.ledger.listEvents().filter(event => event.title === '恢复不得重建事项').length, 1);
+      assert.equal(history.read().entries.filter(entry => entry.type === 'compaction').length, 1);
+    } finally { await handle.close(); }
+  });
+
+  await test('实际工具执行后硬停止，替代运行读取执行结果和中断通知且不重复副作用', async () => {
+    const waiting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let turn = 0;
+    const wires = [];
+    const handle = fixture('cancel-completed-history', async (url, request) => {
+      const wire = JSON.parse(request.body);
+      wires.push(wire);
+      if (++turn === 1) return callReply('team_event', {action: 'create', kind: 'item', title: '取消前已提交事项'}, 'pre-cancel-created');
+      if (turn === 2) {
+        waiting.resolve();
+        await release.promise;
+        return reply('旧运行迟到正文')();
+      }
+      return callReply('stop_working', {action: 'stop', reason: '已读回执，不重复操作'}, 'replacement-stop');
+    });
+    try {
+      const record = await handle.post(BASE, {title: '实际取消链路', agents: ['A']});
+      const prefix = `${BASE}/${record.id}`;
+      const original = handle.post(`${prefix}/run`, {agent: 'A', prompt: '创建测试事项后等待'});
+      await waiting.promise;
+      await handle.post(`${prefix}/stop`, {});
+      release.resolve();
+      assert.equal((await original).status, 'interrupted');
+      const result = await handle.post(`${prefix}/run`, {agent: 'A', prompt: '读取中断证据，不重复已完成操作'});
+      assert.equal(result.status, 'ended');
+      const sent = JSON.stringify(wires.at(-1).messages);
+      assert(sent.includes('pre-cancel-created'));
+      assert(sent.includes('Harness 执行中断通知'));
+      assert(!sent.includes('旧运行迟到正文'));
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      assert.equal(service.ledger.listEvents().filter(event => event.title === '取消前已提交事项').length, 1);
+    } finally { release.resolve(); await handle.close(); }
+  });
+
+  await test('硬取消保留完成工具回执并明确未知调用，重复停止不重复追加', async () => {
+    const handle = fixture('interrupted-context-receipt');
+    try {
+      const record = await handle.post(BASE, {title: '中断回执', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const session = service.runtime.session(settings);
+      Object.assign(session, {teamRun: true, actor: 'A', status: 'running', pendingTools: ['unknown-call'],
+        messages: [{role: 'toolResult', toolCallId: 'completed-call', toolName: 'write',
+          content: [{type: 'text', text: '已写入副作用证据'}], isError: false, timestamp: 0}]});
+      service.store.put(`session:${session.id}`, session);
+      service.runtime.hardStopActor('A', '取消验收');
+      const history = new ContextHistory(service.store, 'agent:A');
+      const before = history.read();
+      const projected = JSON.stringify(await history.project());
+      assert(projected.includes('completed-call'));
+      assert(projected.includes('已写入副作用证据'));
+      assert(projected.includes('unknown-call'));
+      assert(projected.includes('结果未知'));
+      service.runtime.hardStopActor('A', '再次取消');
+      assert.deepEqual(history.read(), before);
+    } finally { await handle.close(); }
+  });
+
+  await test('工具失败收尾保留已执行结果，下一轮不遗忘已创建事项', async () => {
+    let turn = 0;
+    const wires = [];
+    const handle = fixture('failed-tail-history', async (url, request) => {
+      wires.push(JSON.parse(request.body));
+      turn++;
+      if (turn === 1) return callReply('team_event', {action: 'create', kind: 'item', title: '已完成副作用标记'}, 'created-before-error');
+      if (turn === 2) return callReply('team_event', {action: 'update', event_id: 'E-does-not-exist', patch: {title: '不得更新'}}, 'failed-after-create');
+      if (turn === 3) return reply('未修复的错误不得当作成功')();
+      return callReply('stop_working', {action: 'stop', reason: '不重做已完成操作'}, 'next-run-stop');
+    });
+    try {
+      const record = await handle.post(BASE, {title: '错误尾部保存', agents: ['A']});
+      const prefix = `${BASE}/${record.id}`;
+      const first = await handle.post(`${prefix}/run`, {agent: 'A', prompt: '先创建测试事项，再读取不存在的事项'});
+      assert.equal(first.status, 'error');
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const history = await new ContextHistory(service.store, 'agent:A').project();
+      assert(history.some(message => message.role === 'toolResult' && message.toolCallId === 'failed-after-create'));
+      const next = await handle.post(`${prefix}/run`, {agent: 'A', prompt: '继续，不重做已完成操作'});
+      assert.equal(next.status, 'ended');
+      assert(wires.at(-1).messages.some(message => message.role === 'tool' && message.tool_call_id === 'created-before-error'));
+      assert(wires.at(-1).messages.some(message => message.role === 'tool' && message.tool_call_id === 'failed-after-create'));
+      assert.equal(service.ledger.listEvents().filter(event => event.title === '已完成副作用标记').length, 1);
+    } finally { await handle.close(); }
+  });
+
+  await test('摘要期间模型配置变化不提交检查点，也不覆盖原上下文', async () => {
+    let service;
+    const handle = fixture('compact-model-race', async () => {
+      const previous = service.roleModelSettings.bind(service);
+      service.roleModelSettings = (...args) => ({...previous(...args), model: 'changed-during-summary'});
+      return reply('must not commit outdated summary')();
+    });
+    try {
+      const record = await handle.post(BASE, {title: '压缩配置竞态', agents: ['A']});
+      service = handle.app.conversationApps.get(record.id).application.teamService;
+      const base = service.baseAgentSettings.bind(service);
+      service.baseAgentSettings = agent => ({...base(agent), compaction: {
+        enabled: false, contextWindow: 2000, reserveTokens: 200, keepRecentTokens: 20}});
+      const history = new ContextHistory(service.store, 'agent:A');
+      history.append(['old '.repeat(500), 'recent '.repeat(100)].map(text => ({
+        role: 'user', content: [{type: 'text', text}], timestamp: 0})));
+      const before = history.read();
+      await assert.rejects(service.compactAgent('A'), {code: 'conflict'});
+      assert.deepEqual(history.read(), before);
+      assert.equal(service.compacting.size, 0);
+    } finally { await handle.close(); }
+  });
+
+  await test('手动指令/API压缩共享检查点，下一次运行使用摘要并保留工具配对', async () => {
+    const wires = [];
+    const profile = {...settings, compaction: {enabled: false, contextWindow: 2000,
+      reserveTokens: 200, keepRecentTokens: 30}};
+    const handle = fixture('manual-compaction-command', async (url, request) => {
+      const wire = JSON.parse(request.body);
+      wires.push(wire);
+      if (!wire.tools?.length) return reply('## Goal\nmanual checkpoint marker')();
+      return callReply('stop_working', {action: 'stop', reason: 'fixture finished'}, `stop-${wires.length}`);
+    }, {profiles: {alpha: profile}});
+    try {
+      const record = await handle.post(BASE, {title: '手动压缩', agents: ['A']});
+      const prefix = `${BASE}/${record.id}`;
+      await handle.post(`${prefix}/run`, {agent: 'A', prompt: 'old unique raw text '.repeat(200)});
+      await handle.post(`${prefix}/run`, {agent: 'A', prompt: 'recent material '.repeat(40)});
+      const result = await handle.post(`${prefix}/chat`, {text: '/compact @A 保留当前目标', run: false});
+      assert.equal(result.kind, 'compact');
+      assert.equal(result.status, 'compacted');
+      const noChange = await handle.post(`${prefix}/agents/A/compact`, {});
+      assert.equal(noChange.status, 'not_needed');
+      await handle.post(`${prefix}/run`, {agent: 'A', prompt: 'after manual compact'});
+      const sent = wires.at(-1).messages;
+      assert(JSON.stringify(sent).includes('manual checkpoint marker'));
+      assert.equal(JSON.stringify(sent).includes('old unique raw text'), false);
+      const toolIds = new Set();
+      for (const message of sent) {
+        for (const call of message.tool_calls ?? []) toolIds.add(call.id);
+        if (message.role === 'tool') assert(toolIds.has(message.tool_call_id));
+      }
+      await assert.rejects(handle.post(`${prefix}/chat`, {text: '/compact', run: false}), {code: 'command'});
+      await assert.rejects(handle.post(`${prefix}/agents/A/compact`, {bad: true}), {code: 'config'});
+    } finally { await handle.close(); }
+  });
+
+  await test('自动压缩按 Pi 阈值提交检查点，固定前缀保留，后续只追加新消息', async () => {
+    const store = new Store(path.join(directory, 'automatic-compaction.sqlite'));
+    try {
+      const history = new ContextHistory(store, 'auto');
+      const settingsWithCompaction = config({...settings, compaction: {
+        contextWindow: 2000, reserveTokens: 200, keepRecentTokens: 100}});
+      let summaries = 0;
+      const project = contextProjection(history, {settings: settingsWithCompaction, transport: async () => {
+        summaries++;
+        return reply('## Goal\n自动压缩检查点')();
+      }});
+      const fixed = {role: 'system', content: 'fixed harness instructions'};
+      const user = text => ({role: 'user', content: [{type: 'text', text}], timestamp: 0});
+      const messages = [fixed, user('old history '.repeat(1000)), user('recent question '.repeat(100))];
+      const first = await project({messages});
+      assert.equal(summaries, 1);
+      assert.deepEqual(first.messages[0], fixed);
+      assert(JSON.stringify(first.messages).includes('自动压缩检查点'));
+      assert.equal(JSON.stringify(first.messages).includes('old history'), false);
+      assert.equal(history.read().entries.filter(entry => entry.type === 'compaction').length, 1);
+      const second = await project({messages: [...messages, user('next question')]});
+      assert.equal(summaries, 1);
+      assert.deepEqual(second.messages.slice(0, first.messages.length), first.messages);
+      assert(JSON.stringify(second.messages.at(-1)).includes('next question'));
+      assert.throws(() => config({...settings, compaction: {contextWindow: 100}}), {code: 'config'});
+    } finally { store.close(); }
+  });
+
+  await test('Pi 压缩检查点重开恢复，原始历史保留，失败及并发变更不提交摘要', async () => {
+    const databasePath = path.join(directory, 'context-checkpoint.sqlite');
+    let store = new Store(databasePath);
+    const user = text => ({role: 'user', content: [{type: 'text', text}], timestamp: 0});
+    try {
+      let history = new ContextHistory(store, 'A');
+      history.append([user('early history '.repeat(300)), user('recent request'),
+        {role: 'assistant', content: [{type: 'text', text: 'recent response'}], timestamp: 0,
+          stopReason: 'stop', usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0}}]);
+      const original = JSON.stringify(history.read().entries);
+      await assert.rejects(history.compact(settings, {keepRecentTokens: 5,
+        transport: async () => { throw new Error('injected summary failure'); }}));
+      assert.equal(JSON.stringify(history.read().entries), original);
+      const cancellation = new AbortController();
+      await assert.rejects(history.compact(settings, {keepRecentTokens: 5, signal: cancellation.signal,
+        transport: async () => {
+          cancellation.abort(new Error('fixture user cancellation'));
+          return reply('must not commit late summary')();
+        }}));
+      assert.equal(JSON.stringify(history.read().entries), original);
+      const result = await history.compact(settings, {keepRecentTokens: 5,
+        transport: reply('## Goal\ncheckpoint fixture'),
+        snapshot: () => user('checkpoint peer-state fixture')});
+      assert.equal(result.status, 'compacted');
+      assert.equal(JSON.stringify(history.read().entries.slice(0, 3)), original);
+      const projection = await history.project();
+      assert(JSON.stringify(projection).includes('checkpoint fixture'));
+      assert(JSON.stringify(projection).includes('checkpoint peer-state fixture'));
+      assert.equal(JSON.stringify(projection).includes('early history'), false);
+      store.close();
+      store = new Store(databasePath);
+      history = new ContextHistory(store, 'A');
+      assert.deepEqual(await history.project(), projection);
+      assert.equal((await history.compact(settings)).status, 'not_needed');
+      history.append([user('additional history '.repeat(300)), user('latest question')]);
+      const checkpoints = history.read().entries.filter(entry => entry.type === 'compaction').length;
+      await assert.rejects(history.compact(settings, {keepRecentTokens: 5, transport: async () => {
+        history.append([user('arrived during summary')]);
+        return reply('outdated checkpoint')();
+      }}), {code: 'conflict'});
+      assert.equal(history.read().entries.filter(entry => entry.type === 'compaction').length, checkpoints);
+      assert(JSON.stringify(await history.project()).includes('arrived during summary'));
+    } finally { store.close(); }
+  });
+
+  await test('实际 provider 请求保留消息前缀，队友变化仅追加而不重渲染初始快照', async () => {
+    const wires = [];
+    let service;
+    const handle = fixture('provider-state-prefix', async (url, request) => {
+      const wire = JSON.parse(request.body);
+      wires.push(wire);
+      if (wires.length === 1) {
+        service.agentReception('B', {blocked: true});
+        return callReply('team_task', {action: 'list'}, 'prefix-read');
+      }
+      return callReply('stop_working', {action: 'stop', reason: '前缀验证完成'}, 'prefix-stop');
+    });
+    try {
+      const record = await handle.post(BASE, {title: '模型前缀验证', agents: ['A', 'B']});
+      service = handle.app.conversationApps.get(record.id).application.teamService;
+      await service.run('A', {prompt: '仅做只读前缀验证'});
+      assert.equal(wires.length, 2);
+      const first = wires[0].messages;
+      const second = wires[1].messages;
+      assert.deepEqual(second.slice(0, first.length), first);
+      assert(first.some(message => message.content?.includes('Harness 队友状态快照')));
+      assert.equal(second.filter(message => message.content?.includes('Harness 队友状态快照')).length, 1);
+      assert(second.slice(first.length).some(message => message.role === 'user' &&
+        message.content?.includes('B 已被屏蔽')));
+      assert.equal(first.some(message => message.content?.includes('B 已被屏蔽')), false);
+    } finally { await handle.close(); }
+  });
+
+  await test('队友快照固定，状态变化追加 user 通知且不改写既有上下文', async () => {
+    const handle = fixture('team-state-append');
+    try {
+      const record = await handle.post(BASE, {title: '追加通知', agents: ['A', 'B']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const snapshot = service.teammateSnapshot('A');
+      const original = JSON.stringify(snapshot);
+      const first = service.ledger.preload('A');
+      const rendered = JSON.stringify(first.messages);
+      service.ledger.putAgentState('B', {state: 'running'});
+      const next = service.ledger.preload('A', {chatCursor: first.chatCursor,
+        inboxCursor: first.inboxCursor, broadcastCursor: first.broadcastCursor});
+      assert(next.messages.some(message => message.role === 'user' &&
+        JSON.stringify(message.content).includes('B') && JSON.stringify(message.content).includes('running')));
+      assert.equal(JSON.stringify(snapshot), original);
+      assert.equal(JSON.stringify(first.messages), rendered);
+      service.agentReception('B', {blocked: true});
+      const blocked = service.ledger.preload('A', {chatCursor: next.chatCursor});
+      assert(blocked.messages.some(message => JSON.stringify(message.content).includes('已被屏蔽')));
+      assert(JSON.stringify(service.teammateSnapshot('A')).includes('blocked'));
+    } finally { await handle.close(); }
+  });
+
+  await test('运行中屏蔽废止旧派发，迟到模型响应不能写入，快速恢复也不能复活旧运行', async () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const handle = fixture('block-inflight', async () => {
+      started.resolve();
+      await release.promise;
+      return callReply('broadcast_to_team', {audience: 'user', text: '旧运行不得发言'}, 'late-after-block');
+    });
+    try {
+      const record = await handle.post(BASE, {title: '屏蔽竞态', agents: ['A']});
+      const prefix = `${BASE}/${record.id}`;
+      await handle.post(`${prefix}/chat`, {text: '只做屏蔽竞态测试'});
+      await started.promise;
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      await handle.app.dispatch('PATCH', `${prefix}/agents/A/reception`, {blocked: true});
+      assert.deepEqual(service.state().running, []);
+      await handle.app.dispatch('PATCH', `${prefix}/agents/A/reception`, {blocked: false});
+      release.resolve();
+      await service.work;
+      assert.equal(service.ledger.listMessages().some(message => message.body === '旧运行不得发言'), false);
+      assert.equal(service.ledger.agentState('A').state, 'idle');
+    } finally {
+      release.resolve();
+      await handle.close();
+    }
+  });
+
+  await test('会话屏蔽持久化、拒绝点对点且恢复不补投，其他会话不受影响', async () => {
+    const handle = fixture('agent-reception');
+    try {
+      const record = await handle.post(BASE, {title: '屏蔽隔离', agents: ['A', 'B']});
+      const prefix = `${BASE}/${record.id}`;
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const patch = blocked => handle.app.dispatch('PATCH', `${prefix}/agents/B/reception`, {blocked});
+      await patch(true);
+      assert.equal(service.ledger.isAgentBlocked('B'), true);
+      assert.equal(handle.app.teamService.ledger.isAgentBlocked('B'), false);
+      assert.throws(() => service.ledger.appendMessage({kind: 'direct', source: 'A', targets: ['B'], text: '不得投递'}), {code: 'agent_blocked'});
+      await handle.post(`${prefix}/chat`, {text: '屏蔽期间消息', run: false});
+      assert.deepEqual(service.ledger.preload('B').messages, []);
+      const addressed = await handle.post(`${prefix}/chat`, {text: '@B 不可唤醒', run: false});
+      assert.equal(addressed.message.targets.includes('B'), false);
+      service.persistDispatch(['B'], {inboxSeq: 999}, service.generation.current());
+      assert.equal(service.dispatches.pending(service.generation.current()).some(row => row.agent === 'B'), false);
+      const tools = ledgerTools(service.ledger, {actor: 'A', participants: ['A', 'B']});
+      const direct = await tools.find(tool => tool.name === 'send_message_to_team_member').execute('blocked-send',
+        {action: 'send', targets: ['B'], text: '不应该投递'});
+      assert.equal(direct.details.code, 'agent_blocked');
+      assert.equal(direct.details.recoverable, true);
+      const event = service.ledger.createEvent({title: '核查拦截', createdBy: 'A', assignee: ['A']});
+      const review = await tools.find(tool => tool.name === 'satisfy_item').execute('blocked-review',
+        {action: 'request', event_id: event.id, reviewer: 'B', evidence: '测试证据'});
+      assert.equal(review.details.code, 'agent_blocked');
+      await assert.rejects(service.run('B'), {code: 'agent_blocked'});
+      const entry = handle.app.conversationApps.get(record.id);
+      entry.store.close();
+      handle.app.conversationApps.delete(record.id);
+      const reopened = handle.app.openConversation(record).teamService;
+      assert.equal(reopened.ledger.isAgentBlocked('B'), true);
+      await patch(false);
+      const state = reopened.ledger.agentState('B');
+      const pending = reopened.ledger.preload('B', {chatCursor: state.chat_cursor,
+        inboxCursor: state.inbox_cursor, broadcastCursor: reopened.store.get('team-broadcast-seen:B')});
+      assert.equal(JSON.stringify(pending.messages).includes('屏蔽期间消息'), false);
+      await handle.post(`${prefix}/chat`, {text: '恢复后新消息', run: false});
+      assert.equal(JSON.stringify(reopened.ledger.preload('B', {chatCursor: state.chat_cursor})).includes('恢复后新消息'), true);
+    } finally { await handle.close(); }
+  });
 
   await test('创建会话部分失败回滚目录并关闭新实例，已有会话保持可用', async () => {
     const handle = fixture('conversation-create-failure');
@@ -313,7 +680,9 @@ export async function conversationTests(stage, test, settings, directory, root) 
         {action: 'create', title: 'must not exist'}, 'settings-denied-native');
       if (input === 'deny basic') return callReply('write',
         {path: 'must-not-exist.txt', content: 'denied'}, 'settings-denied-basic');
-      if (input === 'empty send' && !wire.messages.some(message => message.role === 'tool')) {
+      // 跨轮保留历史后，只检查当前用户回合是否已有工具结果。
+      const currentTurn = wire.messages.slice(wire.messages.findLastIndex(message => message.role === 'user' && message.content === input));
+      if (input === 'empty send' && !currentTurn.some(message => message.role === 'tool')) {
         return callReply('send_message_to_team_member',
           {action: 'send', targets: ['B'], text: 'send with only core'}, 'settings-send');
       }

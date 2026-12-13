@@ -15,7 +15,7 @@ export function ensure(condition, code, message) {
 
 const fields = new Set(['provider_id', 'base_url', 'api', 'model', 'credential_ref', 'system_prompt',
   'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
-  'retries', 'network', 'tools']);
+  'retries', 'network', 'tools', 'compaction']);
 const projectFields = new Set(['system_prompt', 'timeout_ms', 'max_output', 'max_turns', 'max_context_chars']);
 const envReference = /^env:[A-Z_][A-Z0-9_]*$/;
 const baizhiReference = 'auth_tokens:baizhi_api_key';
@@ -82,6 +82,23 @@ export function config(input, project = {}, explicit = {}) {
   if (result.length_retry_max_output !== undefined) {
     ensure(Number.isInteger(result.length_retry_max_output) && result.length_retry_max_output > 0 &&
       result.length_retry_max_output <= 65536, 'config', '非法 length_retry_max_output');
+  }
+  if (result.compaction !== undefined) {
+    const value = result.compaction;
+    ensure(value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.keys(value).every(key => ['enabled', 'contextWindow', 'reserveTokens', 'keepRecentTokens'].includes(key)),
+    'config', 'compaction 须为明确的压缩配置对象');
+    const compaction = {enabled: true, reserveTokens: 16384, keepRecentTokens: 20000, ...value};
+    ensure(typeof compaction.enabled === 'boolean', 'config', 'compaction.enabled 须为布尔值');
+    for (const field of ['contextWindow', 'reserveTokens', 'keepRecentTokens']) {
+      ensure(Number.isInteger(compaction[field]) && compaction[field] > 0 && compaction[field] <= 2000000,
+        'config', `非法 compaction.${field}`);
+    }
+    ensure(compaction.reserveTokens + compaction.keepRecentTokens < compaction.contextWindow,
+      'config', '压缩保留量与预留量之和必须小于上下文窗口');
+    ensure(!compaction.enabled || compaction.reserveTokens >= result.max_output,
+      'config', '自动压缩预留 token 不能小于 max_output');
+    result.compaction = compaction;
   }
   result.retries ??= 0;
   ensure(result.retries === 0, 'config', '第一版不自动重试');

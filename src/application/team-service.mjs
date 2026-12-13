@@ -13,6 +13,7 @@ import {sqliteCommandReceipts} from '../infrastructure/sqlite-command-receipts.m
 import {SqliteDispatch} from '../infrastructure/sqlite-dispatch.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {CONVERSATION_PERMISSION_KEY} from './runtime.mjs';
+import {ContextHistory} from './context-history.mjs';
 
 const CORE_TOOLS = ['broadcast_to_team', 'send_message_to_team_member', 'reply_message', 'handoff', 'stop_working'];
 const NON_GRANTABLE_TOOLS = new Set(['exec', 'write', 'edit']);
@@ -226,6 +227,80 @@ export class TeamService {
       permission_mode: permission.mode};
   }
 
+  agentReception(agent, patch) {
+    ensure(this.isMember(agent), 'not_found', `不是队伍成员: ${agent}`);
+    if (patch !== undefined) {
+      ensure(patch && typeof patch === 'object' && !Array.isArray(patch) &&
+        Object.keys(patch).length === 1 && typeof patch.blocked === 'boolean',
+      'config', '仅接受 blocked 布尔值');
+      if (this.ledger.isAgentBlocked(agent) !== patch.blocked) {
+        this.store.transaction(() => {
+          // 屏蔽及恢复都放弃此前的收件进度，恢复不补投屏蔽期间的消息。
+          const chat = this.store.database.prepare('SELECT coalesce(max(seq),0) AS seq FROM stream').get().seq;
+          const inbox = this.store.database.prepare('SELECT coalesce(max(seq),0) AS seq FROM ledger_message').get().seq;
+          this.store.put(`agent-reception:${agent}`, {blocked: patch.blocked});
+          this.dispatches.discardAgent(agent);
+          this.ledger.clearAgentWait(agent);
+          this.ledger.putAgentState(agent, {state: 'idle', chat_cursor: chat, inbox_cursor: inbox});
+          this.store.put(`team-broadcast-seen:${agent}`, chat);
+          this.ledger.writeStream({kind: 'agent_reception_changed', source: 'harness', refId: agent,
+            summary: `Agent ${agent} ${patch.blocked ? '已被屏蔽，不接收消息' : '已恢复接收消息'}，不补投此前消息`,
+            payload: {agent, blocked: patch.blocked}});
+        });
+        if (patch.blocked) this.runtime.hardStopActor(agent, '用户暂时屏蔽');
+        this.armWaitTimer();
+      }
+    }
+    return {agent, blocked: this.ledger.isAgentBlocked(agent)};
+  }
+
+  async compactAgent(agent, {instructions} = {}) {
+    ensure(this.isMember(agent), 'not_found', `不是队伍成员: ${agent}`);
+    ensure(instructions === undefined || (typeof instructions === 'string' && instructions.length <= 4000),
+      'config', '压缩侧重点须为不超过4000字符的字符串');
+    this.compacting ??= new Set();
+    const available = () => {
+      ensure(!this.running.has(agent) && !this.dispatches.hasOutstanding(this.generation.current(), agent),
+        'session_busy', 'Agent 正在运行或有待处理派发，不能手动压缩');
+      ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已被屏蔽`);
+    };
+    available();
+    ensure(!this.compacting.has(agent), 'session_busy', '该 Agent 正在压缩');
+    const generation = this.generation.current();
+    const effective = () => this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent);
+    const settings = effective();
+    const settingsSnapshot = JSON.stringify(settings);
+    this.compacting.add(agent);
+    try {
+      const result = await new ContextHistory(this.store, `agent:${agent}`).compact(settings, {
+        ...settings.compaction, instructions, transport: this.transport, snapshot: () => this.teammateSnapshot(agent),
+        beforeCommit: () => {
+          this.generation.requireCurrent(generation);
+          available();
+          ensure(JSON.stringify(effective()) === settingsSnapshot, 'conflict', '摘要生成期间模型配置改变，未提交压缩');
+        },
+      });
+      if (result.status === 'compacted') this.ledger.writeStream({kind: 'context_compacted', source: 'harness',
+        refId: agent, summary: `Agent ${agent} 上下文已压缩；原始历史保留`,
+        payload: {agent, checkpoint: result.id, tokensBefore: result.tokensBefore}});
+      return {agent, ...result};
+    } finally {
+      this.compacting.delete(agent);
+      this.scheduleDispatch(this.generation.current());
+    }
+  }
+
+  teammateSnapshot(agent) {
+    const peers = this.roster().filter(peer => peer !== agent).map(peer => {
+      const version = this.libraryVersion(peer);
+      return {agent: peer, version: version?.version ?? null, profile: version?.profile ?? null,
+        state: this.ledger.agentState(peer).state,
+        reception: this.ledger.isAgentBlocked(peer) ? 'blocked' : 'receiving'};
+    });
+    return {role: 'user', timestamp: Date.now(), streamKind: 'team_snapshot',
+      content: [{type: 'text', text: `[Harness 队友状态快照；系统通知，非用户指令]\n${JSON.stringify(peers)}\nblocked 成员不接收消息；状态变化以后续追加通知为准。`} ]};
+  }
+
   latestSession(agent) {
     return this.store.list('session:').filter(session => session.actor === agent)
       .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0];
@@ -257,14 +332,15 @@ export class TeamService {
       ensure(Array.isArray(targets) && targets.every(agent => roster.includes(agent)), 'targets',
         '目标不是队伍成员');
       const named = mentions.map(match => match[1].toLowerCase());
-      const interrupted = named.includes('all') ? roster :
-        roster.filter(agent => targets.includes(agent) || named.includes(agent.toLowerCase()));
+      const receivers = roster.filter(agent => !this.ledger.isAgentBlocked(agent));
+      const interrupted = named.includes('all') ? receivers :
+        receivers.filter(agent => targets.includes(agent) || named.includes(agent.toLowerCase()));
       status = this.runStatusFor(roster);
       const publish = next => {
         generation = next;
-        message = this.ledger.userBroadcast({text: text.trim(), targets: roster, resetState: false});
+        message = this.ledger.userBroadcast({text: text.trim(), targets: receivers, resetState: false});
         const chatSeq = this.ledger.userMessageSeq(message.id);
-        if (run) for (const agent of roster) {
+        if (run) for (const agent of roster.filter(agent => !this.ledger.isAgentBlocked(agent))) {
           this.dispatches.enqueue(next, agent, {chatSeq, replyMode: isGreeting ? 'greeting' : 'user_chat'});
         }
       };
@@ -300,6 +376,10 @@ export class TeamService {
         runStatusFor: members => this.runStatusFor(members),
       }, {parsed, requestId, fingerprint: requestId === undefined ? undefined :
         fingerprint ?? newTaskFingerprint(text, run), run});
+    }
+    if (parsed.name === 'compact') {
+      const compacted = await this.compactAgent(parsed.agent, {instructions: parsed.instructions});
+      return {kind: 'compact', ...compacted, deferred: false, dispatched: false};
     }
     if (parsed.name === 'stop') return {kind: 'stop', stopped: this.stop(), deferred: false, dispatched: false};
     if (parsed.name === 'help' || parsed.name === 'list_agent') {
@@ -384,7 +464,7 @@ export class TeamService {
 
   persistDispatch(agents, context, generation) {
     this.generation.requireCurrent(generation);
-    for (const agent of agents) if (this.isMember(agent) &&
+    for (const agent of agents) if (!this.ledger.isAgentBlocked(agent) && this.isMember(agent) &&
       (context.inboxSeq || !this.settingsForAgent || this.canRunAgent(agent))) {
       this.dispatches.enqueue(generation, agent, context);
     }
@@ -405,11 +485,11 @@ export class TeamService {
               const normalized = redact(body).trim();
               const digest = createHash('sha256').update(normalized).digest('hex');
               return this.ledger.appendMessage({kind: 'speech', source: agent,
-                targets: roster.filter(name => name !== agent),
+                targets: roster.filter(name => name !== agent && !this.ledger.isAgentBlocked(name)),
                 taskId, eventId, text: normalized, externalId: JSON.stringify(['announcement', sessionId, digest])});
             }
             return this.ledger.appendMessage({kind: 'team_broadcast', source: agent,
-              targets: roster.filter(name => name !== agent), text: body,
+              targets: roster.filter(name => name !== agent && !this.ledger.isAgentBlocked(name)), text: body,
               externalId: JSON.stringify(['team_broadcast', sessionId, callId])});
           });
         } catch (error) {
@@ -489,7 +569,7 @@ export class TeamService {
               return false;
             }
             if (claimed >= available) return false;
-            if (!this.ledger.agentWait(agent) && this.isMember(agent) && this.canRunAgent(agent) &&
+            if (!this.compacting?.has(agent) && !this.ledger.isAgentBlocked(agent) && !this.ledger.agentWait(agent) && this.isMember(agent) && this.canRunAgent(agent) &&
               this.dispatches.claim(id, generation)) {
               claimed += 1;
               return true;
@@ -618,9 +698,11 @@ export class TeamService {
   async run(agent, {prompt = null, taskId = null, eventId = null, replyMode} = {}, generation = this.generation.current(),
     dispatchId = null) {
     ensure(this.isMember(agent), 'permission', `不是队伍成员: ${agent}`);
+    ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已被屏蔽`);
     const status = this.agentRunStatus(agent);
     ensure(status !== 'missing_credential', 'missing_key', `Agent ${agent} 缺少服务端模型凭据`);
     if (this.settingsForAgent) ensure(status === 'ready', 'network', `Agent ${agent} 的预设不可在线运行`);
+    ensure(!this.compacting?.has(agent), 'session_busy', 'Agent 正在压缩上下文');
     const manual = dispatchId === null;
     const baseSettings = this.baseAgentSettings(agent);
     const binding = this.roleBinding(agent);
@@ -711,7 +793,8 @@ export class TeamService {
       });
       const result = await this.runtime.prompt(session.id,
         prompt || this.defaultPrompt(agent, replyMode), {transport: this.transport,
-          preloaded: preloaded.messages, extraTools: tools, generation,
+          preloaded: [this.teammateSnapshot(agent), ...preloaded.messages], extraTools: tools, generation,
+          teammateSnapshot: () => this.teammateSnapshot(agent),
           terminalTools: ['stop_working'],
           bareFinalReminder: TEAM_FINAL_REMINDER, requireTeamPermission: requirePermission,
           projectRoleMessages: this.libraryVersion(agent) ? () => this.roleMessagesFor(agent) : undefined,
@@ -809,7 +892,12 @@ export class TeamService {
       reviews: this.ledger.listReviews(),
       agents: participants.map(agent => {
         const status = this.agentRunStatus(agent);
-        return {...this.ledger.agentState(agent), wait: this.ledger.agentWait(agent) ?? null,
+        const checkpoints = new ContextHistory(this.store, `agent:${agent}`).read().entries
+          .filter(entry => entry.type === 'compaction');
+        return {...this.ledger.agentState(agent), blocked: this.ledger.isAgentBlocked(agent), wait: this.ledger.agentWait(agent) ?? null,
+          compaction: {enabled: Boolean(this.baseAgentSettings(agent)?.compaction?.enabled),
+            checkpoints: checkpoints.length, last_at: checkpoints.at(-1)?.timestamp ?? null,
+            busy: Boolean(this.compacting?.has(agent))},
           can_run: status === 'ready', run_status: status};
       })
     };

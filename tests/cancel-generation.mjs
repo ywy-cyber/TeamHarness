@@ -91,9 +91,10 @@ export async function cancelGenerationTests(stage, test, settings, directory) {
     const replacement = heldResponse();
     const seen = [];
     const {app, store, post, get} = fixture(directory, 'cancel-mention.sqlite', settings, (url, request) => {
-      const body = JSON.parse(request.body).messages.map(message => message.content).join('\n');
+      const messages = JSON.parse(request.body).messages;
+      const body = messages.map(message => message.content).join('\n');
       seen.push(body);
-      if (body.includes('初始仅 A')) return oldA.hold(request);
+      if (messages.filter(message => message.role === 'user').at(-1)?.content === '初始仅 A') return oldA.hold(request);
       if (body.includes('你是Agent A')) return replacement.hold(request);
       if (!body.includes('定向调整')) return firstB.hold(request);
       return callReply('stop_working', {action: 'stop', reason: '完成'}, 'b-stop');

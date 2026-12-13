@@ -3,7 +3,7 @@ import {ensure} from '../infrastructure/config.mjs';
 const nativeLedgerTools = new Set();
 const recoverable = new Set(['grant', 'grant_used', 'grant_expired', 'grant_kind', 'grant_target',
   'arguments', 'task', 'event', 'points', 'targets', 'message', 'review', 'self_review',
-  'review_pending', 'view', 'handoff', 'greeting_reply_required']);
+  'review_pending', 'view', 'handoff', 'greeting_reply_required', 'agent_blocked']);
 
 export const USER_TASK_COMMANDS = new Set(['new_task', 'satisfy_task']);
 
@@ -185,6 +185,7 @@ export function ledgerTools(ledger, {actor, participants = null, sessions = null
         ensure(args.action === 'request', 'arguments', 'satisfy_item只支持request');
         if (participants) ensure(participants.includes(args.reviewer), 'targets',
           `核查者不是队伍成员: ${args.reviewer}`);
+        ensure(!ledger.isAgentBlocked(args.reviewer), 'agent_blocked', `Agent ${args.reviewer} 已被屏蔽，不能接收核查邀请`);
         const result = ledger.requestReview(args.event_id, {requester: actor,
           reviewer: args.reviewer, evidence: args.evidence});
         notify([args.reviewer], {taskId: result.event.task_id, eventId: result.event.id});

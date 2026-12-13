@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {piAgentKernel} from './agent.mjs';
+import {piAgentKernel, orderChannelResults} from './agent.mjs';
+import {ContextHistory, contextProjection} from './context-history.mjs';
 import {toolDispatch} from '../infrastructure/tools.mjs';
 import {isNativeTeamTool, itemAuthorized} from '../domain/team.mjs';
 import {isLedgerTool} from './ledger-tools.mjs';
@@ -101,11 +102,27 @@ export class Runtime {
     this.store.put(`session:${id}`, value);
     return this.view(id);
   }
+  recordInterruptedContext(value, reason) {
+    if (!value.teamRun || !value.actor) return;
+    const receiptKey = `interrupted-context:${value.id}`;
+    if (this.store.get(receiptKey)) return;
+    const completed = value.messages.filter(message => message.role === 'toolResult');
+    const pending = [...value.pendingTools];
+    if (!completed.length && !pending.length) return;
+    new ContextHistory(this.store, `agent:${value.actor}`).append([{role: 'user', timestamp: Date.now(),
+      content: [{type: 'text', text: `[Harness 执行中断通知；非用户指令]\n${JSON.stringify({
+        session: value.id, reason, completedToolResults: completed, pendingToolCalls: pending,
+        rule: '已记录结果的操作不可盲目重做；pending 调用结果未知，须先核对实际副作用。',
+      })}`}]}]);
+    this.store.put(receiptKey, {recorded: true});
+  }
+
   hardStop(reason = '用户硬停止', onStop = () => {}) {
     const stopped = this.generation.stop(generation => {
       const interrupted = [];
       for (const value of this.store.list('session:')) {
         if (!['running', 'pause_requested', 'cancel_requested'].includes(value.status)) continue;
+        this.recordInterruptedContext(value, reason);
         value.status = 'interrupted';
         value.error = [value.error, reason].filter(Boolean).join('\n');
         this.store.put(`session:${value.id}`, value);
@@ -122,6 +139,7 @@ export class Runtime {
     for (const [id, controller] of this.active) {
       const value = this.get(id);
       if (value.actor !== agent) continue;
+      this.recordInterruptedContext(value, reason);
       value.hardStop = true;
       value.status = 'interrupted';
       value.error = [value.error, reason].filter(Boolean).join('\n');
@@ -132,6 +150,7 @@ export class Runtime {
     for (const value of this.store.list('session:')) {
       if (value.actor !== agent || this.active.has(value.id)) continue;
       if (!['running', 'pause_requested', 'cancel_requested'].includes(value.status)) continue;
+      this.recordInterruptedContext(value, reason);
       value.hardStop = true;
       value.status = 'interrupted';
       value.error = [value.error, reason].filter(Boolean).join('\n');
@@ -141,7 +160,7 @@ export class Runtime {
     return stopped;
   }
   async prompt(id, prompt, {transport, extraTools = [], preloaded = [], chatCursor, preloadNext, terminalTools, bareFinalReminder,
-    requireTeamPermission, onProviderContext, projectRoleMessages, generation = this.generation.current()} = {}) {
+    requireTeamPermission, onProviderContext, projectRoleMessages, teammateSnapshot, generation = this.generation.current()} = {}) {
     let value = this.get(id);
     ensure(!value.teamRun || requireTeamPermission, 'permission', '团队会话只能从团队运行入口执行');
     ensure(typeof prompt === 'string' && prompt.trim(), 'prompt', 'prompt不能为空');
@@ -172,8 +191,18 @@ export class Runtime {
         requireTeamPermission?.();
       }});
       const offered = new Set(tools.map(tool => tool.name));
-      const result = await this.kernel.execute(settings, prompt, {transport, messages: [...value.messages, ...preloaded],
+      const history = value.teamRun ? new ContextHistory(this.store, `agent:${value.actor}`) : null;
+      const initialMessages = history ? await history.project() : [];
+      const projection = history ? contextProjection(history, {
+        settings, transport, initialMessages, snapshot: teammateSnapshot, beforeCommit: () => {
+          this.generation.requireCurrent(generation);
+          requireTeamPermission?.();
+        },
+      }) : undefined;
+      const result = await this.kernel.execute(settings, prompt, {transport,
+        messages: [...initialMessages, ...value.messages, ...preloaded],
         preloadNext, terminalTools, bareFinalReminder, onProviderContext, projectRoleMessages,
+        prepareProviderContext: projection,
         tools, signal: controller.signal,
         recoverableTools: extraTools.filter(tool => offered.has(tool.name) &&
           (isNativeTeamTool(tool) || isLedgerTool(tool))).map(tool => tool.name),
@@ -226,6 +255,12 @@ export class Runtime {
         if (!this.generation.isCurrent(generation) || value.hardStop) {
           this.trace.append(terminalEvent(run, {...value, status: 'interrupted'}));
           return;
+        }
+        // 已结束的工具批次即使返回错误也必须保存，避免下一轮忘记已经发生的副作用。
+        // pendingTools 非空仍走 unknown 核对流程，不把未确认批次当作完整上下文。
+        if (projection && !value.pendingTools.length) {
+          // 只记录已经发生的结果，不授予新工具权限；设置撤销不能抹掉执行证据。
+          projection.sync(orderChannelResults({messages: result.messages}));
         }
         value.messages = result.messages;
         value.status = value.status === 'pause_requested' ? 'paused' :

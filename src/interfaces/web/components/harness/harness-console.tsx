@@ -146,7 +146,7 @@ export function HarnessConsole() {
 function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
-  const { state, connected, error, refresh, send, stop, runAgent, search } = useHarness(session.id);
+  const { state, connected, error, refresh, send, stop, setReception, compactAgent, search } = useHarness(session.id);
   const [traceOpen, setTraceOpen] = useState(true);
   const [settingsRequest, setSettingsRequest] = useState<{agent?: string} | null>(null);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
@@ -195,12 +195,23 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     }
   }
 
-  async function handleRun(agent: string) {
+  async function handleCompact(agent: string) {
     try {
-      await runAgent(agent);
-      toast.success(`${agent} 运行结束`);
+      const result = await compactAgent(agent);
+      toast.success(result.status === 'compacted' ? `${agent} 上下文已压缩，原始历史保留` : `${agent} 暂无可压缩的旧上下文`);
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : String(reason));
+      throw reason;
+    }
+  }
+
+  async function handleReception(agent: string, blocked: boolean) {
+    try {
+      await setReception(agent, blocked);
+      toast.success(blocked ? `${agent} 已屏蔽，当前运行已中止` : `${agent} 已恢复接收，不补投旧消息`);
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : String(reason));
+      throw reason;
     }
   }
 
@@ -323,7 +334,8 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
             <WorkTrace
               sessionId={session.id}
               state={state}
-              onRunAgent={handleRun}
+              onReceptionChange={handleReception}
+              onCompact={handleCompact}
               onSelectAgent={(agent) => setViewingAgent(agent)}
               onSearch={search}
               onClose={() => setTraceOpen(false)}

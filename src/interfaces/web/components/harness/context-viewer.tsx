@@ -6,6 +6,8 @@ import { ArrowLeft, Bot, Brain, RefreshCw, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { agentTheme } from "@/lib/agent-theme";
+import { messageCommand } from "@/lib/message-command";
+import { CommandText } from "./command-text";
 import { conversationApi, type AgentTranscript, type TranscriptEntry } from "@/lib/harness-api";
 
 const AGENT_KINDS = new Set(["speech", "chat", "team_broadcast", "direct", "reply"]);
@@ -24,8 +26,9 @@ function ConversationRow({ entry, agent }: { entry: TranscriptEntry; agent: stri
   const fromUser = entry.kind === "user";
   const fromAgent = AGENT_KINDS.has(entry.kind);
   const theme = fromAgent ? agentTheme(entry.from) : undefined;
+  const command = messageCommand(entry.kind, entry.text);
   return (
-    <article {...theme} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
+    <article {...theme} data-message-command={command?.tone} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
       (fromUser || fromAgent) && "py-4", theme && "my-1 rounded-sm px-2.5")}>
       <span aria-hidden="true"
         className={cn("agent-dot mt-1 size-2 rounded-full bg-muted-foreground/40", fromUser && "bg-primary")} />
@@ -34,11 +37,12 @@ function ConversationRow({ entry, agent }: { entry: TranscriptEntry; agent: stri
           <span className={cn("agent-identity font-semibold wrap-anywhere", fromUser && "text-primary", fromAgent && "text-foreground")}>
             {kindLabel(entry, agent)}
           </span>
+          {command && <span className="command-badge">{command.label}</span>}
           {entry.seq ? <span className="tabular-nums">#{entry.seq}</span> : null}
         </header>
         <p className={cn("whitespace-pre-wrap wrap-anywhere leading-relaxed",
           fromUser || fromAgent ? "text-sm text-foreground" : "text-xs text-muted-foreground")}>
-          {entry.text}
+          <CommandText text={entry.text} command={command} />
         </p>
       </div>
     </article>

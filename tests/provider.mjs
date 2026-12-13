@@ -4,8 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {config, loadConfig} from '../src/infrastructure/config.mjs';
-import {complete, wireRequest} from '../src/infrastructure/provider.mjs';
+import {assistant, complete, wireRequest} from '../src/infrastructure/provider.mjs';
 import {runAgent} from '../src/application/agent.mjs';
+import {piCompaction} from '../src/infrastructure/pi.mjs';
+import {compactEntries} from '../src/infrastructure/compaction.mjs';
 import {callReply, reply} from './accept.mjs';
 
 export function checkedWire(request) {
@@ -44,6 +46,161 @@ const choice = (finishReason, message) => ({ok: true,
 const toolCall = (id, name, args) => ({id, type: 'function', function: {name, arguments: args}});
 
 export async function providerTests(stage, test, settings) {
+  if (['P1', 'all'].includes(stage)) await test('恢复压缩失败或取消后不再请求模型，截断工具整批仍零执行', async () => {
+    const configured = config({...settings, max_output: 100, compaction: {
+      enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});
+    for (const mode of ['cancel', 'summary-failure', 'truncated-tools']) {
+      let calls = 0;
+      let executed = 0;
+      const controller = new AbortController();
+      const result = await runAgent(configured, 'failure recovery probe', {
+        signal: controller.signal,
+        tools: [{...tool('write_probe'), execute: async () => { executed++; return {content: []}; }}],
+        prepareProviderContext: async (context, signal, roles, force) => {
+          if (force && mode === 'cancel') controller.abort();
+          if (force && mode === 'summary-failure') throw new Error('summary fixture failure');
+          return context;
+        },
+        transport: async () => {
+          calls++;
+          return {ok: true, json: async () => ({choices: [{finish_reason: 'length', message: {
+            content: 'partial', ...(mode === 'truncated-tools' ? {tool_calls: [toolCall('truncated', 'write_probe', '{}')]} : {})}}],
+            usage: {prompt_tokens: 100, completion_tokens: 2}})};
+        },
+      });
+      assert.notEqual(result.status, 'ended', mode);
+      assert.equal(calls, 1, mode);
+      assert.equal(executed, 0, mode);
+    }
+  });
+  if (['P1', 'all'].includes(stage)) await test('Pi恢复调度限一次，未知用量/正常耗尽不重试，放弃响应不进入历史', async () => {
+    const configured = config({...settings, max_output: 100, compaction: {
+      enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});
+    const response = (output, content = 'abandoned partial') => ({ok: true, json: async () => ({
+      choices: [{finish_reason: 'length', message: {content}}],
+      ...(output === undefined ? {} : {usage: {prompt_tokens: 100, completion_tokens: output}})})});
+    for (const mode of ['overflow', 'early', 'repeat', 'exhausted', 'unknown', 'http401']) {
+      let calls = 0;
+      let forced = 0;
+      const result = await runAgent(configured, 'recovery probe', {
+        prepareProviderContext: async (context, signal, roles, force) => { if (force) forced++; return context; },
+        transport: async (url, request) => {
+          calls++;
+          assert(!request.body.includes('abandoned partial'));
+          if (mode === 'http401') return {ok: false, status: 401};
+          if (mode === 'overflow' && calls === 1) return {ok: false, status: 400,
+            text: async () => 'maximum context length exceeded'};
+          if (mode === 'repeat' || calls === 1) return response(mode === 'exhausted' ? 100 : mode === 'unknown' ? undefined : 3);
+          return reply('recovered response')();
+        },
+      });
+      const expectedRetry = ['overflow', 'early', 'repeat'].includes(mode);
+      assert.equal(calls, expectedRetry ? 2 : 1, mode);
+      assert.equal(forced, expectedRetry ? 1 : 0, mode);
+      assert.equal(result.status, ['overflow', 'early'].includes(mode) ? 'ended' : 'error', mode);
+    }
+  });
+  if (['P1', 'all'].includes(stage)) await test('provider 保留实际token用量，缺失或非法用量不冒充已知零值', async () => {
+    const context = {messages: [{role: 'user', content: [{type: 'text', text: 'usage probe'}], timestamp: 0}]};
+    const withUsage = usage => async () => ({ok: true, json: async () => ({
+      choices: [{finish_reason: 'length', message: {content: 'partial'}}], usage})});
+    const result = await complete(settings, context, undefined, withUsage({prompt_tokens: 100,
+      completion_tokens: 7, prompt_cache_hit_tokens: 40}));
+    assert.equal(result.usageKnown, true);
+    assert.deepEqual([result.usage.input, result.usage.cacheRead, result.usage.output, result.usage.totalTokens], [60, 40, 7, 107]);
+    for (const usage of [undefined, {prompt_tokens: -1, completion_tokens: 0}, {prompt_tokens: 10, completion_tokens: '7'}]) {
+      const unknown = await complete(settings, context, undefined, withUsage(usage));
+      assert.equal(unknown.usageKnown, false);
+    }
+  });
+  if (['P1', 'all'].includes(stage)) await test('自动压缩请求用 token 预算替代字符闸门，个人提示词超额仍拒绝发送', async () => {
+    const configured = config({...settings, max_context_chars: 1000, compaction: {
+      enabled: true, contextWindow: 65536, reserveTokens: 16384, keepRecentTokens: 20000}});
+    let calls = 0;
+    const transport = async () => { calls++; return reply('done')(); };
+    const options = {transport, prepareProviderContext: async context => context};
+    const success = await runAgent(configured, 'small token budget text '.repeat(100), options);
+    assert.equal(success.status, 'ended');
+    assert.equal(calls, 1);
+    const denied = await runAgent(configured, 'small request', {...options,
+      projectRoleMessages: async () => [{role: 'user', content: [{type: 'text', text: 'role '.repeat(60000)}], timestamp: 0}]});
+    assert.equal(denied.status, 'error');
+    assert.equal(calls, 1, '超额个人提示词不得发给模型');
+    const legacy = await runAgent({...configured, compaction: undefined}, 'small token budget text '.repeat(100), options);
+    assert.equal(legacy.status, 'error');
+    assert.equal(calls, 1, '未开启压缩时仍执行字符闸门');
+  });
+  if (['P1', 'all'].includes(stage)) await test('自动压缩预算预留必须覆盖最大输出', () => {
+    assert.throws(() => config({...settings, max_output: 2048, compaction: {
+      enabled: true, contextWindow: 65536, reserveTokens: 1024, keepRecentTokens: 20000}}), {code: 'config'});
+    const valid = config({...settings, max_output: 2048, compaction: {
+      enabled: true, contextWindow: 65536, reserveTokens: 2048, keepRecentTokens: 20000}});
+    assert.equal(valid.compaction.reserveTokens, 2048);
+  });
+  if (['P1', 'all'].includes(stage)) await test('原生 Pi 摘要通过统一 provider，原历史不变且截断摘要拒绝保存', async () => {
+    const entries = [
+      {type: 'message', id: 'c-user', parentId: null, timestamp: new Date(0).toISOString(),
+        message: {role: 'user', content: [{type: 'text', text: 'old conversation '.repeat(200)}], timestamp: 0}},
+      {type: 'message', id: 'c-next', parentId: 'c-user', timestamp: new Date(0).toISOString(),
+        message: {role: 'user', content: [{type: 'text', text: 'recent request'}], timestamp: 0}},
+      {type: 'message', id: 'c-last', parentId: 'c-next', timestamp: new Date(0).toISOString(),
+        message: assistant(settings, {content: 'recent answer'})},
+    ];
+    const original = JSON.stringify(entries);
+    let calls = 0;
+    const result = await compactEntries(settings, entries, {keepRecentTokens: 5,
+      transport: async (url, request) => {
+        const wire = checkedWire(request);
+        calls++;
+        assert.equal(wire.tools, undefined);
+        assert(JSON.stringify(wire.messages).includes('old conversation'));
+        return reply('## Goal\nfixture checkpoint')();
+      }});
+    assert(result.summary.includes('fixture checkpoint'));
+    assert(calls > 0);
+    assert.equal(JSON.stringify(entries), original);
+    await assert.rejects(compactEntries({...settings, length_retry_max_output: undefined}, entries,
+      {keepRecentTokens: 5, transport: async () => choice('length', {content: 'partial checkpoint'})}));
+    assert.equal(JSON.stringify(entries), original);
+  });
+  if (['P1', 'all'].includes(stage)) await test('Pi1.7压缩准备沿用原生边界，不切断工具结果，阈值和重复压缩守卫一致', async () => {
+    const pi = await piCompaction();
+    const options = {...pi.DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 40};
+    const entries = [];
+    const append = message => entries.push({type: 'message', id: `entry-${entries.length}`,
+      parentId: entries.at(-1)?.id ?? null, timestamp: new Date(0).toISOString(), message});
+    append({role: 'user', content: [{type: 'text', text: 'old history '.repeat(100)}], timestamp: 0});
+    append(assistant(settings, {content: 'old answer'}));
+    append({role: 'user', content: [{type: 'text', text: 'recent request'}], timestamp: 0});
+    append(assistant(settings, {content: null, tool_calls: [toolCall('compact-call', 'read', '{}')]},
+      'tool_calls', new Map([['read', 'read']])));
+    append({role: 'toolResult', toolCallId: 'compact-call', toolName: 'read',
+      content: [{type: 'text', text: 'result '.repeat(100)}], isError: false, timestamp: 0});
+    const original = JSON.stringify(entries);
+    const prepared = pi.prepareCompaction(entries, options);
+    assert(prepared);
+    const kept = entries.findIndex(entry => entry.id === prepared.firstKeptEntryId);
+    assert(kept > 0);
+    assert.notEqual(entries[kept].message.role, 'toolResult');
+    assert.equal(JSON.stringify(entries), original);
+    assert.equal(pi.shouldCompact(900, 1000, {...options, reserveTokens: 100}), false);
+    assert.equal(pi.shouldCompact(901, 1000, {...options, reserveTokens: 100}), true);
+    entries.push({type: 'compaction', id: 'compact-1', parentId: entries.at(-1).id,
+      timestamp: new Date(0).toISOString(), summary: 'fixture checkpoint',
+      firstKeptEntryId: prepared.firstKeptEntryId, tokensBefore: prepared.tokensBefore});
+    assert.equal(pi.prepareCompaction(entries, options), undefined);
+  });
+  if (['P1', 'all'].includes(stage)) await test('DeepSeek thinking 与工具调用历史完整回传，其他供应商不扩展协议', () => {
+    const thinking = assistant(settings, {reasoning_content: 'fixture reasoning', content: null,
+      tool_calls: [toolCall('think-tool', 'read', '{}')]}, 'tool_calls', new Map([['read', 'read']]));
+    assert.equal(thinking.content[0].type, 'thinking');
+    const context = {messages: [system(['read']), thinking]};
+    const deepseek = wireRequest({...settings, provider_id: 'deepseek'}, context);
+    assert.equal(deepseek.messages[1].reasoning_content, 'fixture reasoning');
+    assert.equal(deepseek.messages[1].tool_calls[0].id, 'think-tool');
+    const generic = wireRequest({...settings, provider_id: 'generic', base_url: 'https://example.invalid/v1'}, context);
+    assert.equal(Object.hasOwn(generic.messages[1], 'reasoning_content'), false);
+  });
   if (stage !== 'P1' && stage !== 'all') return;
   await test('P1 非法 JSON 或输出截断时整批工具零执行、零重试，保留安全错误码', async () => {
     for (const [finishReason, args, code] of [

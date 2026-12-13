@@ -202,6 +202,29 @@
   background-color: var(--agent-ink);
 }
 
+/* 指令按消息类型区分，不表示命令执行成功；停止指令另用警示色。 */
+[data-message-command] {
+  --command-color: #6d4bb0;
+  margin-block: 0.5rem;
+  padding-inline: 0.75rem;
+  border-inline-start: 3px solid var(--command-color);
+  border-radius: 0.25rem;
+  background-color: color-mix(in srgb, var(--command-color) 10%, var(--background));
+}
+[data-message-command="stop"] { --command-color: #b64742; }
+.dark [data-message-command] { --command-color: #c4a5fa; }
+.dark [data-message-command="stop"] { --command-color: #f1a19c; }
+.command-badge, .command-token {
+  color: var(--command-color);
+  background-color: color-mix(in srgb, var(--command-color) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--command-color) 30%, transparent);
+  border-radius: 0.25rem;
+  padding: 0.1rem 0.35rem;
+  font-weight: 600;
+}
+.command-badge { font-size: 10px; }
+.command-token { font-family: var(--font-mono), monospace; }
+
 @layer base {
   * {
     @apply border-border outline-ring/50;

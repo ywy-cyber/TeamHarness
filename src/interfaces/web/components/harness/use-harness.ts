@@ -89,13 +89,19 @@ export function useHarness(sessionId: string) {
     return result;
   }, [api, refresh]);
 
-  const runAgent = useCallback(
-    async (agent: string) => {
-      await api.run(agent);
+  const setReception = useCallback(
+    async (agent: string, blocked: boolean) => {
+      await api.reception(agent, blocked);
       await refresh(true);
     },
     [api, refresh],
   );
+
+  const compactAgent = useCallback(async (agent: string) => {
+    const result = await api.compact(agent);
+    await refresh(true);
+    return result;
+  }, [api, refresh]);
 
   const search = useCallback(
     (query: string, include_session: string[]): Promise<SearchResult> =>
@@ -103,5 +109,5 @@ export function useHarness(sessionId: string) {
     [api],
   );
 
-  return { state, connected, error, refresh, send, stop, runAgent, search };
+  return { state, connected, error, refresh, send, stop, setReception, compactAgent, search };
 }

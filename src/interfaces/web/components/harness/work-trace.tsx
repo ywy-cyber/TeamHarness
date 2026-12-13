@@ -236,13 +236,30 @@ function MessagesPanel({ state }: { state: HarnessState }) {
 
 function AgentsPanel({
   state,
-  onRunAgent,
+  onReceptionChange,
+  onCompact,
   onSelectAgent,
 }: {
   state: HarnessState;
-  onRunAgent: (agent: string) => Promise<void>;
+  onReceptionChange: (agent: string, blocked: boolean) => Promise<void>;
+  onCompact: (agent: string) => Promise<void>;
   onSelectAgent?: (agent: string) => void;
 }) {
+  const [pending, setPending] = useState<string | null>(null);
+  async function toggle(agent: string, blocked: boolean) {
+    if (pending) return;
+    setPending(agent);
+    try { await onReceptionChange(agent, blocked); }
+    catch { /* 调用方统一显示错误；保留服务端投影，不乐观翻转。 */ }
+    finally { setPending(null); }
+  }
+  async function compact(agent: string) {
+    if (pending) return;
+    setPending(agent);
+    try { await onCompact(agent); }
+    catch { /* 调用方统一显示失败原因。 */ }
+    finally { setPending(null); }
+  }
   return (
     <div className="space-y-2 p-3">
       <p className="px-1 text-[10.5px] leading-relaxed text-muted-foreground/70">
@@ -269,17 +286,33 @@ function AgentsPanel({
             <p className="mt-2 font-mono text-[10px] text-muted-foreground/70">
               chat {agent.chat_cursor} · inbox {agent.inbox_cursor}
             </p>
-            {(agent.can_run ?? state.can_run) && !running && (
+            <p className={cn("mt-1 text-[11px]", agent.blocked ? "text-amber-300" : "text-muted-foreground")}>
+              {agent.blocked ? "已屏蔽 · 不接收消息" : "正在接收消息"}
+            </p>
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              自动压缩：{agent.compaction?.enabled ? "已启用" : "未启用"} · 检查点 {agent.compaction?.checkpoints ?? 0}
+              {agent.compaction?.last_at && ` · ${new Date(agent.compaction.last_at).toLocaleString()}`}
+            </p>
+            <Button type="button" variant="outline" size="sm"
+              className="relative z-10 mt-2 h-7 w-full text-[11px]"
+              disabled={pending !== null || running || agent.blocked || agent.compaction?.busy}
+              title="摘要调用模型会消耗 token；保留原始历史，仅压缩模型上下文"
+              onClick={() => void compact(agent.agent)}>
+              {agent.compaction?.busy ? "正在压缩…" : "压缩上下文"}
+            </Button>
+            {
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="relative z-10 mt-2 h-7 w-full border-white/[0.08] text-[11px]"
-                onClick={() => void onRunAgent(agent.agent)}
+                disabled={pending !== null}
+                title={agent.blocked ? "恢复后仅接收新消息，不补投旧消息" : "中止当前运行，并停止接收用户及队友消息"}
+                onClick={() => void toggle(agent.agent, !agent.blocked)}
               >
-                唤醒一轮
+                {pending === agent.agent ? "处理中…" : agent.blocked ? "恢复接收" : "暂时屏蔽"}
               </Button>
-            )}
+            }
           </article>
         );
       })}
@@ -392,14 +425,16 @@ function SearchPanel({
 export function WorkTrace({
   sessionId,
   state,
-  onRunAgent,
+  onReceptionChange,
+  onCompact,
   onSelectAgent,
   onSearch,
   onClose,
 }: {
   sessionId: string;
   state: HarnessState;
-  onRunAgent: (agent: string) => Promise<void>;
+  onReceptionChange: (agent: string, blocked: boolean) => Promise<void>;
+  onCompact: (agent: string) => Promise<void>;
   onSelectAgent?: (agent: string) => void;
   onSearch: (query: string, include: string[]) => Promise<SearchResult>;
   onClose: () => void;
@@ -457,7 +492,7 @@ export function WorkTrace({
         </TabsContent>
         <TabsContent value="agents" className="min-h-0 flex-1">
           <ScrollArea className="h-full">
-            <AgentsPanel state={state} onRunAgent={onRunAgent} onSelectAgent={onSelectAgent} />
+            <AgentsPanel state={state} onReceptionChange={onReceptionChange} onCompact={onCompact} onSelectAgent={onSelectAgent} />
           </ScrollArea>
         </TabsContent>
         <TabsContent value="runs" className="min-h-0 flex-1">

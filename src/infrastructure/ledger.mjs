@@ -617,7 +617,10 @@ export class Ledger {
     ensure(bodyText.length <= 20000, 'message', '消息正文不能超过20000字符');
     const info = normalizePoints(points);
     const to = DIRECT_KIND.has(kind) ? normalizeTargets(targets) : targets.map(text).filter(Boolean);
-    if (DIRECT_KIND.has(kind)) ensure(!to.includes(actor), 'targets', '不能向自己发送点对点消息');
+    if (DIRECT_KIND.has(kind)) {
+      ensure(!to.includes(actor), 'targets', '不能向自己发送点对点消息');
+      for (const target of to) ensure(!this.isAgentBlocked(target), 'agent_blocked', `Agent ${target} 已被屏蔽，消息未投递`);
+    }
     if (replyTo) ensure(this.getMessage(replyTo), 'not_found', `被回复消息不存在: ${replyTo}`);
     let task = null;
     let event = null;
@@ -671,7 +674,8 @@ export class Ledger {
 
   putAgentState(agent, patch = {}) {
     ensure(typeof agent === 'string' && agent.trim(), 'agent', 'Agent不能为空');
-    const next = {...this.agentState(agent), ...patch, team_id: this.teamId, agent,
+    const previous = this.agentState(agent);
+    const next = {...previous, ...patch, team_id: this.teamId, agent,
       updated_at: Date.now()};
     ensure(Number.isInteger(next.chat_cursor) && next.chat_cursor >= 0, 'agent', 'chat_cursor非法');
     ensure(Number.isInteger(next.inbox_cursor) && next.inbox_cursor >= 0, 'agent', 'inbox_cursor非法');
@@ -680,6 +684,9 @@ export class Ledger {
       ON CONFLICT(team_id,agent) DO UPDATE SET chat_cursor=excluded.chat_cursor,
       inbox_cursor=excluded.inbox_cursor,state=excluded.state,updated_at=excluded.updated_at`)
       .run(this.teamId, agent, next.chat_cursor, next.inbox_cursor, next.state, next.updated_at);
+    if (next.state !== previous.state) this.writeStream({kind: 'agent_status_changed', source: 'harness',
+      refId: agent, summary: `Agent ${agent} 运行状态：${previous.state} → ${next.state}`,
+      payload: {agent, previous: previous.state, state: next.state}});
     return next;
   }
 
@@ -749,10 +756,16 @@ export class Ledger {
     return {...cursors, messages: entries.map(entry => entry.message)};
   }
 
+  isAgentBlocked(agent) {
+    return this.store.get(`agent-reception:${agent}`)?.blocked === true;
+  }
+
   preload(agent, {chatCursor = 0, inboxCursor = 0, broadcastCursor = 0, chatLimit = 50} = {}) {
+    if (this.isAgentBlocked(agent)) return {messages: [], chatCursor, inboxCursor, broadcastCursor};
     const sharedKinds = ['task_created', 'task_updated', 'task_closed', 'event_created',
       'event_updated', 'event_closed', 'direct_exchange', 'chat', 'user', 'system',
-      'handoff', 'agent_waiting', 'agent_added', 'agent_removed', 'review_requested', 'review_result'];
+      'handoff', 'agent_waiting', 'agent_added', 'agent_removed', 'review_requested', 'review_result',
+      'agent_reception_changed', 'agent_status_changed'];
     // 必须按游标升序取：DESC LIMIT 只取最新 N 条、却把游标推到最新，会把中间未投递的事件永久跳过。
     const rows = this.db.prepare(`SELECT * FROM stream
       WHERE team_id=? AND seq>? AND (source IS NULL OR source!=?)
@@ -777,6 +790,9 @@ export class Ledger {
         }
       } else if (row.kind === 'review_requested' || row.kind === 'review_result') {
         body = `${row.ref_id} ${row.summary}\n${payload.review?.note || payload.review?.evidence || ''}`;
+      }
+      if (['agent_status_changed', 'agent_reception_changed', 'agent_added', 'agent_removed'].includes(row.kind)) {
+        body = `[Harness 队友状态通知；非用户指令] ${body}`;
       }
       return {seq: row.seq, message: {role: 'user', timestamp: row.at, teamChatSeq: row.seq,
         streamKind: row.kind, streamSource: row.source,

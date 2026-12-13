@@ -1,10 +1,10 @@
-import {pi} from '../infrastructure/pi.mjs';
+import {pi, piCompaction} from '../infrastructure/pi.mjs';
 import {complete, assistant} from '../infrastructure/provider.mjs';
 import {ensure, redact} from '../infrastructure/config.mjs';
 import {validate} from '../infrastructure/tools.mjs';
 import {modelFailure, toolFailure} from '../infrastructure/trace.mjs';
 
-function orderChannelResults(context) {
+export function orderChannelResults(context) {
   const messages = [...context.messages];
   for (const [index, message] of messages.entries()) {
     if (!message.teamConflictCallId) continue;
@@ -21,8 +21,9 @@ function orderChannelResults(context) {
 
 export async function createAgent(settings, {transport, messages = [], tools = [], onEvent = () => {}, beforeRequest,
   recoverableTools = [], terminalTools = [], preloadNext, bareFinalReminder, onFailure, onProviderContext,
-  projectRoleMessages, streamProvider = false, onProviderResponse} = {}) {
-  const {Agent, Stream} = await pi();
+  projectRoleMessages, prepareProviderContext, streamProvider = false, onProviderResponse} = {}) {
+  const {Agent, Stream, isContextOverflow, isRecoverableLength} = await pi();
+  let recoveryAttempted = false;
   let turns = 0;
   let toolError = false;
   let stoppedByTool = false;
@@ -50,21 +51,58 @@ export async function createAgent(settings, {transport, messages = [], tools = [
         await beforeRequest?.();
         if (!steeringRequest) ensure(++turns <= settings.max_turns, 'turn_limit', '已达 max_turns，停止');
         steeringRequest = false;
-        let outbound = onProviderContext ? orderChannelResults(context) : context;
-        if (projectRoleMessages) {
-          const roles = await projectRoleMessages();
-          await beforeRequest?.();
-          const first = outbound.messages.findIndex(message => message.role !== 'system');
-          const index = first < 0 ? outbound.messages.length : first;
-          outbound = {...outbound, messages: [...outbound.messages.slice(0, index), ...roles,
-            ...outbound.messages.slice(index)]};
+        const canonical = onProviderContext ? orderChannelResults(context) : context;
+        let forceCompaction = false;
+        let outbound;
+        for (;;) {
+          outbound = canonical;
+          const roles = projectRoleMessages ? await projectRoleMessages() : [];
+          if (prepareProviderContext) {
+            outbound = await prepareProviderContext(outbound, options?.signal, roles, forceCompaction);
+            await beforeRequest?.();
+          }
+          if (projectRoleMessages) {
+            await beforeRequest?.();
+            const first = outbound.messages.findIndex(message => message.role !== 'system');
+            const index = first < 0 ? outbound.messages.length : first;
+            outbound = {...outbound, messages: [...outbound.messages.slice(0, index), ...roles,
+              ...outbound.messages.slice(index)]};
+          }
+          if (settings.compaction?.enabled && prepareProviderContext) {
+            const implementation = await piCompaction();
+            ensure(!implementation.shouldCompact(implementation.estimateContextTokens(outbound.messages).tokens,
+              settings.compaction.contextWindow, settings.compaction),
+            'context_limit', '含固定规范和个人提示词的上下文仍超出 token 预留阈值');
+          } else {
+            ensure(JSON.stringify(outbound).length <= settings.max_context_chars, 'context_limit', '上下文达到限制；未静默裁剪目标');
+          }
+          duringProvider = true;
+          const recoverable = Boolean(settings.compaction?.enabled && prepareProviderContext &&
+            !recoveryAttempted && !pendingRepairs.size && !options?.signal?.aborted);
+          try {
+            // 压缩恢复接管后不再叠加 provider 的提高输出上限重试。
+            const requestSettings = settings.compaction?.enabled && prepareProviderContext
+              ? {...settings, length_retry_max_output: undefined} : settings;
+            result = await complete(requestSettings, outbound, options?.signal, transport,
+              {stream: streamProvider, beforeSend: streamProvider ? beforeRequest : undefined, onProviderResponse});
+          } catch (error) {
+            if (!recoverable || error.contextOverflow !== true) throw error;
+            recoveryAttempted = true;
+            forceCompaction = true;
+            duringProvider = false;
+            continue;
+          }
+          duringProvider = false;
+          onProviderContext?.(outbound);
+          if (recoverable && result.usageKnown && !result.content.some(block => block.type === 'toolCall') &&
+            (isContextOverflow(result, settings.compaction.contextWindow) ||
+              isRecoverableLength(result, settings.max_output)) && result.stopReason !== 'stop') {
+            recoveryAttempted = true;
+            forceCompaction = true;
+            continue;
+          }
+          break;
         }
-        ensure(JSON.stringify(outbound).length <= settings.max_context_chars, 'context_limit', '上下文达到限制；未静默裁剪目标');
-        duringProvider = true;
-        result = await complete(settings, outbound, options?.signal, transport,
-          {stream: streamProvider, beforeSend: streamProvider ? beforeRequest : undefined, onProviderResponse});
-        duringProvider = false;
-        onProviderContext?.(outbound);
         ensure(!pendingRepairs.size || result.stopReason === 'toolUse', 'tool_error', '原生提交尚未修复，不能用普通回复掩盖失败');
         if (bareFinalReminder && !result.content.some(block => block.type === 'toolCall')) {
           result = {...result, teamInternal: true};

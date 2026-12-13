@@ -21,6 +21,9 @@ export const COMMAND_HELP = [
   '    示例：/event 查验日志 | 汇总失败记录 @A --task T-0001',
   '    事项和任务独立结项。',
   '',
+  '上下文',
+  '  /compact @Agent [摘要侧重点]  压缩空闲成员的旧上下文，保留原始历史；摘要调用模型会消耗 token。',
+  '',
   '使用规则',
   '  /stop  停止当前会话的执行并清空待派发工作。已生效的操作保留。',
   '  任务或事项末尾的 @成员 用空格或逗号分隔，省略时分配给当前会话全员。/event 的 --task 可写在提及之后。',
@@ -62,6 +65,14 @@ export function parseCommand(input) {
   if (name === 'list_agent' || name === 'stop') {
     ensure(!body, 'command', `用法：/${name}`);
     return {name, raw};
+  }
+
+  if (name === 'compact') {
+    const match = /^@([A-Za-z0-9_\-\u4e00-\u9fa5]{1,32})(?:\s+([\s\S]*))?$/.exec(body);
+    ensure(match, 'command', '用法：/compact @Agent [摘要侧重点]');
+    const instructions = (match[2] || '').trim();
+    ensure(instructions.length <= 4000, 'command', '摘要侧重点不能超过4000字符');
+    return {name, agent: match[1], instructions, raw};
   }
 
   if (name === 'add_agent' || name === 'remove_agent') {

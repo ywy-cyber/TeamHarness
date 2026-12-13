@@ -62,6 +62,8 @@ export interface AgentState {
   chat_cursor: number;
   inbox_cursor: number;
   can_run?: boolean;
+  blocked?: boolean;
+  compaction?: {enabled: boolean; checkpoints: number; last_at: string | null; busy: boolean};
 }
 
 // 契约的权威定义在 contracts/*.schema.json，类型由 scripts/generate-contract-types.mjs 生成。
@@ -535,6 +537,15 @@ export function conversationApi(sessionId: string) {
       request<{stopped: string[]}>(`${prefix}/stop`, {
         method: "POST",
         body: JSON.stringify({}),
+      }),
+    compact: (agent: string, instructions?: string) =>
+      request<{agent: string; status: "compacted" | "not_needed"}>(`${prefix}/agents/${encodeURIComponent(agent)}/compact`, {
+        method: "POST", body: JSON.stringify({instructions}),
+      }),
+    reception: (agent: string, blocked: boolean) =>
+      request<{agent: string; blocked: boolean}>(`${prefix}/agents/${encodeURIComponent(agent)}/reception`, {
+        method: "PATCH",
+        body: JSON.stringify({blocked}),
       }),
     run: (agent: string) =>
       request<unknown>(`${prefix}/run`, {

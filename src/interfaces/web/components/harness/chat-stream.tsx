@@ -6,6 +6,8 @@ import { ArrowLeftRight, ChevronRight, Hash } from "lucide-react";
 import { clock, streamLabel, streamSummary, type HarnessState, type StreamEntry } from "@/lib/harness-api";
 import { cn } from "@/lib/utils";
 import { agentTheme } from "@/lib/agent-theme";
+import { messageCommand } from "@/lib/message-command";
+import { CommandText } from "./command-text";
 
 const CONVERSATION_KINDS = ["user", "speech", "chat", "team_broadcast"];
 const DIRECT_PREVIEW_LIMIT = 100;
@@ -44,9 +46,11 @@ function MessageRow({ entry }: { entry: StreamEntry }) {
   const conversation = CONVERSATION_KINDS.includes(entry.kind);
   const Marker = direct ? ArrowLeftRight : conversation ? ChevronRight : Hash;
 
+  const body = entryBody(entry, conversation);
+  const command = messageCommand(entry.kind, body);
   const theme = !user && entry.kind !== "system" ? agentTheme(entry.source) : undefined;
   return (
-    <article {...theme} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
+    <article {...theme} data-message-command={command?.tone} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
       conversation && "py-4", theme && "my-1 rounded-sm px-2.5")}>
       <Marker aria-hidden="true" className={cn("agent-identity mt-0.5 size-3.5 text-muted-foreground", user && "text-primary")} />
       <div className="min-w-0">
@@ -54,13 +58,14 @@ function MessageRow({ entry }: { entry: StreamEntry }) {
           <span className={cn("agent-identity font-semibold wrap-anywhere", user ? "text-primary" : conversation && "text-foreground")}>
             {streamLabel(entry)}
           </span>
+          {command && <span className="command-badge">{command.label}</span>}
           <span className="tabular-nums">{clock(entry.at)}</span>
         </header>
         <p className={cn(
           "whitespace-pre-wrap wrap-anywhere leading-relaxed",
           conversation ? "text-sm text-foreground" : "text-xs text-muted-foreground",
         )}>
-          {entryBody(entry, conversation)}
+          <CommandText text={body} command={command} />
         </p>
       </div>
     </article>
