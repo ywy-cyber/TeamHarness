@@ -11,6 +11,7 @@ import {taskInput, row, payload} from './coordination.mjs';
 
 export async function integrationTests(stage, test, settings, directory, root) {
   const store = new Store(path.join(directory, 'integration.sqlite'));
+  store.put('conversation-permission', 'full-access');
   try {
     if (stage === 'P4' || stage === 'all') {
       await test('P4 正式接口加载项目说明/经确认经验，未确认或越界说明拒绝', async () => {

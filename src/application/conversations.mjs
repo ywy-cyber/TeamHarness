@@ -1,10 +1,15 @@
 import {createHash, randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {Application} from './api.mjs';
-import {USER_TASK_COMMANDS} from './ledger-tools.mjs';
+import {ledgerTools} from './ledger-tools.mjs';
+import {OPTIONAL_TOOLS, TOOL_CATALOG, optionalTools} from '../domain/team-tool-policy.mjs';
+import {basicTools} from '../infrastructure/tools.mjs';
 import {config, ensure, HarnessError, loadProfiles, runStatus} from '../infrastructure/config.mjs';
 import {Store} from '../infrastructure/store.mjs';
+import {requirePermissionMode} from '../infrastructure/permission-policy.mjs';
+import {reasoningOptions} from '../infrastructure/reasoning.mjs';
 import {atomicWriteFileSync, stageFileSync} from '../infrastructure/atomic-file.mjs';
 import {AgentLibrary} from './agent-library.mjs';
 import {memberIds, validMember, pruneMembers} from '../domain/membership.mjs';
@@ -63,6 +68,13 @@ export class ConversationApplication extends Application {
     } catch { return '0'; }
   }
 
+  /** 可注册工具名（文件工具 + 队伍协作原语）；用作 profile 默认工具集的合法值。 */
+  registeredToolNames() {
+    const fileTools = [...basicTools({tools: [], timeout_ms: 1000}).registry.keys()];
+    const teamTools = ledgerTools(null, {actor: 'A'}).map(tool => tool.name);
+    return [...new Set([...fileTools, ...teamTools])];
+  }
+
   /** Harness 管理：system prompt 与模型供应商（凭据只给引用名，不给值）。 */
   harnessConfig() {
     const document = this.readDeployConfig();
@@ -81,9 +93,13 @@ export class ConversationApplication extends Application {
         name, provider_id: profile.provider_id, model: profile.model,
         network: Boolean(profile.network), base_url: profile.base_url,
         credential_ref: profile.credential_ref,
+        reasoning_effort: profile.reasoning_effort ?? 'default',
+        reasoning_options: reasoningOptions(profile),
         key_present: Boolean(profile.credential_ref?.startsWith('env:') &&
           process.env[profile.credential_ref.slice(4)]),
       })),
+      available_tools: this.registeredToolNames(),
+      tool_catalog: TOOL_CATALOG,
       active: document?.active ?? null,
     };
   }
@@ -151,9 +167,18 @@ export class ConversationApplication extends Application {
         `供应商 ${name} 的 base_url 变更后必须重新填写 API Key（旧密钥不可发往新主机）`);
       if (key) additions[envName] = key;
       const credentialRef = key ? `env:${envName}` : (existing?.credential_ref ?? `env:${envName}`);
-      next[name] = {...base, provider_id: provider, base_url: baseUrl,
-        api: 'openai-chat-completions', model: profile.model.trim(),
-        credential_ref: credentialRef,
+      // 模型供应商只绑定模型与凭据，不绑定工具集；工具由 Agent 版本配置。
+      const providerBase = {...base};
+      delete providerBase.tools;
+      const model = profile.model.trim();
+      const reasoningEffort = profile.reasoning_effort === undefined
+        ? (providerBase.reasoning_effort ?? 'default') : profile.reasoning_effort;
+      ensure(typeof reasoningEffort === 'string' &&
+        reasoningOptions({base_url: baseUrl, model}).includes(reasoningEffort), 'config',
+      `供应商 ${name} 的默认思考强度不被该模型支持`);
+      next[name] = {...providerBase, provider_id: provider, base_url: baseUrl,
+        api: 'openai-chat-completions', model,
+        credential_ref: credentialRef, reasoning_effort: reasoningEffort,
         network: profile.network === undefined ? Boolean(base.network) : Boolean(profile.network)};
     }
     // 未提交的供应商视为删除；拒绝删除当前 active 或被 Agent 库引用的。
@@ -299,7 +324,7 @@ export class ConversationApplication extends Application {
       // 库记录引用了已删除/改名的 profile 时跳过该条，不能让整个会话目录 500。
       if (!settings) continue;
       presets.push({id, profile: version.profile, model: settings.model,
-        tools: settings.tools.filter(name => !USER_TASK_COMMANDS.has(name)),
+        tools: [...ledgerTools(null, {actor: id}).map(tool => tool.name), ...optionalTools(OPTIONAL_TOOLS, version.tools)],
         network: settings.network,
         run_status: runStatus(settings, this.transport || this.kernel)});
     }
@@ -308,7 +333,8 @@ export class ConversationApplication extends Application {
 
   catalog() {
     return {
-      sessions: [DEFAULT, ...this.store.list(PREFIX).sort((left, right) => right.created_at - left.created_at)],
+      sessions: [DEFAULT, ...this.store.list(PREFIX).filter(record => !record.archived_at)
+        .sort((left, right) => right.created_at - left.created_at)],
       presets: this.cataloguePresets()
     };
   }
@@ -351,6 +377,7 @@ export class ConversationApplication extends Application {
         maxConcurrency: this.maxConcurrency,
         settingsForAgent: agent => this.agentSettings(agent),
       });
+      application.teamService.conversationConfig = true;
       application.teamService.agentLibrary = this.teamService.agentLibrary;
       application.teamService.harnessPrompt = this.teamService.harnessPrompt;
       this.conversationApps.set(record.id, {store, application, lastUsed: Date.now()});
@@ -365,8 +392,9 @@ export class ConversationApplication extends Application {
   }
 
   createConversation(body) {
-    ensure(body && Object.keys(body).every(key => ['title', 'agents'].includes(key)),
-      'conversation', '只接受会话名称和 Agent 成员');
+    ensure(body && Object.keys(body).every(key => ['title', 'agents', 'permission_mode'].includes(key)),
+      'conversation', '只接受会话名称、Agent成员和权限档位，不支持额外工作区绑定');
+    requirePermissionMode(body.permission_mode ?? 'read-only');
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     ensure(title && title.length <= 80, 'conversation', '会话名称须为 1–80 个字符');
     const agents = body.agents;
@@ -379,7 +407,8 @@ export class ConversationApplication extends Application {
     try {
       return this.store.transaction(() => {
         this.store.put(`${PREFIX}${record.id}`, record);
-        this.openConversation(record);
+        const application = this.openConversation(record);
+        application.teamService.conversationPermission({mode: body.permission_mode ?? 'read-only'});
         return record;
       });
     } catch (error) {
@@ -410,7 +439,7 @@ export class ConversationApplication extends Application {
       personal_prompt: record.personal_prompt ?? record.prompt,
       model,
       profile: record.profile,
-      tools: record.tools ?? (settings ? settings.tools : []),
+      ...(record.tools === undefined ? {} : {tools: record.tools}),
       created_at: record.created_at ?? null,
     };
   }
@@ -418,15 +447,22 @@ export class ConversationApplication extends Application {
   /** `GET …/config` 的只读投影：现役 Node 没有独立的 conversation-config 记录，成员以 roster 为准。 */
   conversationConfig(application, id) {
     const roster = application.participants;
+    const personal_prompt_text = {};
     const files = roster.map(agent => {
-      const binding = application.teamService.roleBinding(agent);
-      return {agent, filename: binding.workspace_prompt ?? null, available: false,
-        reason: binding.workspace_prompt ? 'instructions' : 'unbound',
-        message: binding.workspace_prompt ? '工作区角色文件读取未启用' : null};
+      const service = application.teamService;
+      const binding = service.roleBinding(agent);
+      const version = service.libraryVersion(agent);
+      const invalid = binding.workspace_prompt != null;
+      if (!invalid && version) personal_prompt_text[agent] = service.memberPrompt(agent);
+      return {agent, filename: binding.workspace_prompt ?? null, available: !invalid && Boolean(version),
+        source: 'agent_library', version: version?.version ?? null,
+        reason: invalid ? 'invalid_config' : version ? null : 'missing_agent',
+        message: invalid ? '工作区角色文件读取未启用，必须清除绑定后才能运行' : version ? null : 'Agent 库中不存在该成员'};
     });
     const errors = {};
-    for (const file of files) if (file.filename) errors[file.agent] = {error: file.reason, message: file.message};
-    return {session: id, source: 'roster', agents: roster, roster, consistent: true,
+    for (const file of files) if (!file.available) errors[file.agent] = {error: file.reason, message: file.message};
+    return {session: id, source: 'agent_library', personal_prompt_text, agents: roster, roster,
+      consistent: Object.keys(errors).length === 0,
       workspace_prompt: null, workspace_prompt_text: null,
       workspace_prompt_errors: Object.keys(errors).length ? errors : null,
       files, workspace: application.settings?.workspace ?? null};
@@ -450,6 +486,11 @@ export class ConversationApplication extends Application {
       if (method === 'POST') return this.teamService.agentLibrary.append(body);
     }
     if (parts[0] !== 'api' || parts[1] !== 'v2' || parts[2] !== 'conversations') {
+      if (method !== 'GET' && (parts[2] === 'sessions' ||
+        parts[1] === 'v2' && ['chat', 'run', 'tasks', 'events', 'messages'].includes(parts[2]))) {
+        ensure(this.teamService.conversationPermission().valid, 'invalid_config',
+          '默认会话权限无效，请先配置权限');
+      }
       return super.route(method, pathname, body, query);
     }
     const [, , , id, ...resource] = parts;
@@ -457,7 +498,50 @@ export class ConversationApplication extends Application {
     if (!id && method === 'POST') return this.createConversation(body);
     const record = id === DEFAULT.id ? DEFAULT :
       CONVERSATION_ID.test(id || '') && this.store.get(`${PREFIX}${id}`);
-    ensure(record, 'not_found', '会话不存在');
+    ensure(record && !record.archived_at, 'not_found', '会话不存在');
+    if (!resource.length && method === 'PATCH') {
+      ensure(id !== DEFAULT.id, 'permission', '默认会话名称固定');
+      ensure(body && Object.keys(body).length === 1 && typeof body.title === 'string' &&
+        body.title.trim().length > 0 && body.title.trim().length <= 80, 'conversation', '名称须为1–80字符');
+      const next = {...record, title: body.title.trim()};
+      this.store.put(`${PREFIX}${id}`, next);
+      return next;
+    }
+    if ((!resource.length && method === 'DELETE') ||
+      (resource.length === 1 && resource[0] === 'archive' && method === 'POST')) {
+      ensure(id !== DEFAULT.id, 'permission', '默认会话不能清理');
+      const entry = this.conversationApps.get(id);
+      const service = entry?.application.teamService;
+      ensure(!service?.running.size && !service?.compacting?.size,
+        'session_busy', '会话仍在执行或压缩，不能清理');
+      const filename = path.join(this.directory, `${id}.sqlite`);
+      // 不初始化Application：无效profile或成员配置不能妨碍清理入口。
+      ensure(fs.existsSync(filename), 'conversation', '会话数据库缺失，无法确认执行状态');
+      const db = new DatabaseSync(filename);
+      try {
+        db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+        const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+        ensure(tables.has('team_dispatch') && tables.has('records') && tables.has('ledger_agent_wait'),
+          'conversation', '会话数据库结构不完整，无法确认执行状态');
+        ensure(!db.prepare("SELECT 1 FROM team_dispatch WHERE status IN ('pending','claimed','needs_check') LIMIT 1").get() &&
+          !db.prepare('SELECT 1 FROM ledger_agent_wait LIMIT 1').get(),
+        'session_busy', '会话存在未完成派发或等待，不能清理');
+        for (const row of db.prepare("SELECT value FROM records WHERE substr(key,1,8)='session:'").iterate()) {
+          const run = JSON.parse(row.value);
+          ensure(!['running', 'pause_requested', 'cancel_requested'].includes(run.status) &&
+            !(run.pendingTools?.length), 'session_busy', '会话存在未停止或待核对执行，不能清理');
+        }
+        this.store.put(`${PREFIX}${id}`, {...record, archived_at: Date.now()});
+        db.exec('COMMIT');
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      } finally { db.close(); }
+      clearTimeout(service?.waitTimer);
+      entry?.store.close();
+      this.conversationApps.delete(id);
+      return {id, archived: true};
+    }
     if (!resource.length && method === 'GET') return record;
     ensure(resource.length && resource.length <= 4, 'not_found', '会话 API 路径不存在');
     const application = id === DEFAULT.id ? this : this.openConversation(record);
@@ -513,7 +597,16 @@ export class ConversationApplication extends Application {
       }
       return application.teamService.agentConfiguration(agent, method === 'PATCH' ? body : undefined);
     }
+    if (method !== 'GET' && resource[0] !== 'stop') {
+      ensure(application.teamService.conversationPermission().valid, 'invalid_config',
+        '会话权限未明确配置，禁止业务操作；请先修复权限或删除会话');
+    }
     const result = await application.routeV2(method, resource, body, query);
+    if (resource.length === 1 && resource[0] === 'state' && result) {
+      result.permission = application.teamService.conversationPermission();
+      result.concurrency = application.teamService.dispatchConcurrency();
+      result.context_usage = await application.teamService.contextUsage();
+    }
     ensure(result !== undefined, 'not_found', '会话中没有此记录');
     return result;
   }
@@ -530,6 +623,7 @@ export class ConversationApplication extends Application {
   recoverTeamDispatch() {
     this.teamService.recoverDispatch();
     for (const record of this.store.list(PREFIX)) {
+      if (record.archived_at) continue;
       try {
         this.openConversation(record).teamService.recoverDispatch();
       } catch (error) {

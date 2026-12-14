@@ -1,9 +1,10 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MessagesSquare } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import {MemberWorkspaceConfig} from "./member-workspace-config";
 import {
   conversationApi,
   type ConversationConfig,
@@ -15,7 +16,7 @@ const PROMPT_DIR = ".teamharness/workspace-prompts";
 const MISSING_FILE = "该成员暂无提示词文件（后端未创建）";
 
 /**
- * 右栏工具条上的「会话管理」入口：只作用于当前会话，纯只读展示。
+ * 右栏工具条上的「会话配置」入口：只作用于当前会话，纯只读展示。
  * 版本绑定属于 harness 层「Agents 管理」，会话层不展示、不处理。
  */
 export function SessionAdminControl({sessionId, participants, workspace}: {
@@ -26,10 +27,10 @@ export function SessionAdminControl({sessionId, participants, workspace}: {
 }) {
   const [open, setOpen] = useState(false);
   return <>
-    <Button type="button" variant="outline" size="sm" title="会话管理（仅作用于当前会话）"
+    <Button type="button" variant="outline" size="sm" title="会话配置（仅作用于当前会话）"
       className="gap-1.5" disabled={!participants?.length} onClick={() => setOpen(true)}>
       <MessagesSquare className="size-3.5" aria-hidden="true" />
-      会话管理
+      会话配置
     </Button>
     {open && <SessionAdminDialog sessionId={sessionId} participants={participants ?? []}
       workspace={workspace} onClose={() => setOpen(false)} />}
@@ -162,9 +163,9 @@ function SessionAdminDialog({sessionId, participants, workspace, onClose}: {
 
   return (
     <dialog ref={dialog} onClose={onClose} aria-labelledby="session-admin-title"
-      className="fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,34rem)] space-y-4 overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
+      className="fixed inset-0 m-auto max-h-[85dvh] w-[min(96vw,68rem)] space-y-4 overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
       <div className="flex items-center justify-between gap-3">
-        <h2 id="session-admin-title" className="text-sm font-semibold">会话管理（当前会话）</h2>
+        <h2 id="session-admin-title" className="text-sm font-semibold">会话配置（当前会话）</h2>
         <Button type="button" size="sm" variant="ghost" onClick={() => dialog.current?.close()}>关闭</Button>
       </div>
 
@@ -176,15 +177,15 @@ function SessionAdminDialog({sessionId, participants, workspace, onClose}: {
           <p className="text-muted-foreground">旧接口未返回会话工作区路径。</p>
         )}
         <p className="text-muted-foreground">
-          会话建立时绑定工作区，成员提示词文件位于 {PROMPT_DIR}/ 下。如需更换请新建会话。
+          会话建立时绑定工作区。成员个人提示词来自 Agent 库；工作区角色文件目前不支持绑定。
         </p>
       </section>
 
-      <section aria-label="Workspace 提示词" className="space-y-2 text-xs">
-        <h3 className="text-sm font-semibold">Workspace 提示词</h3>
+      <section aria-label="成员工作区配置" className="space-y-2 text-xs">
+        <h3 className="text-sm font-semibold">成员工作区配置</h3>
         {config && (
           <p className="text-muted-foreground">
-            配置来源：{config.source === "explicit" ? "显式配置" : config.source ?? "未知"}
+            配置来源：{config.source === "agent_library" ? "Agent 库" : config.source === "explicit" ? "显式配置" : config.source ?? "未知"}
             {config.consistent === false ? " · 会话成员与 roster 不一致" : config.consistent === true ? " · 成员一致" : ""}
           </p>
         )}
@@ -196,7 +197,20 @@ function SessionAdminDialog({sessionId, participants, workspace, onClose}: {
           return (
             <div key={`workspace-${agent}`} className="space-y-1 border border-border p-2">
               <div className="font-semibold">{agent}</div>
-              {config ? (
+              {config?.source === "agent_library" && file?.available ? (
+                <MemberWorkspaceConfig sessionId={sessionId} agent={agent} />
+              ) : config?.source === "agent_library" ? (
+                <dl className="space-y-1">
+                  <dt className="text-muted-foreground">提示词来源</dt>
+                  <dd>Agent 库 · {agent}（运行时固定当前版本）</dd>
+                  <dt className="text-muted-foreground">当前生效内容</dt>
+                  <dd className="whitespace-pre-wrap break-words">{file?.available
+                    ? config.personal_prompt_text?.[agent] ?? "提示词正文未返回"
+                    : "配置无效，禁止运行"}</dd>
+                  <dt className="text-muted-foreground">可用性</dt>
+                  <dd>{file?.available ? "可用" : file?.message ?? "配置无效，禁止运行"}</dd>
+                </dl>
+              ) : config ? (
                 <dl className="space-y-1">
                   <div>
                     <dt className="text-muted-foreground">文件路径</dt>

@@ -1,25 +1,19 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Plus, Settings, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ArrowLeft, Plus, Trash2 } from "lucide-react";
 
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { AgentRepository } from "./agent-library";
 import { Button } from "@/components/ui/button";
 import { harnessApi, type HarnessConfig, type HarnessProfileDraft } from "@/lib/harness-api";
 
-const fieldClass = "w-full rounded-sm border border-border bg-background p-1.5 font-mono text-[11px]";
-
-/** 顶部按钮：Harness 管理（system prompt 与模型供应商）。 */
-export function HarnessAdminControl() {
-  const [open, setOpen] = useState(false);
-  return <>
-    <Button type="button" size="sm" variant="outline" title="Harness 系统规范与模型供应商"
-      onClick={() => setOpen(true)} className="gap-1.5">
-      <Settings className="size-3.5" aria-hidden="true" />
-      Harness 管理
-    </Button>
-    {open && <HarnessDialog onClose={() => setOpen(false)} />}
-  </>;
-}
+const fieldClass = "w-full rounded-sm border border-border bg-background p-2 font-mono text-sm";
+const effortLabels: Record<string, string> = {
+  default: "模型默认", off: "关闭", low: "低", medium: "中", high: "高", max: "最高",
+};
+const effortChoices = ["default", "off", "low", "medium", "high", "max"];
 
 function toDraft(config: HarnessConfig): HarnessProfileDraft[] {
   return config.profiles.map(profile => ({
@@ -28,12 +22,13 @@ function toDraft(config: HarnessConfig): HarnessProfileDraft[] {
     base_url: profile.base_url ?? "",
     model: profile.model ?? "",
     network: Boolean(profile.network),
+    reasoning_effort: profile.reasoning_effort ?? "default",
     key: "",
   }));
 }
 
-function HarnessDialog({onClose}: {onClose: () => void}) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export function HarnessSettings() {
+  const session = useSearchParams().get("session");
   const [config, setConfig] = useState<HarnessConfig | null>(null);
   const [draft, setDraft] = useState("");
   const [profiles, setProfiles] = useState<HarnessProfileDraft[]>([]);
@@ -42,7 +37,6 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
 
-  useEffect(() => { if (dialog.current && !dialog.current.open) dialog.current.showModal(); }, []);
   useEffect(() => {
     const controller = new AbortController();
     harnessApi().read(controller.signal).then(result => {
@@ -87,36 +81,20 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
   }
 
   return (
-    <dialog ref={dialog} onClose={onClose} aria-labelledby="harness-title"
-      className="fixed inset-0 m-auto max-h-[88dvh] w-[min(94vw,52rem)] space-y-4 overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
-      <div className="flex items-center justify-between">
-        <h2 id="harness-title" className="text-sm font-semibold">Harness 管理</h2>
-        <Button type="button" size="sm" variant="ghost" onClick={() => dialog.current?.close()}>关闭</Button>
-      </div>
-
-      {!config && !error && <p role="status" className="text-xs text-muted-foreground">正在读取 Harness 配置…</p>}
-      {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
-
+    <main className="mx-auto h-dvh w-[min(96vw,100rem)] overflow-y-auto overscroll-contain pb-16 text-foreground">
+      <header className="sticky top-0 z-10 mb-5 flex flex-wrap items-center gap-4 border-b border-border bg-background/95 py-4 backdrop-blur">
+        <Link href={session ? `/?session=${encodeURIComponent(session)}` : "/"} className="flex items-center gap-1 text-sm text-primary"><ArrowLeft className="size-4" />返回对话</Link>
+        <h1 className="text-lg font-semibold">Harness 管理</h1>
+        <nav className="ml-auto flex gap-4 text-sm text-muted-foreground"><a href="#providers">模型供应商</a><a href="#agents">Agents 仓库</a><a href="#prompt">宏观提示词</a></nav>
+        {saved && <span role="status" className="text-sm text-primary">{saved}</span>}
+        {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
+      </header>
+      {!config && !error && <p role="status">正在读取 Harness 配置…</p>}
       {config && (
-        <div className="space-y-5 text-xs">
-          <section className="space-y-2">
+        <div className="space-y-5 text-sm">
+          <section id="providers" className="scroll-mt-24 space-y-3 rounded-xl border border-border bg-card p-4 sm:p-6">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-sm font-semibold">Harness 系统规范（最高层）</h3>
-              <span className="text-muted-foreground">来源 {config.system_prompt.source} · v{config.system_prompt.version}</span>
-              {!config.system_prompt.editable && <span className="text-rose-300">当前配置只读</span>}
-            </div>
-            <textarea rows={10} value={draft} onChange={event => setDraft(event.target.value)}
-              disabled={busy || !config.system_prompt.editable}
-              className="w-full rounded-sm border border-border bg-background p-2 font-mono text-[11px]" />
-            <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" size="sm" disabled={busy || !config.system_prompt.editable || !draft.trim()}
-                onClick={() => void saveSystemPrompt()}>{busy ? "保存中…" : "保存系统规范"}</Button>
-            </div>
-          </section>
-
-          <section className="space-y-2 border-t border-border pt-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-sm font-semibold">模型供应商</h3>
+              <h3 className="text-sm font-semibold">01 · 模型供应商</h3>
               <span className="text-muted-foreground">
                 凭据写入独立文件并注入环境变量，主配置只留 env: 引用
               </span>
@@ -126,7 +104,7 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
               <div key={`${profile.name}-${index}`} className="space-y-2 rounded-sm border border-border p-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <input className={`${fieldClass} max-w-40`} value={profile.name} readOnly
-                    aria-label="供应商名" title="供应商名（新增后可改）" />
+                    aria-label="供应商名" title="供应商名" />
                   {profile.name === config.active && <span className="text-primary">当前使用</span>}
                   <label className="ml-auto flex items-center gap-1.5 text-muted-foreground">
                     <input type="checkbox" checked={profile.network}
@@ -134,7 +112,7 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
                     允许联网
                   </label>
                   <Button type="button" size="sm" variant="ghost" className="text-rose-200"
-                    disabled={busy || profiles.length <= 1}
+                    aria-label={`删除供应商 ${profile.name}`} disabled={busy || profiles.length <= 1}
                     onClick={() => setProfiles(list => list.filter((_, at) => at !== index))}>
                     <Trash2 className="size-3.5" aria-hidden="true" />
                   </Button>
@@ -156,6 +134,13 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
                       onChange={event => patchProfile(index, {provider_id: event.target.value})} />
                   </label>
                   <label className="space-y-1">
+                    <span className="block text-muted-foreground">默认思考强度</span>
+                    <select className={fieldClass} value={profile.reasoning_effort ?? "default"}
+                      onChange={event => patchProfile(index, {reasoning_effort: event.target.value})}>
+                      {effortChoices.map(value => <option key={value} value={value}>{effortLabels[value] ?? value}</option>)}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
                     <span className="block text-muted-foreground">API Key</span>
                     <input className={fieldClass} type="password" value={profile.key ?? ""}
                       placeholder={config.profiles.find(saved => saved.name === profile.name)?.key_present ? "已配置（留空不修改）" : "未配置"}
@@ -175,7 +160,7 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
                     setError("供应商名须为 1–32 位字母、数字、下划线或连字符，且不能重复");
                     return;
                   }
-                  setProfiles(list => [...list, {name, provider_id: "", base_url: "", model: "", network: true, key: ""}]);
+                  setProfiles(list => [...list, {name, provider_id: "", base_url: "", model: "", network: true, reasoning_effort: "default", key: ""}]);
                   setNewName("");
                   setError("");
                 }}>
@@ -183,11 +168,27 @@ function HarnessDialog({onClose}: {onClose: () => void}) {
               </Button>
               <Button type="button" size="sm" disabled={busy || !profiles.length}
                 onClick={() => void saveProfiles()}>{busy ? "保存中…" : "保存供应商"}</Button>
-              {saved && <span role="status" className="text-muted-foreground">{saved}</span>}
+
             </div>
           </section>
+          <AgentRepository config={config} />
+          <section id="prompt" className="scroll-mt-24 space-y-3 rounded-xl border border-border bg-card p-4 sm:p-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold">03 · Harness 宏观提示词</h3>
+              <span className="text-muted-foreground">来源 {config.system_prompt.source} · v{config.system_prompt.version}</span>
+              {!config.system_prompt.editable && <span className="text-rose-300">当前配置只读</span>}
+            </div>
+            <textarea aria-label="Harness 宏观提示词" rows={26} value={draft} onChange={event => setDraft(event.target.value)}
+              disabled={busy || !config.system_prompt.editable}
+              className="w-full rounded-sm border border-border bg-background p-4 font-mono text-sm leading-6" />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" size="sm" disabled={busy || !config.system_prompt.editable || !draft.trim()}
+                onClick={() => void saveSystemPrompt()}>{busy ? "保存中…" : "保存宏观提示词"}</Button>
+            </div>
+          </section>
+
         </div>
       )}
-    </dialog>
+    </main>
   );
 }

@@ -10,6 +10,48 @@ import {reply, callReply} from './accept.mjs';
 export async function executionTests(stage, test, settings, directory) {
   const allowed = {...settings, tools: ['read', 'write', 'edit', 'exec']};
   if (stage === 'P2' || stage === 'all') {
+    await test('三档执行策略：只读拒写、工作区可写限根、完全访问跨根，旧权限失败关闭', async () => {
+      const root = path.join(directory, 'permission-three-modes');
+      const workspace = path.join(root, 'work');
+      fs.mkdirSync(workspace, {recursive: true});
+      fs.writeFileSync(path.join(root, 'outside.txt'), 'outside-fixture');
+      const readonly = basicTools({...allowed, workspace, permission_mode: 'read-only'});
+      assert.equal((await readonly.invoke('read', {path: '../outside.txt'})).error.code, 'path_escape');
+      assert.equal((await readonly.invoke('write', {path: 'x', content: 'denied'})).error.code, 'permission');
+      assert(!fs.existsSync(path.join(workspace, 'x')));
+      const full = basicTools({...allowed, workspace, permission_mode: 'full-access'});
+      assert.equal((await full.invoke('read', {path: '../outside.txt'})).ok, true);
+      assert.equal((await full.invoke('write', {path: '../outside.txt', content: 'changed'})).ok, true);
+      assert.equal(fs.readFileSync(path.join(root, 'outside.txt'), 'utf8'), 'changed');
+      assert.equal((await full.invoke('read', {path: '../private.credentials.json'})).error.code, 'path');
+      fs.linkSync(path.join(root, 'outside.txt'), path.join(workspace, 'linked.txt'));
+      assert.equal((await full.invoke('read', {path: 'linked.txt'})).error.code, 'hardlink');
+      assert.equal((await full.invoke('write', {path: 'linked.txt', content: 'bad'})).error.code, 'hardlink');
+      assert.equal(fs.readFileSync(path.join(root, 'outside.txt'), 'utf8'), 'changed');
+      const scoped = basicTools({...allowed, workspace, permission_mode: 'workspace-write'});
+      assert.equal((await scoped.invoke('write', {path: 'inside.txt', content: 'scoped-ok'})).ok, true);
+      assert.equal(fs.readFileSync(path.join(workspace, 'inside.txt'), 'utf8'), 'scoped-ok');
+      assert.equal((await scoped.invoke('edit',
+        {path: 'inside.txt', old: 'scoped-ok', replacement: 'scoped-edited'})).ok, true);
+      assert.equal(JSON.parse((await scoped.invoke('read', {path: 'inside.txt'})).result).text, 'scoped-edited');
+      const beforeEscape = fs.readFileSync(path.join(root, 'outside.txt'), 'utf8');
+      assert.equal((await scoped.invoke('write', {path: '../outside.txt', content: 'escape'})).error.code, 'path_escape');
+      assert.equal((await scoped.invoke('read', {path: '../outside.txt'})).error.code, 'path_escape');
+      assert.equal(fs.readFileSync(path.join(root, 'outside.txt'), 'utf8'), beforeEscape);
+      for (const mode of ['preset', 'unknown']) {
+        const pool = basicTools({...allowed, workspace, permission_mode: mode});
+        assert.equal((await pool.invoke('write', {path: 'not-created', content: 'denied'})).ok, false);
+        assert(!fs.existsSync(path.join(workspace, 'not-created')));
+      }
+      const fullPool = basicTools({...allowed, workspace, permission_mode: 'full-access'});
+      fs.writeFileSync(path.join(root, 'tokens.json'), '{"secret":"fixture"}');
+      assert.equal((await fullPool.invoke('read', {path: '../tokens.json'})).error.code, 'path');
+      assert.equal((await fullPool.invoke('write', {path: '../tokens.json', content: 'x'})).error.code, 'path');
+      assert.equal(fs.readFileSync(path.join(root, 'tokens.json'), 'utf8'), '{"secret":"fixture"}');
+      if (process.platform === 'win32') for (const requested of ['NUL', 'outside.txt:secret', '\\\\server\\share\\x']) {
+        assert.equal((await full.invoke('read', {path: requested})).ok, false);
+      }
+    });
     await test('凭据正式文件及原子写入临时文件均拒绝工具读写', async () => {
       const isolated = path.join(directory, 'credential-tool-boundary');
       fs.mkdirSync(isolated);
@@ -167,6 +209,7 @@ export async function executionTests(stage, test, settings, directory) {
     await test('P4 重开保留会话/工具证据且不重放写入，两会话隔离', async () => {
       const filename = path.join(directory, 'sessions.sqlite');
       let store = new Store(filename);
+      store.put('conversation-permission', 'full-access');
       let runtime = new Runtime(store);
       const first = runtime.session(allowed);
       const second = runtime.session(settings);

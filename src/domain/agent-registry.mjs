@@ -2,6 +2,8 @@
 // 只允许这一处定义「Agent 是什么、哪些 id 合法、最新版本是哪个」。
 import {ensure} from '../infrastructure/config.mjs';
 
+import {OPTIONAL_TOOLS} from './team-tool-policy.mjs';
+
 const prefix = 'agent-library:';
 // 与 ledger.addAgent、命令 @提及、前端表单同一条规则。
 export const AGENT_ID = /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/;
@@ -47,14 +49,20 @@ export class AgentRegistry {
   }
 
   append(body) {
-    ensure(body && Object.keys(body).length === 3 && validId(body.id) &&
-      typeof body.prompt === 'string' && body.prompt.trim() && body.prompt.length <= promptLimit,
-    'agent_library', '需要合法 id 和不超过 10000 字符的非空 prompt');
+    ensure(body && Object.keys(body).every(field => ['id', 'profile', 'prompt', 'tools'].includes(field)) &&
+      validId(body.id) && typeof body.prompt === 'string' && body.prompt.trim() && body.prompt.length <= promptLimit,
+    'agent_library', '需要合法 id、非空 prompt 和可选的 tools');
     this.profile(body.profile);
+    // 工具装载与权限分离：Agent 版本可从完整已注册可选工具目录中选择，
+    // 供应商 profile 的 tools 只是未指定选择时的继承默认，不再作为授权上限。
+    ensure(body.tools === undefined || (Array.isArray(body.tools) && new Set(body.tools).size === body.tools.length &&
+      body.tools.every(name => OPTIONAL_TOOLS.includes(name))),
+    'agent_library', '默认工具须为已注册可选工具的无重复列表');
     return this.store.transaction(() => {
       const counter = `agent-library-counter:${body.id}`;
       const version = (this.store.get(counter) ?? 0) + 1;
-      const record = {id: body.id, version, profile: body.profile, prompt: body.prompt};
+      const record = {id: body.id, version, profile: body.profile, prompt: body.prompt,
+        ...(body.tools === undefined ? {} : {tools: [...body.tools]})};
       this.store.put(`${prefix}${body.id}:${version}`, record);
       this.store.put(counter, version);
       return record;

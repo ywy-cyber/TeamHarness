@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { conversationApi, memberToolSaveRejected, type MemberTools } from "@/lib/harness-api";
+import { ToolRows } from "./tool-rows";
 import { Button } from "@/components/ui/button";
 
 export function MemberToolsPanel({agent, sessionId}: {agent: string; sessionId: string}) {
@@ -39,7 +40,7 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
       const saved = await api.updateMemberTools(agent, tools, signal);
       if (signal.aborted) return;
       setResult({projection: saved});
-      setNotice({text: "成员工具权限已保存。"});
+      setNotice({text: "成员工具选择已保存。"});
     } catch (reason) {
       if (signal.aborted) return;
       if (memberToolSaveRejected(reason)) {
@@ -67,12 +68,12 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
   }
 
   return (
-    <section aria-label="成员工具权限" className="mt-4 space-y-2 border-t border-border pt-4 text-xs">
-      <h3 className="font-semibold">工具权限</h3>
+    <section aria-label="成员可用工具" className="mt-4 space-y-2 border-t border-border pt-4 text-xs">
+      <h3 className="font-semibold">可用工具</h3>
       {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-rose-300" : "text-muted-foreground"}>{notice.text}</p>}
-      {!result ? <p role="status" className="text-muted-foreground">正在读取工具权限…</p>
+      {!result ? <p role="status" className="text-muted-foreground">正在读取成员可用工具…</p>
         : "error" in result ? <>
-          <p role="alert" className="text-rose-300">无法读取成员工具权限：{result.error}</p>
+          <p role="alert" className="text-rose-300">无法读取成员可用工具：{result.error}</p>
           <Button type="button" variant="outline" size="sm" onClick={() => {
             setResult(null);
             setNotice(null);
@@ -92,11 +93,12 @@ function MemberToolProjectionView({projection, draft, setDraft, saving, onSave}:
   onSave: (projection: MemberTools, tools: string[]) => Promise<void>;
 }) {
   if (projection.availability === "offline") {
-    return <p role="status" className="text-muted-foreground">当前运行离线，无法提供成员工具权限清单。</p>;
+    return <p role="status" className="text-muted-foreground">当前运行离线，无法提供成员可用工具清单。</p>;
   }
-  const {tools, available_tools, core_tools, unsupported_tools = [], restricted_tools = []} = projection;
-  const fixed = new Set(core_tools);
-  const excluded = new Set(["bash", ...core_tools, ...unsupported_tools, ...restricted_tools]);
+  const {tools, available_tools, core_tools, unsupported_tools = []} = projection;
+  const fixed = new Set([...core_tools, ...(projection.required_tools ?? [])]);
+  // 已关闭但仍在 available_tools 中的选项允许重新开启。
+  const excluded = new Set(["bash", ...fixed, ...unsupported_tools]);
   const options = [...new Set(available_tools)].filter((name) => !excluded.has(name));
   const additional = tools.filter((name) => !options.includes(name) && !excluded.has(name));
   const writable = projection.writable === true && projection.availability === "configured";
@@ -105,28 +107,18 @@ function MemberToolProjectionView({projection, draft, setDraft, saving, onSave}:
 
   return (
     <>
-      <p className="text-muted-foreground">{writable ? "仅修改此会话内该成员的可选工具。" : "仅查看当前权限，暂不能在此修改。"}</p>
-      {options.length ? (
-        <fieldset disabled={!writable || saving} className="space-y-1">
-          <legend className="mb-1 text-muted-foreground">可选工具（当前授权）</legend>
-          {options.map((name) => <label key={name} className="flex items-center gap-2">
-            <input type="checkbox" checked={selected.includes(name)} onChange={(event) => {
-              if (!writable || saving) return;
-              setDraft(event.target.checked ? [...selected, name] : selected.filter((tool) => tool !== name));
-            }} />
-            <span className="break-all font-mono">{name}</span>
-          </label>)}
-        </fieldset>
-      ) : <p className="text-muted-foreground">没有可选工具。</p>}
+      <p className="text-muted-foreground">{writable ? "仅修改此会话内该成员的可选工具；可选项以该 Agent 当前版本的默认工具为准，新增请到 Harness 管理 → Agents 仓库。会话权限只决定调用时是否放行，不会从清单移除工具。" : "仅查看当前权限，暂不能在此修改。"}</p>
+      <ToolRows catalog={[...fixed, ...options].map(name => ({
+        name, required: fixed.has(name), description: projection.tool_catalog?.find(entry => entry.name === name)?.description ?? "",
+      }))} allowed={options} selected={selected} disabled={!writable || saving} onChange={setDraft} />
+      {!options.length && <p className="text-muted-foreground">没有可选工具。</p>}
       {writable && options.length > 0 && <Button type="button" variant="outline" size="sm" disabled={saving || !changed}
         onClick={() => void onSave(projection, [...new Set([...options.filter((name) => selected.includes(name)), ...additional])])}>
-        {saving ? "处理中…" : "保存工具权限"}
+        {saving ? "处理中…" : "保存工具选择"}
       </Button>}
       <dl className="space-y-1.5">
-        <ToolNames label="固定协作工具（无需选择）" names={core_tools} />
         <ToolNames label="当前已生效（不是可选项）" names={additional} />
         <ToolNames label="当前运行时不支持" names={unsupported_tools.filter((name) => !fixed.has(name))} />
-        <ToolNames label="会话权限禁止" names={restricted_tools.filter((name) => !fixed.has(name))} />
       </dl>
     </>
   );

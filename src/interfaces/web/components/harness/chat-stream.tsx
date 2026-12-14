@@ -40,6 +40,13 @@ function entryBody(entry: StreamEntry, conversation: boolean) {
   return (conversation ? entry.payload?.message?.body : undefined) ?? streamSummary(entry);
 }
 
+/** 用户群聊消息显示实际接收成员；缺失时返回空，不猜。 */
+function recipients(entry: StreamEntry) {
+  if (entry.kind !== "user") return "";
+  const targets = entry.payload?.message?.targets ?? entry.payload?.targets;
+  return Array.isArray(targets) && targets.length ? `发送给 ${targets.join("、")}` : "";
+}
+
 function MessageRow({ entry }: { entry: StreamEntry }) {
   const user = entry.kind === "user";
   const direct = entry.kind === "direct_exchange";
@@ -59,6 +66,7 @@ function MessageRow({ entry }: { entry: StreamEntry }) {
             {streamLabel(entry)}
           </span>
           {command && <span className="command-badge">{command.label}</span>}
+          {recipients(entry) && <span className="text-muted-foreground/80">{recipients(entry)}</span>}
           <span className="tabular-nums">{clock(entry.at)}</span>
         </header>
         <p className={cn(

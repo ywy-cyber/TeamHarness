@@ -2,13 +2,14 @@
 
 import { agentTheme } from "@/lib/agent-theme";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Bot } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { ToolRows } from "./tool-rows";
 
 import { Button } from "@/components/ui/button";
 import {
   agentLibrary,
   agentModelLabel,
+  type HarnessConfig,
   type AgentLibrary,
   type AgentVersion,
 } from "@/lib/harness-api";
@@ -49,35 +50,10 @@ function buildRows(versions: AgentVersion[]) {
   }));
 }
 
-export function AgentLibraryControl() {
-  const [open, setOpen] = useState(false);
-  return <>
-    <Button type="button" size="sm" variant="outline" title="全局 Agents 管理（作用于整个 Harness）"
-      onClick={() => setOpen(true)} className="gap-1.5">
-      <Bot className="size-3.5" aria-hidden="true" />
-      Agents 管理
-    </Button>
-    {open && <AgentLibraryDialog onClose={() => setOpen(false)} />}
-  </>;
-}
-
-function AgentLibraryDialog({onClose}: {onClose: () => void}) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export function AgentRepository({config}: {config: HarnessConfig}) {
   const [library, setLibrary] = useState<AgentLibrary | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [formOpen, setFormOpen] = useState(false);
-  const [draft, setDraft] = useState(emptyDraft);
-  const [hint, setHint] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [saved, setSaved] = useState("");
   const [retry, setRetry] = useState(0);
-  const canSave = library?.profiles.includes(draft.profile) && /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(draft.id.trim()) &&
-    draft.prompt.trim().length > 0 && draft.prompt.length <= 10_000;
-
-  useEffect(() => {
-    if (dialog.current && !dialog.current.open) dialog.current.showModal();
-  }, []);
   useEffect(() => {
     const controller = new AbortController();
     void agentLibrary.list(controller.signal).then((result) => {
@@ -88,88 +64,70 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
     return () => controller.abort();
   }, [retry]);
 
-  function loadVersion(version: AgentVersion, action: "draft" | "save") {
-    setDraft({
-      id: version.id,
-      profile: version.profile ?? "",
-      prompt: personalPrompt(version) ?? "",
-    });
-    setFormOpen(true);
-    setSaved("");
-    setError("");
-    setHint(action === "save"
-      ? "已载入该历史版本；确认无误后点「保存」。"
-      : "已载入该历史版本，可修改后保存。");
+  const rows = buildRows(library?.versions ?? []);
+  function update(version: AgentVersion) {
+    setLibrary(current => current && {...current, versions: [version, ...current.versions.filter(
+      entry => entry.id !== version.id || entry.version !== version.version)]});
   }
+  return <section id="agents" className="scroll-mt-24 space-y-3 rounded-xl border border-border bg-card p-4 sm:p-6">
+    <h2 className="font-semibold">02 · Agents 仓库</h2>
+    <p className="text-muted-foreground">展开卡片配置默认工具：新建默认装载全部可选工具，取消勾选即可关闭。保存会创建新版本，使用该 Agent 的会话下次运行时采用最新版本；会话权限只在工具调用时生效。</p>
+    {error && <div role="alert">{error} <Button onClick={() => { setError(""); setRetry(retry + 1); }}>重新加载</Button></div>}
+    {!library && !error && <p role="status">正在读取版本库…</p>}
+    {library && <>
+      {rows.map(({id, versions}) => <details key={id} {...agentTheme(id)} className="rounded-lg border border-border bg-background/50">
+        <summary className="cursor-pointer p-4 hover:bg-muted/40">
+          <span className="agent-identity ml-2 font-semibold">{id}</span>
+          <span className="ml-4 text-xs text-muted-foreground">v{versions[0].version} · {agentModelLabel(versions[0])} · {versions[0].tools ? `${versions[0].tools.length} 个可选工具` : "默认全部工具"}</span>
+        </summary>
+        <AgentEditor config={config} versions={versions} update={update} />
+      </details>)}
+      <details className="rounded-lg border border-dashed border-border">
+        <summary className="cursor-pointer p-4 text-primary">＋ 新建 Agent</summary>
+        <AgentEditor config={config} versions={[]} update={update} ids={rows.map(row => row.id)} />
+      </details>
+    </>}
+  </section>;
+}
 
+function versionDraft(version?: AgentVersion) {
+  return version ? {id: version.id, profile: version.profile ?? "", prompt: personalPrompt(version) ?? "", tools: version.tools}
+    : {...emptyDraft, tools: undefined};
+}
+
+function AgentEditor({config, versions, update, ids = []}: {
+  config: HarnessConfig; versions: AgentVersion[]; update: (version: AgentVersion) => void; ids?: string[];
+}) {
+  const [draft, setDraft] = useState(() => versionDraft(versions[0]));
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState("");
+  const [error, setError] = useState("");
+  const profile = config.profiles.find(item => item.name === draft.profile);
+  const catalog = config.tool_catalog ?? [];
+  // 工具装载与权限分离：所有已注册的可选工具都可为 Agent 装载；
+  // 新建或未显式配置时默认全部勾选，自定义时取消勾选部分工具即可。
+  const optionalNames = catalog.filter(item => !item.required).map(item => item.name);
+  const selected = draft.tools ?? optionalNames;
+  const duplicate = ids.includes(draft.id.trim());
+  const canSave = !duplicate && profile && catalog.length &&
+    /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(draft.id.trim()) && draft.prompt.trim() && draft.prompt.length <= 10000;
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!library || !canSave || busy) return;
-    setBusy(true);
-    setError("");
-    setSaved("");
+    if (!canSave || busy) return;
+    setBusy(true); setError(""); setSaved("");
     try {
-      const version = await agentLibrary.create({...draft, id: draft.id.trim()});
-      setLibrary({...library, versions: [version, ...library.versions.filter(
-        (entry) => entry.id !== version.id || entry.version !== version.version)]});
+      const version = await agentLibrary.create({...draft, id: draft.id.trim(), tools: draft.tools});
+      update(version);
+      setDraft(versionDraft(versions.length ? version : undefined));
       setSaved(`已保存 ${version.id} · v${version.version}`);
-      setHint("");
-      // 通知外层（@ 补全、新建会话候选）重新拉取 Agent 库。
-      window.dispatchEvent(new Event("harness:agent-library-changed"));
     } catch (reason) {
-      setError(`保存结果未确认；重新打开版本库核对后再试。 ${String(reason)}`);
-      setLibrary(null);
-    } finally {
-      setBusy(false);
-    }
+      setError(`未确认保存结果，请刷新核对版本后再试。${String(reason)}`);
+    } finally { setBusy(false); }
   }
-
-  const rows = buildRows(library?.versions ?? []);
-
-  return (
-    <dialog ref={dialog} onClose={onClose} aria-labelledby="agent-library-title"
-      onCancel={(event) => { if (busy) event.preventDefault(); }}
-      className="fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,36rem)] space-y-4 overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
-      <div className="flex items-center justify-between">
-        <h2 id="agent-library-title" className="text-sm font-semibold">Agents 管理（全局）</h2>
-        <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => dialog.current?.close()}>关闭</Button>
-      </div>
-      <p className="text-xs text-muted-foreground">作用于整个 Harness 的 Agent 版本库，与当前会话无关。保存会创建新版本，已绑定会话不会自动升级。</p>
-      {library ? (
-        <div className="space-y-3 text-xs">
-          <section aria-label="现有 Agents" className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold">现有 Agents</h3>
-              <span className="text-muted-foreground">
-                {rows.length} 个 Agent · {library.versions.length} 个版本
-              </span>
-            </div>
-            {!rows.length && (
-              <p className="text-muted-foreground">
-                还没有 Agent。点「+ 新建 Agent」创建第一个；会话成员只能从这里已建的 Agent 中选择，库外名字会被拒绝
-              </p>
-            )}
-            <ul className="space-y-2">
-              {rows.map((row) => {
-                const latestTools = row.versions[0]?.tools;
-                const model = agentModelLabel(row.versions[0]);
-                const open = expanded === row.id;
-                return (
-                  <li key={row.id} {...agentTheme(row.id)} className="rounded-sm border border-border">
-                    <button type="button" aria-expanded={open} disabled={busy}
-                      onClick={() => setExpanded(open ? null : row.id)}
-                      className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 p-2 text-left hover:bg-white/[0.03]">
-                      <span className="agent-identity font-semibold">{row.id}</span>
-                      <span className="text-muted-foreground">Agent 库</span>
-                      <span className="text-muted-foreground">基础模型 {model}</span>
-                      <span className="text-muted-foreground">
-                        {Array.isArray(latestTools) ? `${latestTools.length} 个工具` : "工具数未知"}
-                      </span>
-                      <span className="ml-auto text-primary">历史 {row.versions.length} 个版本</span>
-                    </button>
-                    {open && (
-                      <div className="space-y-2 border-t border-border p-2">
-                        {row.versions.map((version) => (
+  return <div className="space-y-4 border-t border-border p-4">
+    {versions.length > 0 && <details>
+      <summary className="cursor-pointer text-muted-foreground">版本历史（{versions.length}）</summary>
+                        {versions.map((version) => (
                           <div key={JSON.stringify([version.id, version.version])} className="space-y-1 border border-border p-2">
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                               <span className="font-mono font-semibold">v{version.version}</span>
@@ -193,65 +151,41 @@ function AgentLibraryDialog({onClose}: {onClose: () => void}) {
                                 {version.profile && <div>profile：{version.profile}</div>}
                               </dl>
                             </details>
-                            <div className="flex gap-2">
-                              <Button type="button" size="sm" variant="outline" disabled={busy}
-                                onClick={() => loadVersion(version, "draft")}>载入历史版本</Button>
-                              <Button type="button" size="sm" disabled={busy}
-                                onClick={() => loadVersion(version, "save")}>修改配置</Button>
-                            </div>
+                            <p>可选工具：{version.tools === undefined ? "默认全部工具" : (version.tools.length ? version.tools.join("、") : "无")}</p>
+                            <Button type="button" size="sm" variant="outline" disabled={busy}
+                              onClick={() => {setDraft(versionDraft(version)); setError(""); setSaved(`已载入 v${version.version}，尚未保存`);}}>载入历史版本</Button>
                           </div>
                         ))}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-
-          <div className="space-y-2 border-t border-border pt-3">
-            <Button type="button" size="sm" variant="outline" disabled={busy}
-              onClick={() => {
-                setFormOpen((previous) => !previous);
-                setHint("");
-              }}>
-              {formOpen ? "收起表单" : "+ 新建 Agent"}
-            </Button>
-            {hint && <p role="status" className="text-muted-foreground">{hint}</p>}
-            {formOpen && (
-              <form onSubmit={(event) => void save(event)} className="space-y-3" aria-busy={busy}>
-                <label className="block space-y-1">Agent ID
-                  <input className={fieldClass} value={draft.id} required maxLength={64} disabled={busy}
-                    onChange={(event) => setDraft({...draft, id: event.target.value})} />
-                  <span className="block text-muted-foreground">1–32 位字母、数字、下划线、连字符或中文（与命令 @提及同一规则）。</span>
-                </label>
-                <label className="block space-y-1">基座模型配置
-                  <select className={fieldClass} value={draft.profile} required disabled={busy}
-                    onChange={(event) => setDraft({...draft, profile: event.target.value})}>
-                    <option value="">选择启动配置</option>
-                    {draft.profile && !library.profiles.includes(draft.profile) &&
-                      <option value={draft.profile} disabled>{draft.profile}（当前不可用）</option>}
-                    {library.profiles.map((profile) => <option key={profile} value={profile}>{profile}</option>)}
-                  </select>
-                </label>
-                <label className="block space-y-1">Personal prompt
-                  <textarea rows={6} className={fieldClass} value={draft.prompt} required maxLength={10_000} disabled={busy}
-                    onChange={(event) => setDraft({...draft, prompt: event.target.value})} />
-                </label>
-                <Button type="submit" size="sm" disabled={busy || !canSave}>
-                  {busy ? "保存中…" : "保存"}
-                </Button>
-                {saved && <p role="status">{saved}</p>}
-              </form>
-            )}
-          </div>
-        </div>
-      ) : !error && <p role="status" className="text-xs">正在加载 Agent 版本库…</p>}
-      {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
-      {!library && error && <Button type="button" size="sm" variant="outline" onClick={() => {
-        setError("");
-        setRetry((attempt) => attempt + 1);
-      }}>重新加载</Button>}
-    </dialog>
-  );
+    </details>}
+    <form onSubmit={save} className="space-y-3">
+      <fieldset disabled={busy} className="grid gap-4 lg:grid-cols-2">
+        <label>Agent ID
+          <input className={fieldClass} readOnly={!!versions.length} value={draft.id} required maxLength={32}
+            onChange={event => setDraft({...draft, id: event.target.value})} />
+          {duplicate && <span role="alert">该 ID 已存在，请展开对应卡片。</span>}
+        </label>
+        <label>模型供应商
+          <select className={fieldClass} value={draft.profile} required onChange={event => setDraft({...draft, profile: event.target.value})}>
+            <option value="">选择供应商</option>
+            {draft.profile && !profile && <option disabled value={draft.profile}>{draft.profile}（不可用）</option>}
+            {config.profiles.map(item => <option key={item.name} value={item.name}>{item.name} · {item.model}</option>)}
+          </select>
+        </label>
+        <label className="lg:col-span-2">个人提示词
+          <textarea className={fieldClass} rows={6} value={draft.prompt} required maxLength={10000}
+            onChange={event => setDraft({...draft, prompt: event.target.value})} />
+        </label>
+      </fieldset>
+      <div className="flex flex-wrap items-center gap-3">
+        <h3 className="font-semibold">默认工具</h3>
+        <span className="text-xs text-muted-foreground">{draft.tools === undefined ? "默认全部可选工具，取消勾选即可关闭" : `已选择 ${selected.length} 项可选工具`} · 必需工具不能取消 · 会话权限只在调用时放行或拒绝</span>
+        {draft.tools !== undefined && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setDraft({...draft, tools: undefined})}>恢复默认（全部工具）</Button>}
+      </div>
+      {catalog.length ? <ToolRows catalog={catalog} allowed={optionalNames} selected={selected} disabled={busy || !profile}
+        onChange={tools => setDraft({...draft, tools})} /> : <p role="alert">缺少工具目录，暂不能保存。</p>}
+      <Button type="submit" disabled={!canSave || busy}>{busy ? "保存中…" : versions.length ? "保存为新版本" : "创建 Agent"}</Button>
+      {saved && <p role="status">{saved}</p>}
+      {error && <p role="alert" className="text-rose-300">{error}</p>}
+    </form>
+  </div>;
 }

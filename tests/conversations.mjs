@@ -68,14 +68,263 @@ export async function conversationTests(stage, test, settings, directory, root) 
       }
       if (!app.participants.includes(id)) app.ledger.addAgent(id);
     }
+    if (store.get('conversation-permission') === undefined) app.teamService.conversationPermission({mode: 'full-access'});
     return {app, get: endpoint => app.dispatch('GET', endpoint),
-      post: (endpoint, body) => app.dispatch('POST', endpoint, body),
+      post: (endpoint, body) => app.dispatch('POST', endpoint, endpoint === BASE ? {permission_mode: 'full-access', ...body} : body),
       async close() {
         await app.waitForTeamWork();
         app.closeConversations();
         store.close();
       }};
   };
+
+  await test('模型投影省略空失败尝试但保留审计和含工具调用的失败消息', async () => {
+    const store = new Store(path.join(directory, 'empty-failed-attempt.sqlite'));
+    try {
+      const history = new ContextHistory(store, 'empty-failure');
+      history.append([{role: 'user', content: [{type: 'text', text: '任务'}], timestamp: 0},
+        {role: 'assistant', content: [], stopReason: 'error', timestamp: 1},
+        {role: 'assistant', content: [{type: 'text', text: ''}], stopReason: 'aborted', timestamp: 2},
+        {role: 'assistant', content: [{type: 'toolCall', id: 'executed', name: 'read', arguments: {path: 'fixture'}}], stopReason: 'error', timestamp: 3},
+        {role: 'toolResult', toolCallId: 'executed', toolName: 'read', content: [{type: 'text', text: '已执行'}], timestamp: 4}]);
+      const projected = await history.project();
+      assert.equal(projected.length, 3);
+      assert.equal(projected[1].content[0].id, 'executed');
+      assert.equal(projected[2].toolCallId, 'executed');
+      assert.equal(history.read().entries.length, 5);
+    } finally { store.close(); }
+  });
+
+  await test('真实用量超阈值但文本小于保留量仍可安全压缩，旧usage不污染新投影', async () => {
+    const store = new Store(path.join(directory, 'usage-retention-compaction.sqlite'));
+    try {
+      const history = new ContextHistory(store, 'usage-retention');
+      const pi = await piCompaction();
+      history.append([{role: 'user', timestamp: 0, content: [{type: 'text', text: '旧背景'.repeat(200)}]},
+        {role: 'assistant', timestamp: 1, content: [{type: 'text', text: '已完成'}], stopReason: 'stop',
+          usage: {input: 8100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 8120}},
+        {role: 'user', timestamp: 2, content: [{type: 'text', text: '新一轮'}]}]);
+      assert(pi.estimateContextTokens(await history.project()).tokens > 7904);
+      const result = await history.compact(settings, {keepRecentTokens: 4000, transport: reply('## Goal\n旧背景已完成')});
+      assert.equal(result.status, 'compacted');
+      assert(pi.estimateContextTokens(await history.project()).tokens < 7904);
+      assert.equal(history.read().entries[1].message.usage.totalTokens, 8120);
+    } finally { store.close(); }
+  });
+
+  await test('缺失或未知权限失败关闭，拒绝聊天运行压缩且可修复或直接删除', async () => {
+    let calls = 0;
+    const handle = fixture('invalid-permission-closed', async () => { calls++; return reply('不应请求')(); });
+    try {
+      const record = await handle.post(BASE, {title: '无效权限', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      for (const mode of [undefined, 'preset', 1]) {
+        if (mode === undefined) service.store.database.prepare('DELETE FROM records WHERE key=?').run('conversation-permission');
+        else service.store.put('conversation-permission', mode);
+        const before = await handle.get(`${BASE}/${record.id}/state`);
+        assert.equal(before.permission.valid, false);
+        assert.equal(before.can_run, false);
+        for (const resource of ['chat', 'run']) {
+          await assert.rejects(() => handle.post(`${BASE}/${record.id}/${resource}`, {text: '不得落盘', agent: 'A', prompt: '不得运行'}), {code: 'invalid_config'});
+        }
+        await assert.rejects(() => service.compactAgent('A'), {code: 'invalid_config'});
+        const after = await handle.get(`${BASE}/${record.id}/state`);
+        assert.deepEqual(after.messages, before.messages);
+        assert.deepEqual(after.queued, []);
+      }
+      assert.equal(calls, 0);
+      await handle.app.dispatch('PATCH', `${BASE}/${record.id}/permission`, {mode: 'read-only'});
+      assert.equal(service.conversationPermission().valid, true);
+      service.store.put('conversation-permission', 'invalid');
+      assert.equal((await handle.app.dispatch('DELETE', `${BASE}/${record.id}`, {})).archived, true);
+    } finally { await handle.close(); }
+  });
+
+  await test('清理空闲测试会话从目录移除且不能继续访问，默认会话拒绝清理', async () => {
+    const handle = fixture('archive-test-conversation', reply('fixture'));
+    try {
+      const record = await handle.post(BASE, {title: '临时验收', agents: ['A']});
+      await assert.rejects(() => handle.post(`${BASE}/default/archive`, {}), {code: 'permission'});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const generation = service.generation.current();
+      const claim = service.dispatches.enqueue(generation, 'A', {prompt: '未完成认领'});
+      assert(service.dispatches.claim(claim, generation));
+      service.dispatches.recover(pid => pid === process.pid);
+      await assert.rejects(() => handle.post(`${BASE}/${record.id}/archive`, {}), {code: 'session_busy'});
+      service.dispatches.finish(claim, 'finished');
+      const renamed = await handle.app.dispatch('PATCH', `${BASE}/${record.id}`, {title: '改名验收'});
+      assert.equal(renamed.title, '改名验收');
+      const open = handle.app.openConversation;
+      handle.app.openConversation = () => { throw new Error('会话初始化不可用'); };
+      let result;
+      try { result = await handle.app.dispatch('DELETE', `${BASE}/${record.id}`, {}); }
+      finally { handle.app.openConversation = open; }
+      assert.equal(result.archived, true);
+      assert(!(await handle.get(BASE)).sessions.some(entry => entry.id === record.id));
+      await assert.rejects(() => handle.get(`${BASE}/${record.id}/state`), {code: 'not_found'});
+      assert(!handle.app.conversationApps.has(record.id));
+      handle.app.recoverTeamDispatch();
+      assert(!handle.app.conversationApps.has(record.id), '启动恢复不能重新打开归档会话');
+    } finally { await handle.close(); }
+  });
+
+  await test('待核对派发裁决提交后立即恢复同成员后续队列', async () => {
+    const handle = fixture('resolved-dispatch-resumes', callReply('stop_working', {action: 'stop', reason: '完成'}, 'resolve-stop'));
+    try {
+      const record = await handle.post(BASE, {title: '裁决后续跑', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const generation = service.generation.current();
+      const first = service.dispatches.enqueue(generation, 'A', {prompt: '待核对'});
+      service.dispatches.claim(first, generation);
+      service.dispatches.finish(first, 'needs_check');
+      service.dispatches.enqueue(generation, 'A', {prompt: '裁决后执行'});
+      await service.drain(generation);
+      assert.equal(service.dispatches.pending(generation).length, 1);
+      service.resolveDispatch(first, 'finished');
+      await service.work;
+      assert.equal(service.dispatches.pending(generation).length, 0);
+      assert.equal(service.dispatches.needsCheck().length, 0);
+    } finally { await handle.close(); }
+  });
+
+  await test('运行中修改成员提示词后旧模型响应不能执行工具，后续请求只用新配置', async () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let calls = 0;
+    const wires = [];
+    const handle = fixture('prompt-change-inflight', async (url, request) => {
+      wires.push(JSON.parse(request.body));
+      if (++calls === 1) { started.resolve(); await release.promise; }
+      return callReply('stop_working', {action: 'stop', reason: '配置变更测试'}, `prompt-stop-${calls}`);
+    });
+    try {
+      const record = await handle.post(BASE, {title: '运行配置隔离', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const pending = handle.post(`${BASE}/${record.id}/run`, {agent: 'A', prompt: '测试旧请求'});
+      await started.promise;
+      await service.agentConfiguration('A', {personal_prompt: 'NEW_MEMBER_PROMPT_ONLY'});
+      release.resolve();
+      const old = await pending;
+      assert.notEqual(old.status, 'ended');
+      const next = await handle.post(`${BASE}/${record.id}/run`, {agent: 'A', prompt: '测试新请求'});
+      assert.equal(next.status, 'ended');
+      assert(!JSON.stringify(wires[0].messages).includes('NEW_MEMBER_PROMPT_ONLY'));
+      assert(JSON.stringify(wires.at(-1).messages).includes('NEW_MEMBER_PROMPT_ONLY'));
+    } finally { release.resolve(); await handle.close(); }
+  });
+
+  await test('成员思考配置进入实际请求，统一格式不随型号封锁且可恢复默认', async () => {
+    const wires = [];
+    const handle = fixture('reasoning-member-request', async (url, request) => {
+      wires.push(JSON.parse(request.body));
+      return callReply('stop_working', {action: 'stop', reason: '验收完成'}, 'thinking-stop');
+    }, {profiles: {alpha: {...settings, tools, base_url: 'https://api.deepseek.com/v1', model: 'deepseek-flash'}}});
+    try {
+      const record = await handle.post(BASE, {title: '思考请求', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      await service.agentConfiguration('A', {reasoning_effort: 'high', personal_prompt: '当前会话请求证据'});
+      assert.equal((await handle.post(`${BASE}/${record.id}/run`, {agent: 'A', prompt: '停止'})).status, 'ended');
+      assert.equal(wires[0].reasoning_effort, 'high');
+      assert.deepEqual(wires[0].thinking, {type: 'enabled'});
+      assert(wires[0].messages.some(message => message.content?.includes('当前会话请求证据')));
+      const original = service.roleModelSettings.bind(service);
+      service.roleModelSettings = (...args) => ({...original(...args), model: 'deepseek-unsupported'});
+      assert.equal(service.agentRunStatus('A'), 'ready');
+      assert.equal((await handle.post(`${BASE}/${record.id}/run`, {agent: 'A', prompt: '统一格式'})).status, 'ended');
+      assert.equal(wires.at(-1).reasoning_effort, 'high');
+      assert.deepEqual(wires.at(-1).thinking, {type: 'enabled'});
+      service.store.put('agent-settings:A', {reasoning_effort: 'turbo'});
+      assert.equal(service.agentRunStatus('A'), 'invalid_config');
+      await assert.rejects(() => service.run('A'), {code: 'invalid_config'});
+      await service.agentConfiguration('A', {reasoning_effort: null});
+      assert.equal(service.agentRunStatus('A'), 'ready');
+    } finally { await handle.close(); }
+  });
+
+  await test('供应商绑定默认思考强度，成员继承并可覆盖', async () => {
+    const isolated = path.join(directory, 'provider-reasoning');
+    mkdirSync(isolated);
+    const profile = {...settings, base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat'};
+    const configFile = path.join(isolated, 'deploy.json');
+    writeFileSync(configFile, JSON.stringify({active: 'record', profiles: {record: profile, alpha: profile, beta: profile}}));
+    const wires = [];
+    const handle = fixture('provider-reasoning', async (url, request) => {
+      wires.push(JSON.parse(request.body));
+      return callReply('stop_working', {action: 'stop', reason: '思考默认验证'}, 'provider-thinking-stop');
+    }, {configFile, profiles: {record: profile, alpha: profile, beta: profile}});
+    try {
+      const before = await handle.get('/api/v2/harness');
+      const beforeAlpha = before.profiles.find(item => item.name === 'alpha');
+      assert.equal(beforeAlpha.reasoning_effort, 'default');
+      assert(!Object.hasOwn(beforeAlpha, 'tools'));
+      const saved = await handle.app.dispatch('PATCH', '/api/v2/harness', {
+        profiles: before.profiles.map(item => ({name: item.name, provider_id: item.provider_id, base_url: item.base_url,
+          model: item.model, network: item.network, reasoning_effort: 'medium'})),
+        expected_revision: before.revision});
+      assert(saved.profiles.every(item => item.reasoning_effort === 'medium'));
+      const persisted = JSON.parse(readFileSync(configFile, 'utf8'));
+      assert.equal(persisted.profiles.alpha.reasoning_effort, 'medium');
+      assert(!Object.hasOwn(persisted.profiles.alpha, 'tools'));
+      const {id} = await handle.post(BASE, {title: '默认思考', agents: ['A']});
+      const session = `${BASE}/${id}`;
+      const cfg = await handle.get(`${session}/agents/A/settings`);
+      assert.equal(cfg.model_reasoning_effort, 'medium');
+      assert(cfg.reasoning_options.includes('medium') && cfg.reasoning_options.includes('off'));
+      assert.equal((await handle.post(`${session}/run`, {agent: 'A', prompt: '继承默认'})).status, 'ended');
+      assert.equal(wires.at(-1).reasoning_effort, 'medium');
+      assert.deepEqual(wires.at(-1).thinking, {type: 'enabled'});
+      await handle.app.dispatch('PATCH', `${session}/agents/A/settings`, {reasoning_effort: 'off'});
+      assert.equal((await handle.post(`${session}/run`, {agent: 'A', prompt: '成员关闭'})).status, 'ended');
+      assert.equal(wires.at(-1).reasoning_effort, undefined);
+      assert.deepEqual(wires.at(-1).thinking, {type: 'disabled'});
+    } finally { await handle.close(); }
+  });
+
+  await test('会话成员提示词覆盖实际角色消息且不改Agent库，null恢复继承', async () => {
+    const handle = fixture('member-prompt-overrides', reply('fixture'));
+    try {
+      const record = await handle.post(BASE, {title: '提示词覆盖', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const original = service.memberPrompt('A');
+      const library = structuredClone(service.libraryVersion('A'));
+      const saved = await service.agentConfiguration('A', {personal_prompt: '仅当前会话提示词'});
+      assert.equal(saved.personal_prompt_inherited, false);
+      await assert.rejects(() => service.agentConfiguration('A', {personal_prompt: '旧草稿覆盖', revision: saved.revision - 1}), {code: 'conflict'});
+      assert.equal(service.memberPrompt('A'), '仅当前会话提示词');
+      assert.equal(service.memberPrompt('A'), '仅当前会话提示词');
+      assert(JSON.stringify(service.roleMessagesFor('A')).includes('仅当前会话提示词'));
+      assert.deepEqual(service.libraryVersion('A'), library);
+      assert.equal((await handle.get(`${BASE}/${record.id}/config`)).personal_prompt_text.A, '仅当前会话提示词');
+      await assert.rejects(() => service.agentConfiguration('A', {personal_prompt: 1}), {code: 'config'});
+      await assert.rejects(() => service.agentConfiguration('A', {personal_prompt: '长'.repeat(10001)}), {code: 'config'});
+      await service.agentConfiguration('A', {personal_prompt: null});
+      assert.equal(service.memberPrompt('A'), original);
+    } finally { await handle.close(); }
+  });
+
+  await test('提示词配置投影来自Agent库，旧工作区文件绑定必须封锁运行', async () => {
+    let requests = 0;
+    const handle = fixture('invalid-workspace-binding', async () => { requests++; return reply('不应调用')(); });
+    try {
+      const record = await handle.post(BASE, {title: '提示词一致性', agents: ['A']});
+      const service = handle.app.conversationApps.get(record.id).application.teamService;
+      const config = await handle.get(`${BASE}/${record.id}/config`);
+      assert.equal(config.source, 'agent_library');
+      assert.equal(config.files[0].available, true);
+      assert.equal(config.personal_prompt_text.A, service.libraryVersion('A').personal_prompt ?? service.libraryVersion('A').prompt);
+      service.store.put('agent-role:A', {workspace_prompt: '.teamharness/workspace-prompts/A.md'});
+      assert.equal(service.agentRunStatus('A'), 'invalid_config');
+      assert.equal(service.canRunAgent('A'), false);
+      const invalid = await handle.get(`${BASE}/${record.id}/config`);
+      assert.equal(invalid.consistent, false);
+      assert.equal(invalid.files[0].reason, 'invalid_config');
+      assert.equal(invalid.personal_prompt_text.A, undefined);
+      await assert.rejects(() => service.run('A'), {code: 'invalid_config'});
+      assert.equal(requests, 0);
+      service.agentRole('A', {workspace_prompt: null});
+      assert.equal(service.agentRunStatus('A'), 'ready');
+    } finally { await handle.close(); }
+  });
 
   await test('WAL另一连接写入期间历史读取不抢写锁，过期版本追加拒绝', async () => {
     const filename = path.join(directory, 'history-concurrent-reader.sqlite');
@@ -475,11 +724,16 @@ export async function conversationTests(stage, test, settings, directory, root) 
       await handle.post(`${prefix}/run`, {agent: 'A', prompt: 'recent material '.repeat(40)});
       const result = await handle.post(`${prefix}/chat`, {text: '/compact @A 保留当前目标', run: false});
       assert.equal(result.kind, 'compact');
-      assert.equal(result.status, 'compacted');
-      const noChange = await handle.post(`${prefix}/agents/A/compact`, {});
-      assert.equal(noChange.status, 'not_needed');
+      // /compact 不再立即压缩：作为非主要消息入队，随下一条真实消息附带。
+      assert.equal(result.status, 'deferred');
+      assert.equal(result.deferred, true);
+      assert.equal(result.queued, 1);
+      // 指令只是入队；显式 API 压缩仍然立即执行。
+      const direct = await handle.post(`${prefix}/agents/A/compact`, {});
+      assert.equal(direct.status, 'compacted');
       await handle.post(`${prefix}/run`, {agent: 'A', prompt: 'after manual compact'});
       const sent = wires.at(-1).messages;
+      assert(JSON.stringify(sent).includes('非主要消息'), '非主要消息应随本次运行送达');
       assert(JSON.stringify(sent).includes('manual checkpoint marker'));
       assert.equal(JSON.stringify(sent).includes('old unique raw text'), false);
       const toolIds = new Set();
@@ -939,7 +1193,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
     const workspace = path.join(directory, 'agent-config-workspace');
     mkdirSync(workspace);
     writeFileSync(path.join(workspace, 'AGENTS.md'), 'workspace instructions marker');
-    const profile = {...settings, workspace, tools: ['team_event', 'review_item', 'write', 'unregistered_fixture']};
+    const profile = {...settings, workspace, tools: ['team_event', 'review_item', 'read', 'write', 'unregistered_fixture']};
     const configuration = {profiles: {record: profile, alpha: profile,
       beta: {...profile, model: 'beta-settings-fixture', tools: ['view']}}};
     const calls = [];
@@ -953,7 +1207,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
       if (input === 'empty and broadcast' && !wire.messages.some(message => message.role === 'tool')) {
         return callReply('broadcast_to_team', {text: 'settings announcement', audience: 'user'}, 'settings-announce');
       }
-      if (input === 'deny native') return callReply('team_event',
+      if (input === 'deny native') return callReply('new_task',
         {action: 'create', title: 'must not exist'}, 'settings-denied-native');
       if (input === 'deny basic') return callReply('write',
         {path: 'must-not-exist.txt', content: 'denied'}, 'settings-denied-basic');
@@ -966,8 +1220,8 @@ export async function conversationTests(stage, test, settings, directory, root) 
       if (input === 'revoke in flight') {
         revocationStarted.resolve();
         await releaseRevocation.promise;
-        return callReply('team_event',
-          {action: 'create', kind: 'item', title: 'must not be written after revoke'}, 'settings-revoked');
+        return callReply('write',
+          {path: 'must-not-exist.txt', content: 'must not be written after revoke'}, 'settings-revoked');
       }
       return stop();
     };
@@ -979,20 +1233,22 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const left = (await handle.post(BASE, {title: '配置左侧', agents: ['A', 'B']})).id;
       const right = (await handle.post(BASE, {title: '配置右侧', agents: ['A']})).id;
       const defaults = await handle.get(endpoint(left, 'A'));
-      const core = ['broadcast_to_team', 'send_message_to_team_member', 'reply_message', 'handoff', 'stop_working'];
+      const core = ['broadcast_to_team', 'send_message_to_team_member', 'reply_message', 'handoff', 'stop_working',
+        'team_task', 'team_event', 'satisfy_item', 'review_item', 'view'];
+      assert.deepEqual(defaults.required_tools, core);
       const readonlyProjection = value => ({tools: value.tools, available_tools: value.available_tools,
         core_tools: value.core_tools, agents_md: value.agents_md, defaults: value.defaults});
-      assert.deepEqual(readonlyProjection(defaults), {tools: ['team_event', 'review_item', 'write'],
-        available_tools: ['team_event', 'review_item'], core_tools: core,
+      assert.deepEqual(readonlyProjection(defaults), {tools: ['read', 'write', 'edit', 'exec'],
+        available_tools: ['read', 'write', 'edit', 'exec'], core_tools: core,
         agents_md: 'workspace instructions marker',
-        defaults: {tools: ['team_event', 'review_item', 'write'], agents_md: 'workspace instructions marker'}});
+        defaults: {tools: ['read', 'write', 'edit', 'exec'], agents_md: 'workspace instructions marker'}});
       // P6 契约字段：可写性、可用性、生效/授权工具、权限档位。
       assert.equal(defaults.writable, true);
       assert.equal(defaults.availability, 'configured');
       assert.equal(defaults.writable_reason, null);
-      assert.equal(defaults.permission_mode, 'legacy');
-      assert.deepEqual(defaults.active_tools, ['team_event', 'review_item', 'write']);
-      assert.deepEqual(defaults.granted_tools, ['team_event', 'review_item']);
+      assert.equal(defaults.permission_mode, 'full-access');
+      assert.deepEqual(defaults.active_tools, ['read', 'write', 'edit', 'exec']);
+      assert.deepEqual(defaults.granted_tools, ['read', 'write', 'edit', 'exec']);
       for (const tools of [['view'], ['unregistered_fixture'], ['stop_working'], ['write', 'write']]) {
         await assert.rejects(patch(left, 'A', {tools}), {code: 'permission'});
       }
@@ -1000,14 +1256,14 @@ export async function conversationTests(stage, test, settings, directory, root) 
       await assert.rejects(patch(right, 'B', {tools: []}), {code: 'not_found'});
       assert.deepEqual(await handle.get(endpoint(left, 'A')), defaults);
       await patch(left, 'A', {tools: [], agents_md: 'custom instructions marker'});
-      await patch(right, 'A', {tools: ['review_item']});
+      await patch(right, 'A', {tools: ['read']});
       await patch('default', 'A', {tools: ['write']});
       await handle.close();
       handle = fixture('agent-config', transport, configuration);
       assert.deepEqual((await handle.get(endpoint(left, 'A'))).tools, []);
       assert.equal((await handle.get(endpoint(left, 'A'))).agents_md, 'custom instructions marker');
-      assert.deepEqual((await handle.get(endpoint(left, 'B'))).tools, ['view']);
-      assert.deepEqual((await handle.get(endpoint(right, 'A'))).tools, ['review_item']);
+      assert.deepEqual((await handle.get(endpoint(left, 'B'))).tools, ['read', 'write', 'edit', 'exec']);
+      assert.deepEqual((await handle.get(endpoint(right, 'A'))).tools, ['read']);
       assert.deepEqual((await handle.get(endpoint('default', 'A'))).tools, ['write']);
       const enabledNames = wire => wire.tools.map(tool => tool.function.name).sort();
       const fixed = [...core].sort();
@@ -1027,10 +1283,10 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.deepEqual((await handle.get(`${BASE}/${left}/state`)).events, []);
       assert.equal(existsSync(path.join(workspace, 'must-not-exist.txt')), false);
       assert.equal((await run(left, 'B', 'other agent')).status, 'ended');
-      assert.deepEqual(enabledNames(calls.at(-1)), [...fixed, 'view'].sort());
+      assert.deepEqual(enabledNames(calls.at(-1)), [...fixed, 'read', 'write', 'edit', 'exec'].sort());
       assert.match(calls.at(-1).messages[0].content, /workspace instructions marker/);
       assert.equal((await run(right, 'A', 'other session')).status, 'ended');
-      assert.deepEqual(enabledNames(calls.at(-1)), [...fixed, 'review_item'].sort());
+      assert.deepEqual(enabledNames(calls.at(-1)), [...fixed, 'read'].sort());
       const rootRun = await run('default', 'A', 'default session');
       assert.deepEqual(enabledNames(calls.at(-1)), [...fixed, 'write'].sort());
       await assert.rejects(handle.post(`/api/sessions/${rootRun.session}/prompt`, {prompt: 'must be denied'}),
@@ -1043,18 +1299,21 @@ export async function conversationTests(stage, test, settings, directory, root) 
         wire.messages.some(message => message.role === 'user' && message.content.includes('send with only core'))));
       await handle.post(`${BASE}/${left}/stop`);
       assert.deepEqual((await patch(left, 'A', {agents_md: null})).tools, []);
-      assert.deepEqual(await patch(left, 'A', {tools: null}), defaults);
-      await patch(left, 'A', {tools: ['team_event']});
+      const restored = await patch(left, 'A', {tools: null});
+      assert(restored.revision > defaults.revision);
+      assert.deepEqual({...restored, revision: defaults.revision}, defaults);
+      await patch(left, 'A', {tools: ['write']});
       const revokingRun = run(left, 'A', 'revoke in flight');
       await Promise.race([revocationStarted.promise,
         revokingRun.then(() => assert.fail('revocation fixture did not reach provider'))]);
       try {
-        assert(enabledNames(calls.at(-1)).includes('team_event'));
+        assert(enabledNames(calls.at(-1)).includes('write'));
         await patch(left, 'A', {tools: []});
       } finally { releaseRevocation.resolve(); }
       assert.equal((await revokingRun).status, 'error');
       leftState = await handle.get(`${BASE}/${left}/state`);
       assert.deepEqual(leftState.events, []);
+      assert.equal(existsSync(path.join(workspace, 'must-not-exist.txt')), false);
     } finally {
       releaseRevocation.resolve();
       await handle.close();
@@ -1107,6 +1366,9 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.deepEqual(catalog.profiles, ['record', 'alpha', 'beta']);
       assert.deepEqual(catalog.versions.filter(record => record.id === 'coder').map(record => record.prompt),
         ['personal-v1', 'personal-v2']);
+      await assert.rejects(() => handle.post(`${session}/run`, {agent: 'A', prompt: 'invalid role example'}), {code: 'invalid_config'});
+      assert.equal(wires.length, 0);
+      await patch({workspace_prompt: null});
       const result = await handle.post(`${session}/run`, {agent: 'A', prompt: 'role example'});
       assert.equal(result.status, 'ended');
       assert.equal(wires.length, 2);
@@ -1114,7 +1376,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
         // 版本统一取 Agent 库内最新版（A@1 → profile alpha），agent-role 的旧绑定不再参与解析。
         assert.equal(wire.model, 'fixture-model');
         assert(wire.tools.some(tool => tool.function.name === 'read'));
-        assert(!wire.tools.some(tool => ['exec', 'write'].includes(tool.function.name)));
+        assert(['write', 'edit', 'exec'].every(name => wire.tools.some(tool => tool.function.name === name)));
         assert.deepEqual(wire.messages.filter(message => /^\[(Personal|Workspace) prompt:/.test(message.content ?? '')),
           [{role: 'user', content: '[Personal prompt: Agent A@1]\nA fixture prompt'}]);
         assert.doesNotMatch(JSON.stringify(wire), /workspace-v[12]/);
@@ -1126,7 +1388,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
     } finally { await handle.close(); }
   });
 
-  await test('G24 只读档隔离并持久化，废止旧派发并阻止旧 API 的写工具', async () => {
+  await test('G24 只读档隔离并持久化，废止旧派发，保留工具清单但调用时拒绝写入', async () => {
     const workspace = path.join(directory, 'permission-mode-workspace');
     mkdirSync(workspace);
     const profile = {...settings, workspace, tools: [...tools, 'read', 'write', 'edit', 'exec']};
@@ -1148,14 +1410,16 @@ export async function conversationTests(stage, test, settings, directory, root) 
     let handle = fixture('permission-mode', transport, configuration);
     const patch = (session, body) => handle.app.dispatch('PATCH', `${session}/permission`, body);
     const rootSession = `${BASE}/default`;
-    const readOnly = {mode: 'read-only', available_modes: ['read-only']};
+    const readOnly = {...handle.app.teamService.conversationPermission(), mode: 'read-only'};
     try {
       const {id} = await handle.post(BASE, {title: '独立权限', agents: ['A']});
       const sibling = `${BASE}/${id}`;
-      assert.deepEqual(await handle.get(`${rootSession}/permission`), {...readOnly, mode: 'legacy'});
-      for (const mode of ['legacy', 'workspace', 'full-access']) {
-        await assert.rejects(patch(rootSession, {mode}), {code: 'permission'});
+      assert.deepEqual(await handle.get(`${rootSession}/permission`), {...readOnly, mode: 'full-access'});
+      for (const mode of ['legacy', 'workspace', 'preset']) {
+        await assert.rejects(patch(rootSession, {mode}), {code: 'invalid_config'});
       }
+      assert.equal((await patch(rootSession, {mode: 'workspace-write'})).mode, 'workspace-write');
+      assert.equal((await patch(rootSession, {mode: 'full-access'})).mode, 'full-access');
       const legacy = await handle.post('/api/sessions', {allowed_tools: ['write']});
       const pending = handle.post(`${rootSession}/run`, {agent: 'A', prompt: 'pending write'});
       await Promise.race([started.promise, pending.then(() => assert.fail('未进入旧派发'))]);
@@ -1163,28 +1427,75 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.deepEqual(await patch(rootSession, {mode: 'read-only'}), readOnly);
       release.resolve();
       assert.equal((await pending).status, 'interrupted');
-      assert.deepEqual(await handle.get(`${sibling}/permission`), {...readOnly, mode: 'legacy'});
-      assert.equal((await handle.post('/api/sessions/' + legacy.id + '/prompt', {prompt: 'legacy write'})).status, 'error');
-      assert(!offers.get('legacy write').includes('write'));
+      assert.deepEqual(await handle.get(`${sibling}/permission`), {...readOnly, mode: 'full-access'});
+      const legacyResult = await handle.post('/api/sessions/' + legacy.id + '/prompt', {prompt: 'legacy write'});
+      assert.equal(legacyResult.status, 'error');
+      assert.match(legacyResult.error, /tool_error: write 调用失败/);
+      assert(offers.get('legacy write').includes('write'));
       assert.equal(existsSync(path.join(workspace, 'blocked.txt')), false);
       const configured = await handle.get(`${rootSession}/agents/A/settings`);
-      assert(configured.tools.includes('read'));
-      for (const name of ['write', 'edit', 'exec', 'bash']) assert(!configured.tools.includes(name));
-      await assert.rejects(handle.app.dispatch('PATCH', `${rootSession}/agents/A/settings`, {tools: ['write']}),
-        {code: 'permission'});
+      for (const name of ['read', 'write', 'edit', 'exec']) assert(configured.tools.includes(name));
+      assert(!configured.tools.includes('bash'));
+      assert.deepEqual(configured.restricted_tools, []);
+      const keptTools = await handle.app.dispatch('PATCH', `${rootSession}/agents/A/settings`,
+        {tools: ['read', 'write', 'edit', 'exec']});
+      assert.deepEqual(keptTools.tools, ['read', 'write', 'edit', 'exec']);
       await handle.close();
       handle = fixture('permission-mode', transport, configuration);
       assert.deepEqual(await handle.get(`${rootSession}/permission`), readOnly);
       assert.equal((await handle.post(`${rootSession}/run`, {agent: 'A', prompt: 'collaborate'})).status, 'ended');
       assert(offers.get('collaborate').includes('stop_working'));
-      assert(!offers.get('collaborate').includes('exec'));
+      assert(offers.get('collaborate').includes('exec'));
     } finally {
       release.resolve();
       await handle.close();
     }
   });
 
-  await test('G19 不暴露或执行新增目录工具，也不扩大旧 read 授权', async () => {
+  await test('Agent 版本可选工具逐人持久化，工具不因权限或预设被隐藏，固定工具与真实请求一致', async () => {
+    const configuration = {profiles: {alpha: {...settings, tools: ['read', 'write', 'view', 'fake']}}};
+    const requests = [];
+    const transport = async (url, request) => {
+      requests.push(JSON.parse(request.body).tools.map(tool => tool.function.name).sort());
+      return callReply('stop_working', {action: 'stop', reason: '完成'}, 'version-stop');
+    };
+    let handle = fixture('version-permissions', transport, configuration);
+    const library = '/api/v2/agent-library';
+    const save = (id, tools) => handle.post(library, {id, profile: 'alpha', prompt: 'fixture', tools});
+    try {
+      const catalog = (await handle.get('/api/v2/harness')).tool_catalog;
+      assert.equal(catalog.length, 14);
+      assert(catalog.every(tool => tool.description.trim()));
+      assert.deepEqual(catalog.filter(tool => tool.required).map(tool => tool.name).sort(), [...tools].sort());
+      for (const invalid of [['view'], ['fake'], ['read', 'read'], null, 'read']) {
+        await assert.rejects(save('A', invalid), {code: 'agent_library'});
+      }
+      // profile alpha 未声明 exec，但工具装载与权限分离：Agent 版本仍可显式装载 exec。
+      assert.equal((await save('A', ['exec'])).version, 2);
+      assert.equal((await save('A', ['read'])).version, 3);
+      await save('B', []);
+      const {id} = await handle.post(BASE, {title: '工具版本', agents: ['A', 'B']});
+      const session = `${BASE}/${id}`;
+      const endpoint = `${session}/agents/A/settings`;
+      await handle.close();
+      handle = fixture('version-permissions', transport, configuration);
+      const current = await handle.get(endpoint);
+      assert.deepEqual(current.tool_catalog, catalog);
+      assert.deepEqual(current.tools, ['read']);
+      assert.deepEqual((await handle.get(`${session}/agents/B/settings`)).tools, []);
+      await assert.rejects(handle.app.dispatch('PATCH', endpoint, {tools: ['write']}), {code: 'permission'});
+      await handle.post(`${session}/run`, {agent: 'A', prompt: 'before'});
+      await save('A', ['exec']);
+      await handle.post(`${session}/run`, {agent: 'A', prompt: 'explicit exec'});
+      await save('A', []);
+      assert.deepEqual((await handle.get(library)).versions.filter(v => v.id === 'A').map(v => v.tools),
+        [undefined, ['exec'], ['read'], ['exec'], []]);
+      await handle.post(`${session}/run`, {agent: 'A', prompt: 'after'});
+      assert.deepEqual(requests, [[...tools, 'read'].sort(), [...tools, 'exec'].sort(), [...tools].sort()]);
+    } finally { await handle.close(); }
+  });
+
+  await test('G19 未注册目录工具不暴露或执行，工具选择只限已注册可选工具', async () => {
     const disabled = ['list_directory', 'disk_usage'];
     const profile = {...settings, tools: disabled};
     const requests = [];
@@ -1206,9 +1517,9 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const {store} = handle.app.conversationApps.get(id);
       store.put('agent-settings:A', {tools: ['read', ...disabled], workspaceReadTools: ['read', ...disabled]});
       const effective = await handle.get(endpoint);
-      assert.deepEqual(effective.tools, []);
-      assert.deepEqual(effective.available_tools, []);
-      for (const name of ['read', ...disabled, 'exec', 'write', 'edit']) {
+      assert.deepEqual(effective.tools, ['read']);
+      assert.deepEqual(effective.available_tools, ['read', 'write', 'edit', 'exec']);
+      for (const name of [...disabled, 'new_task', 'satisfy_task']) {
         await assert.rejects(handle.app.dispatch('PATCH', endpoint, {tools: [name]}), {code: 'permission'});
       }
       for (const name of disabled) {
@@ -1221,47 +1532,59 @@ export async function conversationTests(stage, test, settings, directory, root) 
     } finally { await handle.close(); }
   });
 
-  await test('会话设置：预设收紧后，旧选择按当前上限过滤且固定信道可用', async () => {
+  await test('会话设置：供应商不绑定工具，Agent 默认满工具且会话选择按默认过滤', async () => {
     const profile = {...settings, tools: ['view', 'read']};
     const configuration = {profiles: {record: profile, alpha: profile, beta: profile}};
     const requests = [];
+    const calls = new Map();
     const transport = async (url, request) => {
       const wire = JSON.parse(request.body);
       requests.push(wire);
       const input = wire.messages.filter(message => message.role === 'user').at(-1).content;
-      if (input === 'try retired tool') return callReply('view', {query: 'denied'}, 'retired-view');
-      if (!wire.messages.some(message => message.role === 'tool')) {
+      const turn = (calls.get(input) ?? 0) + 1;
+      calls.set(input, turn);
+      if (input === 'read selected' && turn === 1) {
+        return callReply('read', {path: 'probe.txt'}, 'selected-read');
+      }
+      if (input === 'use only fixed tools' && turn === 1) {
         return callReply('broadcast_to_team', {text: 'still connected', audience: 'user'}, 'core-broadcast');
       }
       return callReply('stop_working', {action: 'stop', reason: '完成'}, 'core-stop');
     };
-    let handle = fixture('agent-narrowed-preset', transport, configuration);
+    let handle = fixture('agent-default-all-tools', transport, configuration);
     try {
-      const {id} = await handle.post(BASE, {title: '工具预设变更', agents: ['A']});
+      writeFileSync(path.join(settings.workspace, 'probe.txt'), 'probe fixture');
+      const {id} = await handle.post(BASE, {title: 'Agent 默认满工具', agents: ['A']});
       const session = `${BASE}/${id}`;
       const endpoint = `${session}/agents/A/settings`;
       const patch = body => handle.app.dispatch('PATCH', endpoint, body);
       const {store} = handle.app.conversationApps.get(id);
       store.put('agent-settings:A', {tools: ['view', 'read']});
-      assert.deepEqual((await handle.get(endpoint)).tools, ['view', 'read']);
+      const initial = await handle.get(endpoint);
+      assert.deepEqual(initial.defaults.tools, ['read', 'write', 'edit', 'exec']);
+      assert.deepEqual(initial.tools, ['read']);
+      assert.deepEqual(initial.available_tools, ['read', 'write', 'edit', 'exec']);
       await handle.close();
       const tightened = {...profile, tools: ['team_event']};
-      handle = fixture('agent-narrowed-preset', transport,
+      handle = fixture('agent-default-all-tools', transport,
         {profiles: {...configuration.profiles, alpha: tightened}});
       const current = await handle.get(endpoint);
-      assert.deepEqual(current.tools, []);
-      assert.deepEqual(current.defaults.tools, ['team_event']);
-      await assert.rejects(patch({tools: ['view']}), {code: 'permission'});
-      const run = await handle.post(`${session}/run`, {agent: 'A', prompt: 'use only fixed tools'});
-      assert.equal(run.status, 'ended');
-      assert.equal(requests.length, 2);
+      assert.deepEqual(current.tools, ['read']);
+      assert.deepEqual(current.defaults.tools, ['read', 'write', 'edit', 'exec']);
+      const selectedRun = await handle.post(`${session}/run`, {agent: 'A', prompt: 'read selected'});
+      assert.equal(selectedRun.status, 'ended');
+      assert.deepEqual(requests.at(-1).tools.map(tool => tool.function.name).sort(),
+        [...current.core_tools, 'read'].sort());
+      assert(requests.some(wire => wire.messages.some(message =>
+        message.role === 'tool' && message.content.includes('probe fixture'))));
+      await patch({tools: []});
+      const fixedRun = await handle.post(`${session}/run`, {agent: 'A', prompt: 'use only fixed tools'});
+      assert.equal(fixedRun.status, 'ended');
       const state = await handle.get(`${session}/state`);
       assert.deepEqual(state.messages.map(message => message.body), ['still connected']);
       assert.equal(state.agents[0].state, 'idle');
-      const denied = await handle.post(`${session}/run`, {agent: 'A', prompt: 'try retired tool'});
-      assert.equal(denied.status, 'error');
-      assert.equal(requests.length, 3);
-      for (const wire of requests) {
+      for (const wire of requests.filter(wire => wire.messages.some(message =>
+        message.role === 'user' && message.content === 'use only fixed tools'))) {
         assert.deepEqual(wire.tools.map(tool => tool.function.name).sort(), [...current.core_tools].sort());
       }
     } finally { await handle.close(); }
@@ -1287,9 +1610,10 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const {store} = handle.app.conversationApps.get(id);
       store.put('agent-settings:A', {tools: ['new_task', 'satisfy_task', 'view']});
       const catalog = await handle.get(BASE);
-      assert.deepEqual(catalog.presets.find(preset => preset.id === 'A').tools, tools);
+      assert.deepEqual(catalog.presets.find(preset => preset.id === 'A').tools,
+        [...tools, 'read', 'write', 'edit', 'exec']);
       const effective = await handle.get(endpoint);
-      assert.deepEqual(effective.tools, ['view']);
+      assert.deepEqual(effective.tools, []);
       for (const name of ['new_task', 'satisfy_task']) {
         assert(!effective.available_tools.includes(name));
         await assert.rejects(handle.app.dispatch('PATCH', endpoint, {tools: [name]}), {code: 'permission'});
@@ -1306,7 +1630,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
       await handle.post(`${session}/chat`, {text: `/satisfy_task ${taskId} 用户确认`, run: false});
       assert.equal((await handle.get(`${session}/tasks/${taskId}`)).status, 'done');
       assert.equal(calls.length, 2);
-      for (const names of calls) assert.deepEqual(names.sort(), [...effective.core_tools, 'view'].sort());
+      for (const names of calls) assert.deepEqual(names.sort(), [...effective.core_tools].sort());
     } finally { await handle.close(); }
   });
 
@@ -1316,7 +1640,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const catalog = await get(BASE);
       assert.deepEqual(catalog.sessions.map(session => session.id), ['default']);
       assert.deepEqual(catalog.presets.find(preset => preset.id === 'B'),
-        {id: 'B', profile: 'beta', model: 'beta-fixture', tools, network: false, run_status: 'offline'});
+        {id: 'B', profile: 'beta', model: 'beta-fixture', tools: [...tools, 'read', 'write', 'edit', 'exec'], network: false, run_status: 'offline'});
       assert(!JSON.stringify(catalog).includes('credential_ref'));
       for (const agents of [[], ['A', 'A'], ['inexistent'], ['ghost']]) {
         // ghost 只出现在构造参数 presets 里、不在 Agent 库：新约束必须拒绝，否则说明预设直连复活。
@@ -1394,7 +1718,10 @@ export async function conversationTests(stage, test, settings, directory, root) 
       const {get, post} = handle;
       assert.equal((await get(BASE)).sessions.length, 3);
       const legacy = await get('/api/v2/state');
-      assert.deepEqual(await get(`${BASE}/default/state`), legacy);
+      const scoped = await get(`${BASE}/default/state`);
+      // 会话投影额外带上下文占用；权限/并发两处都有，其余字段必须与旧接口一致。
+      const strip = ({context_usage: _usage, ...rest}) => rest;
+      assert.deepEqual(strip(scoped), strip(legacy));
       assert.deepEqual(legacy.messages.map(message => message.body), ['legacy-only-marker']);
       const leftState = await get(leftPath + '/state');
       const rightState = await get(rightPath + '/state');
@@ -1453,7 +1780,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
         const {wire} = requests.find(request => request.wire.model === model);
         assert(wire.messages.some(message => message.role === 'system' &&
           message.content.includes(`${prefix} system`)));
-        assert.equal(wire.tools.length, tools.length);
+        assert.equal(wire.tools.length, tools.length + ['read', 'write', 'edit', 'exec'].length);
       }
       const result = await post(rightPath + '/view', {include_session: ['B']});
       assert.doesNotMatch(JSON.stringify(result.sessions), /right result|Harness 内部提醒/);

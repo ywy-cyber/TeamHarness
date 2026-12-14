@@ -60,6 +60,9 @@ export async function recoveryTests(stage, test, settings, directory, root) {
         fixture: {...settingsFor(folder), timeout_ms: 30000, tools: ['fixture_write', 'write']}
       }}));
       const api = (method, route, body, expected) => recoveryCli(root, folder, method, route, body, expected);
+      const seed = new Store(path.join(folder, 'recovery.sqlite'));
+      seed.put('conversation-permission', 'full-access');
+      seed.close();
       const task = await api('POST', '/api/tasks', {goal: '崩溃后保留原始目标',
         acceptance: '写入一次且有实际文件核对', owner: 'A', authorized: true});
       const session = await api('POST', '/api/sessions');

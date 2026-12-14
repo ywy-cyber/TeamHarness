@@ -35,6 +35,7 @@ export async function createAgent(settings, {transport, messages = [], tools = [
   const toolArguments = new Map();
   const skippedTools = new Map();
   const canRepair = (name, args, result) => {
+    if (name === 'read' && result?.details?.advisory === true && result.details.unknown === false) return true;
     if (!recoverableTools.includes(name) || result?.details?.unknown) return false;
     if (result?.details?.recoverable === true) return true;
     const tool = tools.find(candidate => candidate.name === name);

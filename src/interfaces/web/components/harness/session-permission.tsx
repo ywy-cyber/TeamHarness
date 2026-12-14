@@ -11,6 +11,7 @@ import {
 /** 三档的固定中文标签；表外档位原样显示，不猜名字。 */
 const MODE_LABELS: Record<string, string> = {
   "read-only": "只读",
+  "invalid": "配置无效，禁止对话",
   "workspace-write": "工作区可写",
   "full-access": "完全访问",
 };
@@ -29,12 +30,15 @@ export function permissionOptions(permission: SessionPermission): PermissionMode
     : entry);
 }
 
-export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string; onClose: () => void}) {
+export function SessionPermissionDialog({sessionId, workspace, onClose}: {
+  sessionId: string; workspace?: string | null; onClose: () => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [permission, setPermission] = useState<SessionPermission | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [concurrency, setConcurrency] = useState(3);
 
   useEffect(() => {
     if (dialog.current && !dialog.current.open) dialog.current.showModal();
@@ -43,12 +47,30 @@ export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string
   useEffect(() => {
     const controller = new AbortController();
     void conversationApi(sessionId).permission(controller.signal).then((result) => {
-      if (!controller.signal.aborted) setPermission(result);
+      if (controller.signal.aborted) return;
+      setPermission(result);
+      if (typeof result.concurrency === "number") setConcurrency(result.concurrency);
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setError(String(reason));
     });
     return () => controller.abort();
   }, [sessionId, retry]);
+
+  async function saveConcurrency() {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const result = await conversationApi(sessionId).setConcurrency(concurrency);
+      setPermission(result);
+      if (typeof result.concurrency === "number") setConcurrency(result.concurrency);
+    } catch (reason) {
+      setError(`保存并发上限失败：${String(reason)}`);
+      setRetry((value) => value + 1);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function save(mode: string) {
     if (saving) return;
@@ -69,13 +91,18 @@ export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string
   return (
     <dialog ref={dialog} onClose={onClose} aria-labelledby="session-permission-title"
       onCancel={(event) => { if (saving) event.preventDefault(); }}
-      className="fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,28rem)] space-y-4 overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
+      className="fixed inset-0 m-auto max-h-[96dvh] w-[min(96vw,100rem)] space-y-4 overflow-auto border border-border bg-card p-6 text-foreground backdrop:bg-black/65">
       <div className="flex items-center justify-between gap-3">
-        <h2 id="session-permission-title" className="text-sm font-semibold">当前会话权限</h2>
+        <h2 id="session-permission-title" className="text-sm font-semibold">会话设置（当前会话）</h2>
         <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => dialog.current?.close()}>关闭</Button>
       </div>
       {permission ? (options ? (
         <>
+          <section aria-label="工作区" className="space-y-1 border border-border p-2 text-xs">
+            <h3 className="font-semibold">工作区</h3>
+            <p className="break-all font-mono">{workspace?.trim() || "旧接口未返回会话工作区路径"}</p>
+            <p className="text-muted-foreground">成员的个人提示词、思考程度和可用工具在 Agent 卡片里修改。</p>
+          </section>
           <p role="status" className="text-sm">
             当前档位：{modeLabel(permission.mode)}
             {permission.default_mode ? `（缺省 ${modeLabel(permission.default_mode)}）` : ""}
@@ -89,6 +116,23 @@ export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string
           {permission.approval_policy && permission.approval_policy !== "not_implemented" && (
             <p className="text-xs text-muted-foreground">审批策略：{permission.approval_policy}</p>
           )}
+          {permission.concurrency !== undefined ? (
+            <div className="space-y-1 rounded-sm border border-border p-2 text-xs">
+              <p role="status">并发上限：{permission.concurrency}（范围 {permission.concurrency_range?.[0] ?? 1}–{permission.concurrency_range?.[1] ?? 8}）</p>
+              <p className="text-muted-foreground">成员数超过上限时，多出的成员会排队等待，不会同时运行。</p>
+              <div className="flex items-center gap-2">
+                <input aria-label="并发上限" type="number" min={permission.concurrency_range?.[0] ?? 1}
+                  max={permission.concurrency_range?.[1] ?? 8} value={concurrency}
+                  disabled={saving} onChange={(event) => setConcurrency(Number(event.target.value))}
+                  className="w-20 border border-border bg-background p-1" />
+                <Button type="button" size="sm" disabled={saving || !Number.isInteger(concurrency) ||
+                  concurrency < 1 || concurrency > 8 || concurrency === permission.concurrency}
+                  onClick={() => void saveConcurrency()}>
+                  {saving ? "正在保存…" : "保存并发上限"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
           <ul aria-label="可用档位" className="space-y-2 text-xs">
             {options.map((option) => {
               const available = option.available !== false;
@@ -118,7 +162,7 @@ export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string
             })}
           </ul>
           <p className="text-xs text-muted-foreground">
-            档位可任意来回切换；每次切换都会废止本会话旧派发。不可用档位需要 profile 或成员设置先放开对应工具。
+            工具是否装载由成员配置决定；当前档位只决定统一放行，还是让写入类工具的调用返回拒绝。仅可选择后端确认可用的档位；每次切换都会废止旧派发。工作区可写只按路径限制，不是安全沙箱，不防同用户敌意进程的硬链接或并发替换；完全访问解除文件工具的工作区边界，两者都不自动提供工具或命令能力。
           </p>
           {permission.denied_tools?.length ? (
             <details className="text-xs">
@@ -136,8 +180,8 @@ export function SessionPermissionDialog({sessionId, onClose}: {sessionId: string
         </>
       ) : (
         <>
-          <p role="status" className="text-sm">当前档位：{permission.mode === "legacy" ? "未选择（保留旧权限）" : modeLabel(permission.mode)}</p>
-          <p className="text-xs text-muted-foreground">工作区权限和完全访问目前不可用。切换到只读将废止本会话的旧派发，且不能切回旧权限。</p>
+          <p role="status" className="text-sm">当前档位：{modeLabel(permission.mode)}</p>
+          <p className="text-xs text-muted-foreground">服务未提供有效权限契约，不能使用此会话；请更新服务或删除会话。</p>
           {permission.mode === "legacy" &&
             permission.available_modes.some((entry) => entry === "read-only") && (
             <Button type="button" size="sm" disabled={saving} onClick={() => void save("read-only")}>

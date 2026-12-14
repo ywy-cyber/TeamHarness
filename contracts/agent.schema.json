@@ -45,6 +45,7 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[A-Za-z0-9_\\-\\u4e00-\\u9fa5]{1,32}$" },
         "profile": { "type": "string" },
+        "tools": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "prompt": { "type": "string", "minLength": 1, "maxLength": 10000 }
       }
     },

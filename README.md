@@ -44,7 +44,9 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 顶部下拉框切换会话，旁边的 `+` 新建。填写名称并选择一名或多名 Agent 预设后，即可进入一段空白对话。默认会话保留原历史。每个会话独立保存聊天、任务、事项、点对点消息、成员、检索索引和执行状态。刷新页面会重新打开 URL 指定的会话。
 
-成员只能来自 Agent 版本库：先点右上「Agents 管理」创建 Agent（id + 基座 profile + personal prompt），再点顶部 `+` 从库里选成员建会话；直接用库外名字会被拒绝。`configs/teamharness.json` 的 `agent_presets` 不再是成员来源（仅旧夹具/兼容用）。
+成员只能来自 Agent 版本库：先进入「Harness 管理」的 [Agents 仓库](/settings/) 创建 Agent（标识、模型配置、个人提示词、默认工具），再点顶部 `+` 从库里选成员建会话；直接用库外名字会被拒绝。`configs/teamharness.json` 的 `agent_presets` 不再是成员来源（仅旧夹具/兼容用）。
+
+独立配置页 `/settings/` 依次展示模型供应商、Agents 仓库和 Harness 宏观提示词。展开成员卡片配置默认工具，保存为新版本，使用该成员的会话下次运行时采用最新版本。会话成员设置中取消勾选只会关闭该工具；只要仍在 `available_tools` 内，就能重新勾选。`GET /api/v2/harness` 的 `tool_catalog` 提供名称、描述和必需标记；`GET/POST /api/v2/agent-library` 查询和新增版本。`tools` 只提交已注册可选工具名；省略时默认装载全部可选工具，空数组表示不装载任何可选工具。模型供应商只绑定模型与凭据，不绑定工具集（Harness 管理保存供应商时不会写入或保留 `tools`）；工具由每个 Agent 的版本配置决定。10 个团队必需工具固定启用。新建 Agent 默认满工具，自定义时取消勾选部分工具即可。工具清单与权限完全分离：工具装载只由 Agent 版本的默认选择（以及会话内不超过该版本的启停）决定，会话权限不会删减清单；只读档等限制在工具执行时生效并使工具返回权限错误。文件操作实际能否成功受会话权限约束。
 
 百智云预设由服务端读取 `~/Documents/Fuhua/auth_tokens.json` 的 `baizhi_api_key`。凭据缺失时，发送仍然保存聊天记录，运行状态返回 `missing_credential`。`configs/teamharness.example.json` 用于离线示例。
 
@@ -58,11 +60,35 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 每轮运行开始时附加同组队友快照（成员、版本、配置档、运行／接收状态）；状态变化以独立 `user` 角色的 Harness 通知追加，标注非用户指令，不修改已渲染消息。此策略保留消息前缀，但不保证供应商 KV cache 实际命中率。压缩成功时，检查点会保存一份最新队友快照；失败不提交新快照。
 
+### 会话权限与列表管理
+
+顶部“管理会话”支持打开、重命名和二次确认删除，接口 `PATCH/DELETE /api/v2/conversations/:id`。删除采用归档语义，保留审计库；检查直接读数据库，不依赖完整会话初始化，并拒绝未结束派发（含其他执行者claimed）、等待、运行和挂起工具。损坏数据库无法证明安全时拒绝删除；默认会话固定不可删除。
+
+权限接口 `GET/PATCH /api/v2/conversations/:id/permission` 只有三档：`read-only`、`workspace-write`、`full-access`。旧 `preset` 已移除，与缺失/未知值一样返回 `valid:false`，不自动映射成任何新档位。缺失或未知权限时不渲染普通对话、不接受业务写入、聊天/运行/压缩全部拒绝；修复权限或删除仍可用。已有旧会话须用户主动选择。新会话可传 `permission_mode`，省略则为明确的只读；不支持的工作区字段拒绝创建，前端不删除字段重试。权限变化废止旧派发，运行中权限改变后旧请求与工具调用一并封闸，但不会改写成员的工具清单；被权限拒绝的工具调用返回错误结果，不产生副作用。
+
+各档真实语义：
+
+- `read-only`：工具白名单剔除 `write/edit/exec/bash`，文件读写仍限制在授权工作区；实际调用点再次拒绝，不只隐藏工具。
+- `workspace-write`：文件工具限制在授权工作区内读写，越界返回 `path_escape`。**这只是路径限制，不是安全沙箱**：Windows 实测表明，最终文件以 share=0 独占打开后 `CreateHardLinkW` 仍可建立工作区外硬链接，随后写入会改动该别名，事后检查只能发现不能阻止；因此本档不防御同用户的敌意并发操作，凭据拒绝、多硬链接与符号链接拒绝仍按名生效。需要真实隔离时不能依赖此档。
+- `full-access`：文件工具可越出工作区访问本机普通文件，但不新增工具、不开放命令执行，凭据文件（`*.credentials.json*`、`tokens.json`）、多硬链接文件、符号链接及 Windows 设备/UNC/ADS 路径一律拒绝。
+
+`src/infrastructure/windows-workspace-io.py` 与 `tests/windows-workspace-io.test.mjs` 是隔离研究原型：其 JSON `write/edit` 固定返回 `mutation_not_isolated`，未接入生产；测试里明确保留“越界硬链接写入成功”的反例证据。生产 `workspace-write` 走的是普通文件工具加路径检查，不是该原型。
+
+真实核查复测发现并修复：真实用量超过阈值但文本估算低于keepRecent时，逐步减小保留预算仍由Pi安全切分；新投影不信任检查点前旧usage；明确失败且无任何有效内容/工具的空assistant只从模型投影省略，原审计保留，不合成工具回执。启动恢复跳过归档，待核对裁决提交后恢复队列。
+
+### 成员工作区配置
+
+会话配置中可逐成员编辑提示词与思考强度，接口 `GET/PATCH /api/v2/conversations/:id/agents/:agent/settings`；`personal_prompt` 为字符串（最多30000 UTF-8字节），`null` 恢复继承 Agent 库，不改全局版本；`reasoning_effort` 为 `default/off/low/medium/high/max`，`null` 恢复模型默认（即供应商为该模型绑定的默认思考强度）。模型供应商配置中的 `reasoning_effort` 是该模型的默认思考强度，可在 Harness 管理页修改；界面按 `reasoning_options` 展示支持档位，保存携带 `revision`，旧草稿冲突不得覆盖；运行中配置变化阻止旧请求继续执行工具，新运行注入新配置。
+
+思考强度是统一的请求格式，不按供应商或模型设置白名单：按 Pi `openai-completions` 的实现，`off` 发送 `thinking: {type: "disabled"}`，`low/medium/high/max` 发送 `thinking: {type: "enabled"}` 与 `reasoning_effort`，`default` 不发送思考字段、交由上游使用默认值。模型是否支持这些字段由上游适配。模型供应商可绑定默认思考强度（`default/off/low/medium/high/max`），成员会话配置可覆盖或恢复继承。界面始终提供这些档位，不再把未列入白名单的模型限制为只能使用默认。
+
+测试会话完成后调用 `POST /api/v2/conversations/:id/archive` 清理列表并关闭实例，保留审计数据库；默认会话、运行/压缩/等待/排队/待核对中的会话拒绝清理，归档后旧会话接口返回不存在。不得将保留审计文件误称为磁盘已删除。
+
 ### 上下文压缩（Pi 1.7.0）
 
 直接复用已安装 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。除 agent-core/pi-ai 外，现在压缩功能同样需要 `PI_MODULES_ROOT` 下的 `pi-coding-agent@1.7.0`。
 
-- 手动：`/compact @Agent [摘要侧重点]`，或右侧成员卡片「压缩上下文」。接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
+- `/compact @Agent [摘要侧重点]` 只排入非主要消息，不唤醒成员，待下次运行时投递。需要立即发起手动压缩时，接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
 - 取消：手动压缩登记独立取消控制器；`/stop`、屏蔽、移除成员和定向 `@` 打断会取消对应摘要请求。取消不替代提交闸门，迟到结果仍须通过代次、配置与历史版本校验。网络实现若忽略取消信号，任务会保留锁直到实际结束，不冒报完成；无法保证供应商服务器立即停止生成或计费。本地 HTTP 断连已测，真实供应商计费未测。此任务生命周期改进参考 [Codex CompactTask](https://github.com/openai/codex/blob/main/codex-rs/core/src/tasks/compact.rs) 的取消令牌设计，不代表整个 Harness 已与 Codex 对齐。
 - 自动：在供应商 profile 显式配置 `compaction`，例如 `{"enabled":true,"contextWindow":65536,"reserveTokens":16384,"keepRecentTokens":20000}`。窗口必须按实际模型填写；示例不代表模型能力检测结果。未配置时不自动触发。项目覆盖层不可扩大该配置。
 - 预算：团队运行启用自动压缩后，以 token 窗口替代旧 `max_context_chars` 字符闸门；固定规范与个人提示词计入触发及发送前检查。未启用自动压缩或非团队运行仍保留原字符闸门。预留量必须覆盖 `max_output`。
@@ -184,6 +210,10 @@ node src/interfaces/cli/main.mjs accept --stage all
 - 同一体系也通过浏览器 `http://127.0.0.1:8765/` 跑通：`/new_task ... @A @B` → A 建 E-0001/E-0002 并点对点请 B → B 逐条审查 → A 发起 R-0001 → B 裁决通过 → 用户 `/satisfy_task T-0001`；7 个会话全部 `ended`，证据 `tmp/real-20261208/http.sqlite`。
 - 真实尝试暴露并修复：`view` 只认 `action=query` 导致模型连续报错；`kinds` 只认原始流类型导致空结果；`satisfy_item`/`review_item` 不唤醒对方导致复核停在等待态；无工具授权时模型会把调用写成正文；`team_task`/`team_event` 的 `update` 静默忽略 `status`，模型反复尝试置 done。现分别改为参数别名、自动唤醒、开跑前快速失败、显式拒绝 `status`。首次全员广播用 `max_turns=8` 出现 3 个 `turn_limit`，提高到 12 并定向复跑后为 0。
 - 边界：单机、一次运行约 4–5 分钟；消息正文是自然语言，不替代事实核验；未做多用户并发与浏览器端长时间运行。
+
+## 修复验收纪律
+
+运行链路修复必须完成“复现 → 修复 → 回归 → 部署 → 真实模型对话 → 浏览器/API复核”的闭环；确定性模拟全绿不替代真实对话。真实验收使用独立会话，保留请求、工具实际结果、终态与公开回复证据，不扩大工具授权，不改写原报错记录。至少覆盖正常收发、原始问题请求及修复涉及的拒绝/失败边界；未完成部署或真实验证时明确报告执行中。`read` 读取目录的 `not_file` 是无未知副作用的可解释拒绝，不代表提供目录枚举；越界、权限及未知执行失败不因该规则放行。
 
 ## 依赖与历史
 

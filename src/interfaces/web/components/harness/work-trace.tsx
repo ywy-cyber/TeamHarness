@@ -237,13 +237,13 @@ function MessagesPanel({ state }: { state: HarnessState }) {
 function AgentsPanel({
   state,
   onReceptionChange,
-  onCompact,
   onSelectAgent,
+  onEditAgent,
 }: {
   state: HarnessState;
   onReceptionChange: (agent: string, blocked: boolean) => Promise<void>;
-  onCompact: (agent: string) => Promise<void>;
   onSelectAgent?: (agent: string) => void;
+  onEditAgent?: (agent: string) => void;
 }) {
   const [pending, setPending] = useState<string | null>(null);
   async function toggle(agent: string, blocked: boolean) {
@@ -251,13 +251,6 @@ function AgentsPanel({
     setPending(agent);
     try { await onReceptionChange(agent, blocked); }
     catch { /* 调用方统一显示错误；保留服务端投影，不乐观翻转。 */ }
-    finally { setPending(null); }
-  }
-  async function compact(agent: string) {
-    if (pending) return;
-    setPending(agent);
-    try { await onCompact(agent); }
-    catch { /* 调用方统一显示失败原因。 */ }
     finally { setPending(null); }
   }
   return (
@@ -293,13 +286,21 @@ function AgentsPanel({
               自动压缩：{agent.compaction?.enabled ? "已启用" : "未启用"} · 检查点 {agent.compaction?.checkpoints ?? 0}
               {agent.compaction?.last_at && ` · ${new Date(agent.compaction.last_at).toLocaleString()}`}
             </p>
-            <Button type="button" variant="outline" size="sm"
-              className="relative z-10 mt-2 h-7 w-full text-[11px]"
-              disabled={pending !== null || running || agent.blocked || agent.compaction?.busy}
-              title="摘要调用模型会消耗 token；保留原始历史，仅压缩模型上下文"
-              onClick={() => void compact(agent.agent)}>
-              {agent.compaction?.busy ? "正在压缩…" : "压缩上下文"}
-            </Button>
+            <p className="mt-1 text-[10.5px] text-muted-foreground">
+              上下文占用：
+              {state.context_usage?.[agent.agent]
+                ? `${state.context_usage[agent.agent].percent}%（约 ${state.context_usage[agent.agent].tokens} / ${state.context_usage[agent.agent].window} tokens）`
+                : "未知"}
+            </p>
+            {onEditAgent && (
+              <Button type="button" variant="outline" size="sm"
+                className="relative z-10 mt-2 h-7 w-full text-[11px]"
+                disabled={pending !== null}
+                title="修改该成员在当前会话的思考程度、个人提示词与可用工具"
+                onClick={() => onEditAgent(agent.agent)}>
+                修改配置
+              </Button>
+            )}
             {
               <Button
                 type="button"
@@ -426,7 +427,7 @@ export function WorkTrace({
   sessionId,
   state,
   onReceptionChange,
-  onCompact,
+  onEditAgent,
   onSelectAgent,
   onSearch,
   onClose,
@@ -434,7 +435,7 @@ export function WorkTrace({
   sessionId: string;
   state: HarnessState;
   onReceptionChange: (agent: string, blocked: boolean) => Promise<void>;
-  onCompact: (agent: string) => Promise<void>;
+  onEditAgent?: (agent: string) => void;
   onSelectAgent?: (agent: string) => void;
   onSearch: (query: string, include: string[]) => Promise<SearchResult>;
   onClose: () => void;
@@ -492,7 +493,7 @@ export function WorkTrace({
         </TabsContent>
         <TabsContent value="agents" className="min-h-0 flex-1">
           <ScrollArea className="h-full">
-            <AgentsPanel state={state} onReceptionChange={onReceptionChange} onCompact={onCompact} onSelectAgent={onSelectAgent} />
+            <AgentsPanel state={state} onReceptionChange={onReceptionChange} onEditAgent={onEditAgent} onSelectAgent={onSelectAgent} />
           </ScrollArea>
         </TabsContent>
         <TabsContent value="runs" className="min-h-0 flex-1">

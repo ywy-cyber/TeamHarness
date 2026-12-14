@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {Application} from '../src/application/api.mjs';
 import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
-import {callReply, reply} from './accept.mjs';
+import {callReply, reply, seedPermission} from './accept.mjs';
 
 const tools = ledgerTools(null, {actor: 'A'}).map(tool => tool.name);
 const route = '/api/v2';
@@ -24,6 +24,7 @@ async function barrier(promise) {
 function fixture(directory, name, settings, options = {}) {
   const databasePath = path.join(directory, `${name}.sqlite`);
   const store = new Store(databasePath);
+  seedPermission(store);
   // Application 默认不再有参与者（成员只能来自 Agent 库），夹具显式给出 A/B/C。
   const app = new Application(store, {...settings, tools, timeout_ms: 5000},
     {participants: ['A', 'B', 'C'], ...options});

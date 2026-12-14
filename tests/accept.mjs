@@ -16,10 +16,18 @@ export const callReply = (name, args, id = 'call-1') => ({ok: true, json: async 
 
 export const skipped = message => Object.assign(new Error(message), {skipped: true});
 
+/** 夹具显式授予某档权限；生产环境不会把缺失权限自动补成旧权限。 */
+export function seedPermission(store, mode = 'full-access') {
+  if (store.get('conversation-permission') === undefined) store.put('conversation-permission', mode);
+  return store;
+}
+
 /** 夹具：把成员建进 Agent 库（join 时同时加入默认会话；silent 时不写 agent_added 流）。 */
 export function seedLibraryMembers(app, ids = ['A', 'B', 'C'], {join = true, silent = false} = {}) {
   const library = app.teamService?.agentLibrary;
   if (!library) return ids;
+  // 夹具显式授权；生产环境不自动把缺失权限升级为旧权限。
+  if (app.store.get('conversation-permission') === undefined) app.store.put('conversation-permission', 'full-access');
   const profiles = Object.keys(app.profiles ?? {});
   const profile = profiles.includes('record') ? 'record' : profiles[0];
   if (!profile) return [];

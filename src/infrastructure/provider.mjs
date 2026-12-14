@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {pi} from './pi.mjs';
+import {reasoningRequest} from './reasoning.mjs';
 import {ensure, HarnessError, resolveCredential} from './config.mjs';
 
 const text = content => typeof content === 'string' ? content :
@@ -50,6 +51,7 @@ function requestContext(settings, context) {
     function: {name: encode(tool.name), description: tool.description, parameters: tool.parameters}}));
   const names = new Map([...toolMap.keys()].map(name => [encode(name), name]));
   return {names, request: {model: settings.model, messages, max_tokens: settings.max_output, stream: false,
+    ...reasoningRequest(settings),
     ...(tools.length ? {tools} : {})}};
 }
 

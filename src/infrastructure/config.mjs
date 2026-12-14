@@ -15,7 +15,7 @@ export function ensure(condition, code, message) {
 
 const fields = new Set(['provider_id', 'base_url', 'api', 'model', 'credential_ref', 'system_prompt',
   'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
-  'retries', 'network', 'tools', 'compaction']);
+  'retries', 'network', 'tools', 'compaction', 'reasoning_effort', 'permission_mode']);
 const projectFields = new Set(['system_prompt', 'timeout_ms', 'max_output', 'max_turns', 'max_context_chars']);
 const envReference = /^env:[A-Z_][A-Z0-9_]*$/;
 const baizhiReference = 'auth_tokens:baizhi_api_key';
@@ -64,6 +64,10 @@ export function config(input, project = {}, explicit = {}) {
   }
   for (const field of Object.keys(project)) ensure(projectFields.has(field), 'permission', `项目覆盖禁止修改 ${field}`);
   const result = {...input, ...project, ...explicit};
+  if (result.permission_mode !== undefined) ensure(['read-only', 'workspace-write', 'full-access'].includes(result.permission_mode),
+    'invalid_config', '未知会话权限档位，禁止执行');
+  if (result.reasoning_effort !== undefined) ensure(['default', 'off', 'low', 'medium', 'high', 'max'].includes(result.reasoning_effort),
+    'config', '思考程度必须是已声明档位');
   for (const field of ['provider_id', 'base_url', 'model', 'credential_ref', 'system_prompt', 'workspace']) {
     ensure(typeof result[field] === 'string' && result[field].length > 0, 'config', `缺少字符串 ${field}`);
   }

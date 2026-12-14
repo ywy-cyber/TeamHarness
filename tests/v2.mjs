@@ -340,6 +340,7 @@ async function v4SpeechTests(test, directory) {
 
 async function v5HardStopTests(test, directory) {
   const store = new Store(path.join(directory, 'v5-hardstop.sqlite'));
+  store.put('conversation-permission', 'full-access');
   const runtime = new Runtime(store);
   const settings = config({provider_id: 'fixture', base_url: 'https://example.invalid/v1',
     api: 'openai-chat-completions', model: 'fixture-model',
@@ -538,6 +539,7 @@ async function v7ReviewTests(test, directory) {
 
 async function v8StopViewTests(test, directory) {
   const store = new Store(path.join(directory, 'v8-stop-view.sqlite'));
+  store.put('conversation-permission', 'full-access');
   const ledger = new Ledger(store, {participants: ['A', 'B', 'C']});
   const task = makeTask(ledger, '停止与检索');
   const item = ledger.createEvent({kind: 'item', taskId: task.id, title: '检索事项',
@@ -727,11 +729,16 @@ async function v9CommandTests(test, directory) {
       assert.equal(statusEvent.details.code, 'arguments');
     });
 
-    await test('V9 团队运行缺少原生工具授权时快速失败', async () => {
+    await test('V9 默认满工具且固定团队工具始终授予', async () => {
+      store.put('conversation-permission', 'read-only');
       const guarded = new TeamService({store, ledger, runtime,
-        settingsOf: () => ({network: false, system_prompt: '守卫', tools: []}),
-        participants: ['A', 'B', 'C'], transport: null});
-      await assert.rejects(guarded.run('A'), /缺少原生工具授权/);
+        settingsOf: () => ({...settingsFor(directory), tools: []}),
+        participants: ['A', 'B', 'C'], transport: async (url, request) => {
+          assert.deepEqual(JSON.parse(request.body).tools.map(tool => tool.function.name).sort(),
+            [...ledgerTools(ledger, {actor: 'A'}).map(tool => tool.name), 'read', 'write', 'edit', 'exec'].sort());
+          return callReply('stop_working', {action: 'stop', reason: '完成'}, 'v9-fixed');
+        }});
+      assert.equal((await guarded.run('A')).status, 'ended');
       assert.equal(ledger.agentState('A').state, 'idle');
     });
 

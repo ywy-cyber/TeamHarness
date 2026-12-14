@@ -110,6 +110,11 @@ export class SqliteDispatch {
     }
   }
 
+  hasUnfinished() {
+    return Boolean(this.database.prepare(`SELECT 1 FROM team_dispatch
+      WHERE status IN ('pending', 'claimed', 'needs_check') LIMIT 1`).get());
+  }
+
   needsCheck() {
     return this.database.prepare(`
       SELECT id, generation, agent, context, session_id

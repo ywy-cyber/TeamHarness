@@ -29,6 +29,7 @@ export interface AgentRef {
 export interface AgentDraft {
   id: string;
   profile: string;
+  tools?: Array<string>;
   prompt: string;
 }
 
@@ -75,9 +76,17 @@ export interface MemberRef {
   version: number;
 }
 
+export interface MemberTool {
+  name: string;
+  description: string;
+  required: boolean;
+}
+
 export interface MemberTools {
   tools: Array<string>;
   available_tools: Array<string>;
+  required_tools: Array<string>;
+  tool_catalog: Array<MemberTool>;
   core_tools: Array<string>;
   unsupported_tools?: Array<string>;
   restricted_tools?: Array<string>;

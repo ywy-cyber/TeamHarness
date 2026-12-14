@@ -7,7 +7,13 @@ export async function compactEntries(settings, entries, {transport, signal, inst
   reserveTokens = 16384, keepRecentTokens = 20000, contextWindow = 65536} = {}) {
   const implementation = await piCompaction();
   const options = {enabled: true, reserveTokens, keepRecentTokens};
-  const preparation = implementation.prepareCompaction(entries, options);
+  let preparation = implementation.prepareCompaction(entries, options);
+  // 供应商用量包含协议/工具等开销，可能超阈值而文本估算仍低于保留量。
+  // 仅缩小保留预算，切点与工具配对始终交给Pi，不自行截断消息。
+  while (!preparation && options.keepRecentTokens > 0) {
+    options.keepRecentTokens = Math.floor(options.keepRecentTokens / 2);
+    preparation = implementation.prepareCompaction(entries, options);
+  }
   if (!preparation) return null;
   const model = {id: settings.model, name: settings.model, provider: settings.provider_id,
     api: 'openai-completions', baseUrl: settings.base_url, reasoning: false,

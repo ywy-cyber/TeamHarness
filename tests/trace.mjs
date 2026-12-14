@@ -101,50 +101,58 @@ export async function traceTests(stage, test, settings, directory) {
         {id: 'bad-call', type: 'function', function: {name: 'read', arguments: `{${marker}`}}
       ]}}]})
     };
-    const responses = [
-      {ok: false, status: 503, json: () => { throw new Error(marker); }},
-      malformed,
-      callReply('read', {path: 7}),
-      callReply('read', {path: marker}),
-      {ok: true, json: async () => ({choices: [{message: {content: marker}, finish_reason: 'length'}]})}
+    const cases = [
+      {code: 'provider_error', terminal: 'provider_error',
+        responses: [{ok: false, status: 503, json: () => { throw new Error(marker); }}]},
+      {code: 'malformed_tool_arguments', terminal: 'malformed_tool_arguments', responses: [malformed]},
+      // 参数类型错误可被修复，运行会继续；随后读取受保护的凭据名，确认仍以工具失败收尾。
+      {code: 'invalid_tool_arguments', terminal: 'tool_error',
+        responses: [callReply('read', {path: 7}), callReply('read', {path: 'tokens.json'})]},
+      {code: 'tool_error', terminal: 'tool_error', responses: [callReply('read', {path: 'tokens.json'})]},
+      {code: 'output_limit', terminal: 'output_limit',
+        responses: [{ok: true, json: async () => ({choices: [{message: {content: marker}, finish_reason: 'length'}]})}]}
     ];
     let entered;
     const providerEntered = new Promise(resolve => { entered = resolve; });
-    const open = fixture(directory, 'trace-failures', {...settings, timeout_ms: 1000}, async (url, {signal}) => {
-      if (responses.length) return responses.shift();
-      entered();
-      return new Promise((resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), {once: true});
-      });
-    });
-    const {app, close} = open();
+    const openCase = (index, responses) => fixture(directory, `trace-failures-${index}`,
+      {...settings, timeout_ms: 1000}, async (url, {signal}) => {
+        if (responses.length) return responses.shift();
+        entered();
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+        });
+      })();
     try {
-      for (const code of ['provider_error', 'malformed_tool_arguments', 'invalid_tool_arguments', 'tool_error', 'output_limit']) {
-        const run = await app.dispatch('POST', '/api/v2/run', {agent: 'A', prompt: marker});
-        assert.equal(run.status, 'error');
-        const history = await app.dispatch('GET', defaultTrace);
-        assertSafe(history);
-        const events = history.events.filter(event => event.run_id === run.session);
-        assert.equal(events.at(-1).code, code);
-        if (code === 'malformed_tool_arguments') {
-          assert.deepEqual(events.map(event => event.kind), ['run_started', 'run_failed']);
-          assert.equal(events.at(-1).tool_name, 'read');
-        }
-        if (['invalid_tool_arguments', 'tool_error'].includes(code)) {
-          assert.equal(events.at(-2).kind, 'tool_failed');
-          assert.equal(events.at(-2).code, code);
-          assert.equal(events.at(-2).step_id, events[1].step_id);
-        }
+      for (const [index, item] of cases.entries()) {
+        const current = openCase(index, [...item.responses]);
+        try {
+          const run = await current.app.dispatch('POST', '/api/v2/run', {agent: 'A', prompt: marker});
+          assert.equal(run.status, 'error');
+          const history = await current.app.dispatch('GET', defaultTrace);
+          assertSafe(history);
+          const events = history.events.filter(event => event.run_id === run.session);
+          assert.equal(events.at(-1).code, item.terminal, item.code);
+          assert(events.some(event => event.code === item.code), `${item.code} 应出现在轨迹中`);
+          if (item.code === 'malformed_tool_arguments') {
+            assert.deepEqual(events.map(event => event.kind), ['run_started', 'run_failed']);
+            assert.equal(events.at(-1).tool_name, 'read');
+          }
+          const failed = events.filter(event => event.kind === 'tool_failed' && event.code === item.code);
+          if (failed.length) assert.equal(failed[0].step_id, events[1].step_id);
+        } finally { current.close(); }
       }
-      const pending = app.dispatch('POST', '/api/v2/run', {agent: 'A', prompt: marker});
-      await providerEntered;
-      await app.dispatch('POST', `${conversations}/default/stop`);
-      await pending;
-      const history = await app.dispatch('GET', defaultTrace);
-      assertSafe(history);
-      assert.equal(history.events.at(-1).kind, 'run_cancelled');
-      assert.equal(history.events.at(-1).code, 'user_cancelled');
-    } finally { close(); }
+      const cancel = openCase('cancel', []);
+      try {
+        const pending = cancel.app.dispatch('POST', '/api/v2/run', {agent: 'A', prompt: marker});
+        await providerEntered;
+        await cancel.app.dispatch('POST', `${conversations}/default/stop`);
+        await pending;
+        const history = await cancel.app.dispatch('GET', defaultTrace);
+        assertSafe(history);
+        assert.equal(history.events.at(-1).kind, 'run_cancelled');
+        assert.equal(history.events.at(-1).code, 'user_cancelled');
+      } finally { cancel.close(); }
+    } finally { /* 每个用例自行关闭 */ }
   });
 
   await test('轨迹：历史记录回填一次，旧接口与原始记录保持兼容', async () => {

@@ -2,7 +2,9 @@ import {createHash} from 'node:crypto';
 import {config, ensure, redact, runStatus} from '../infrastructure/config.mjs';
 import {addMembers, assertMember} from '../domain/membership.mjs';
 import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../domain/harness-prompt.mjs';
-import {basicTools} from '../infrastructure/tools.mjs';
+import {CORE_TOOLS, OPTIONAL_TOOLS, TOOL_CATALOG, optionalTools} from '../domain/team-tool-policy.mjs';
+import {permissionCapabilities, requirePermissionMode} from '../infrastructure/permission-policy.mjs';
+import {reasoningOptions, validateReasoning} from '../infrastructure/reasoning.mjs';
 import {validateAgentsMarkdown, workspaceAgentsMarkdown} from '../infrastructure/project-instructions.mjs';
 import {ledgerTools} from './ledger-tools.mjs';
 import {isInternalTeamMessage, renderTeamSettings, TEAM_FINAL_REMINDER} from './team-runtime.mjs';
@@ -13,10 +15,12 @@ import {sqliteCommandReceipts} from '../infrastructure/sqlite-command-receipts.m
 import {SqliteDispatch} from '../infrastructure/sqlite-dispatch.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {CONVERSATION_PERMISSION_KEY} from './runtime.mjs';
-import {ContextHistory} from './context-history.mjs';
 
-const CORE_TOOLS = ['broadcast_to_team', 'send_message_to_team_member', 'reply_message', 'handoff', 'stop_working'];
-const NON_GRANTABLE_TOOLS = new Set(['exec', 'write', 'edit']);
+import {ContextHistory} from './context-history.mjs';
+import {piCompaction} from '../infrastructure/pi.mjs';
+
+const CONVERSATION_CONCURRENCY_KEY = 'conversation-concurrency';
+
 const GREETING = /^(?:你好|您好|你们好|大家好|嗨|哈喽|哈啰|早上好|下午好|晚上好|hi|hello|hey|good morning|good afternoon|good evening)[\s!！.。~～]*$/iu;
 
 function processIsAlive(pid) {
@@ -31,7 +35,7 @@ function processIsAlive(pid) {
 
 export class TeamService {
   constructor({store, ledger, runtime, settingsOf, settingsForAgent, participants, transport, kernelInjected,
-    maxConcurrency = 2}) {
+    maxConcurrency = 3}) {
     ensure(store && ledger && runtime, 'service', 'TeamService缺少依赖');
     ensure(typeof settingsOf === 'function', 'service', 'settingsOf须为函数');
     ensure(Array.isArray(participants), 'service', 'participants须为数组');
@@ -73,8 +77,12 @@ export class TeamService {
   }
 
   agentRunStatus(agent) {
-    return runStatus(this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent),
-      this.executionAvailable);
+    if (this.conversationConfig && !this.conversationPermission().valid) return 'invalid_config';
+    if (this.roleBinding(agent).workspace_prompt != null) return 'invalid_config';
+    const settings = this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent);
+    const effort = this.store.get(`agent-settings:${agent}`)?.reasoning_effort;
+    if (effort !== undefined && (!settings || !reasoningOptions(settings).includes(effort))) return 'invalid_config';
+    return runStatus(settings, this.executionAvailable);
   }
 
   canRunAgent(agent) {
@@ -129,40 +137,62 @@ export class TeamService {
   }
 
   /** 按成员当前库内最新版本生成个人提示词消息；没有库记录时返回 undefined。 */
-  roleMessagesFor(agent) {
+  memberPrompt(agent) {
     const version = this.libraryVersion(agent);
-    return version ? this.personalPromptMessages(version) : undefined;
+    if (!version) return undefined;
+    return this.store.get(`agent-settings:${agent}`)?.personal_prompt ?? version.personal_prompt ?? version.prompt ?? '';
   }
 
-  toolDefaults(settings) {
-    const registered = new Set([
-      ...basicTools(settings).registry.keys(), ...ledgerTools(null, {actor: 'team'}).map(tool => tool.name)
-    ]);
-    return this.runtime.permissionTools(settings.tools).filter(name => registered.has(name) && !CORE_TOOLS.includes(name));
+  roleMessagesFor(agent) {
+    const version = this.libraryVersion(agent);
+    return version ? this.personalPromptMessages({...version, personal_prompt: this.memberPrompt(agent)}) : undefined;
+  }
+
+  toolDefaults(settings, agent) {
+    // 权限只在工具调用时拒绝，不缩小成员的可用工具清单。
+    // Agent 新建未指定工具时默认装载全部已注册可选工具；显式配置则按所选工具装载。
+    return optionalTools(OPTIONAL_TOOLS, this.libraryVersion(agent)?.tools);
+  }
+
+  /** 团队派发并发上限：会话级设置优先，缺省用服务默认值。 */
+  dispatchConcurrency() {
+    const saved = this.store.get(CONVERSATION_CONCURRENCY_KEY);
+    return Number.isInteger(saved) && saved >= 1 && saved <= 8 ? saved : this.maxConcurrency;
   }
 
   conversationPermission(patch) {
     if (patch !== undefined) {
-      ensure(patch && typeof patch === 'object' && Object.keys(patch).length === 1 &&
-        Object.hasOwn(patch, 'mode') && patch.mode === 'read-only',
-      'permission', '当前仅支持 read-only；workspace 和 full-access 尚未验证');
-      this.store.transaction(() => {
-        if (this.store.get(CONVERSATION_PERMISSION_KEY) === 'read-only') return;
-        this.stop('用户切换会话权限为只读', () => this.store.put(CONVERSATION_PERMISSION_KEY, 'read-only'));
-      });
+      ensure(patch && typeof patch === 'object' && Object.keys(patch).length === 1,
+        'permission', '会话设置一次只改一项');
+      if (Object.hasOwn(patch, 'mode')) {
+        requirePermissionMode(patch.mode);
+        this.store.transaction(() => {
+          if (this.store.get(CONVERSATION_PERMISSION_KEY) === patch.mode) return;
+          this.stop('用户变更会话权限，废止旧派发', () => this.store.put(CONVERSATION_PERMISSION_KEY, patch.mode));
+        });
+      } else if (Object.hasOwn(patch, 'concurrency')) {
+        ensure(Number.isInteger(patch.concurrency) && patch.concurrency >= 1 && patch.concurrency <= 8,
+          'permission', '并发上限须为 1–8 的整数');
+        this.store.transaction(() => {
+          this.store.put(CONVERSATION_CONCURRENCY_KEY, patch.concurrency);
+          // 调高上限后可能有排队成员可以立刻补位。
+          this.scheduleDispatch(this.generation.current());
+        });
+      } else {
+        ensure(false, 'permission', '只接受 mode 或 concurrency');
+      }
     }
-    const mode = this.store.get(CONVERSATION_PERMISSION_KEY) === undefined ? 'legacy' : 'read-only';
-    return {mode, available_modes: ['read-only']};
+    const saved = this.store.get(CONVERSATION_PERMISSION_KEY);
+    const modes = permissionCapabilities();
+    const valid = modes.some(item => item.mode === saved && item.available);
+    return {mode: valid ? saved : 'invalid', valid, available_modes: modes,
+      concurrency: this.dispatchConcurrency(), concurrency_range: [1, 8]};
   }
 
   validateAgentTools(tools, available) {
     ensure(Array.isArray(tools) && new Set(tools).size === tools.length &&
       tools.every(name => available.includes(name)), 'permission', 'tools 须为可用工具的无重复子集');
     return [...tools];
-  }
-
-  availableAgentTools(defaults) {
-    return defaults.filter(name => !NON_GRANTABLE_TOOLS.has(name));
   }
 
   effectiveAgentTools(overrides, defaults) {
@@ -180,50 +210,69 @@ export class TeamService {
       return settings;
     };
     const settings = validateMember();
-    const defaults = {tools: this.toolDefaults(settings), agents_md: await workspaceAgentsMarkdown(settings.workspace)};
-    const available = this.availableAgentTools(defaults.tools);
-    // P6 契约：可写性 = 成员有可用 profile 且会话权限不是只读；读写两侧共用同一判定。
+    const defaults = {tools: this.toolDefaults(settings, agent), agents_md: await workspaceAgentsMarkdown(settings.workspace)};
+    const available = [...defaults.tools];
+    // 成员配置是用户对会话的设置，不是工具执行；只读档也允许改提示词、思考程度和工具集。
     const permission = this.conversationPermission();
-    const availability = this.agentRunStatus(agent) === 'ready' ? 'configured' : 'offline';
-    const writable = availability === 'configured' && permission.mode !== 'read-only';
+    const availability = runStatus(this.roleModelSettings(settings, this.roleBinding(agent), agent),
+      this.executionAvailable) === 'ready' ? 'configured' : 'offline';
+    const writable = availability === 'configured' && permission.valid;
     const writableReason = writable ? null
-      : availability !== 'configured' ? 'offline' : 'permission_read_only';
+      : availability !== 'configured' ? 'offline' : 'permission_invalid';
     const writableMessage = writable ? null
       : availability !== 'configured' ? '该成员没有可用 profile（执行器或凭据缺失）'
-        : '会话权限为只读，不可修改成员设置';
+        : '会话权限未明确配置，不可修改成员设置';
     const overrides = this.store.transaction(() => {
       validateMember();
       const current = this.store.get(key) ?? {};
       if (patch === undefined) return current;
       ensure(writable, 'permission', writableMessage);
       ensure(patch && typeof patch === 'object' && !Array.isArray(patch) &&
-        Object.keys(patch).every(field => ['tools', 'agents_md'].includes(field)),
-      'config', '仅接受 tools 和 agents_md');
+        Object.keys(patch).every(field => ['tools', 'agents_md', 'personal_prompt', 'reasoning_effort', 'revision'].includes(field)),
+      'config', '仅接受 tools、agents_md、personal_prompt 和 reasoning_effort');
+      if (Object.hasOwn(patch, 'revision')) ensure(Number.isSafeInteger(patch.revision) &&
+        patch.revision === (current.revision ?? 0), 'conflict', '成员配置已改变，请重新打开配置后再保存');
+      if (Object.hasOwn(patch, 'reasoning_effort')) {
+        if (patch.reasoning_effort === null) delete current.reasoning_effort;
+        else current.reasoning_effort = validateReasoning(
+          this.roleModelSettings(settings, this.roleBinding(agent), agent), patch.reasoning_effort);
+      }
+      if (Object.hasOwn(patch, 'personal_prompt')) {
+        ensure(patch.personal_prompt === null || typeof patch.personal_prompt === 'string' &&
+          Buffer.byteLength(patch.personal_prompt, 'utf8') <= 30000,
+        'config', '成员提示词须为不超过30000字节的字符串，或null恢复继承');
+        if (patch.personal_prompt === null) delete current.personal_prompt;
+        else current.personal_prompt = patch.personal_prompt;
+      }
       if (Object.hasOwn(patch, 'tools')) {
         if (patch.tools === null) {
           delete current.tools;
           delete current.workspaceReadTools;
         } else {
-          const retained = this.effectiveAgentTools(current, defaults.tools)
-            .filter(name => NON_GRANTABLE_TOOLS.has(name));
-          current.tools = this.validateAgentTools(patch.tools, [...available, ...retained]);
+          current.tools = this.validateAgentTools(patch.tools, available);
         }
       }
       if (Object.hasOwn(patch, 'agents_md')) {
         if (patch.agents_md === null) delete current.agents_md;
         else current.agents_md = validateAgentsMarkdown(patch.agents_md);
       }
+      current.revision = (current.revision ?? 0) + 1;
       this.store.put(key, current);
       return current;
     });
     const tools = this.effectiveAgentTools(overrides, defaults.tools);
     const declared = Array.isArray(settings.tools) ? settings.tools : [];
-    return {tools, available_tools: available, core_tools: [...CORE_TOOLS],
+    return {revision: overrides.revision ?? 0, tools, available_tools: available, core_tools: [...CORE_TOOLS], required_tools: [...CORE_TOOLS], tool_catalog: TOOL_CATALOG,
       agents_md: overrides.agents_md ?? defaults.agents_md, defaults,
+      personal_prompt: this.memberPrompt(agent), personal_prompt_inherited: !Object.hasOwn(overrides, 'personal_prompt'),
+      reasoning_effort: overrides.reasoning_effort ?? 'default',
+      reasoning_options: reasoningOptions(this.roleModelSettings(settings, this.roleBinding(agent), agent)),
+      model_reasoning_effort: this.roleModelSettings(settings, this.roleBinding(agent), agent).reasoning_effort ?? 'default',
       writable, writable_reason: writableReason, writable_message: writableMessage,
       availability, active_tools: tools, granted_tools: available,
-      unsupported_tools: declared.filter(name => !available.includes(name)),
-      restricted_tools: available.filter(name => !tools.includes(name)),
+      unsupported_tools: declared.filter(name => !CORE_TOOLS.includes(name) && !OPTIONAL_TOOLS.includes(name)),
+      // 会话权限不再削减工具清单，在调用时拒绝并返回错误。
+      restricted_tools: [],
       permission_mode: permission.mode};
   }
 
@@ -262,6 +311,7 @@ export class TeamService {
   }
 
   async compactAgent(agent, {instructions} = {}) {
+    ensure(!this.conversationConfig || this.conversationPermission().valid, 'invalid_config', '会话权限无效，禁止调用摘要模型');
     ensure(this.isMember(agent), 'not_found', `不是队伍成员: ${agent}`);
     ensure(instructions === undefined || (typeof instructions === 'string' && instructions.length <= 4000),
       'config', '压缩侧重点须为不超过4000字符的字符串');
@@ -389,8 +439,11 @@ export class TeamService {
         fingerprint ?? newTaskFingerprint(text, run), run});
     }
     if (parsed.name === 'compact') {
-      const compacted = await this.compactAgent(parsed.agent, {instructions: parsed.instructions});
-      return {kind: 'compact', ...compacted, deferred: false, dispatched: false};
+      // 非主要消息：入队，随该成员下一条真实消息按序附带，不单独唤醒。
+      const note = this.enqueueAgentNote(parsed.agent,
+        `请压缩你的上下文${parsed.instructions ? `，侧重点：${parsed.instructions}` : ''}`);
+      return {kind: 'compact', agent: parsed.agent, status: 'deferred', deferred: true,
+        dispatched: false, queued: this.pendingAgentNotes(parsed.agent), note_id: note.id};
     }
     if (parsed.name === 'stop') return {kind: 'stop', stopped: this.stop(), deferred: false, dispatched: false};
     if (parsed.name === 'help' || parsed.name === 'list_agent') {
@@ -568,7 +621,7 @@ export class TeamService {
           if (!this.generation.isCurrent(generation)) return [];
           this.ledger.expireWaits();
           // 补位容量必须扣除仍在执行的成员，否则先完成一个就会再次领取整批。
-          const available = Math.max(0, this.maxConcurrency - active.size);
+          const available = Math.max(0, this.dispatchConcurrency() - active.size);
           let claimed = 0;
           return this.dispatches.pending(generation).filter(({id, agent, context}) => {
             if (context.chatSeq && context.chatSeq <= this.ledger.agentState(agent).chat_cursor) {
@@ -664,7 +717,7 @@ export class TeamService {
   resolveDispatch(dispatchId, action) {
     ensure(Number.isSafeInteger(Number(dispatchId)), 'config', '派发 id 须为整数');
     ensure(['finished', 'discarded'].includes(action), 'config', '只接受 finished 或 discarded');
-    return this.store.transaction(() => {
+    const result = this.store.transaction(() => {
       const row = this.dispatches.needsCheck().find(item => item.id === Number(dispatchId));
       ensure(row, 'not_found', '没有这条待核对派发');
       ensure(this.dispatches.resolve(row.id, action), 'not_found', '该派发已不在待核对状态');
@@ -674,6 +727,8 @@ export class TeamService {
         payload: {dispatch: row.id, agent: row.agent, action}});
       return {id: row.id, agent: row.agent, status: action};
     });
+    this.scheduleDispatch(this.generation.current());
+    return result;
   }
 
   /** 预览某成员在当前会话下的真实上下文：只读（不调模型、不写库、不动游标）。 */
@@ -682,7 +737,7 @@ export class TeamService {
     const baseSettings = this.baseAgentSettings(agent);
     const binding = this.roleBinding(agent);
     const overrides = this.store.get(`agent-settings:${agent}`) ?? {};
-    const defaults = this.toolDefaults(baseSettings);
+    const defaults = this.toolDefaults(baseSettings, agent);
     const optionalTools = this.effectiveAgentTools(overrides, defaults);
     const settings = config({...this.roleModelSettings(baseSettings, binding, agent),
       tools: [...CORE_TOOLS, ...optionalTools]});
@@ -711,6 +766,7 @@ export class TeamService {
     ensure(this.isMember(agent), 'permission', `不是队伍成员: ${agent}`);
     ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已被屏蔽`);
     const status = this.agentRunStatus(agent);
+    ensure(status !== 'invalid_config', 'invalid_config', `Agent ${agent} 存在不支持的成员配置，须先清除文件绑定或恢复模型默认思考程度`);
     ensure(status !== 'missing_credential', 'missing_key', `Agent ${agent} 缺少服务端模型凭据`);
     if (this.settingsForAgent) ensure(status === 'ready', 'network', `Agent ${agent} 的预设不可在线运行`);
     ensure(!this.compacting?.has(agent), 'session_busy', 'Agent 正在压缩上下文');
@@ -730,10 +786,11 @@ export class TeamService {
         JSON.stringify(this.roleBinding(agent)) === roleSnapshot, 'permission', 'Agent 设置已改变，须重新派发');
     };
     const effectiveSettings = () => {
-      if (!this.conversationConfig && !this.settingsForAgent) this.requireTeamTools(baseSettings);
-      const defaults = this.toolDefaults(baseSettings);
+      const defaults = this.toolDefaults(baseSettings, agent);
       const optionalTools = this.effectiveAgentTools(overrides, defaults);
-      return config({...this.roleModelSettings(baseSettings, binding, agent), tools: [...CORE_TOOLS, ...optionalTools]});
+      const effective = config({...this.roleModelSettings(baseSettings, binding, agent), tools: [...CORE_TOOLS, ...optionalTools]});
+      if (overrides.reasoning_effort !== undefined) effective.reasoning_effort = validateReasoning(effective, overrides.reasoning_effort);
+      return effective;
     };
     const manualSettings = manual ? effectiveSettings() : undefined;
     if (manual) {
@@ -763,6 +820,11 @@ export class TeamService {
       let inboxCursor = preloaded.inboxCursor;
       let broadcastCursor = preloaded.broadcastCursor;
       let observedBroadcastCursor = this.store.get(seenKey) ?? 0;
+      // 非主要消息（如 /compact 指令）不单独唤醒成员，随本条真实消息按入队顺序一并送达。
+      const notes = this.drainAgentNotes(agent);
+      const delivered = notes.length ? [...preloaded.messages, ...notes.map(note => ({
+        role: 'user', content: [{type: 'text', text: `[非主要消息 ${note.id}] ${note.text}`}]
+      }))] : preloaded.messages;
       let repliedToUser = false;
       let remindedBeforeStop = false;
       const tools = ledgerTools(this.ledger, {actor: agent, participants: this.roster(),
@@ -804,7 +866,7 @@ export class TeamService {
       });
       const result = await this.runtime.prompt(session.id,
         prompt || this.defaultPrompt(agent, replyMode), {transport: this.transport,
-          preloaded: [this.teammateSnapshot(agent), ...preloaded.messages], extraTools: tools, generation,
+          preloaded: [this.teammateSnapshot(agent), ...delivered], extraTools: tools, generation,
           teammateSnapshot: () => this.teammateSnapshot(agent),
           terminalTools: ['stop_working'],
           bareFinalReminder: TEAM_FINAL_REMINDER, requireTeamPermission: requirePermission,
@@ -859,13 +921,6 @@ export class TeamService {
     }
   }
 
-  requireTeamTools(settings) {
-    const missing = ledgerTools(null, {actor: 'team'}).filter(tool => tool.name !== 'broadcast_to_team' &&
-      !settings.tools.includes(tool.name)).map(tool => tool.name);
-    ensure(!missing.length, 'tools_not_granted',
-      `团队运行缺少原生工具授权: ${missing.join(', ')}；请在配置tools中列出`);
-  }
-
   search({query = '', kinds = null, taskId = null, eventId = null, agent = null,
     includeSession = [], limit = 20, cursor = null} = {}) {
     const result = this.ledger.view({query, kinds, taskId, eventId, agent, limit, cursor});
@@ -883,12 +938,56 @@ export class TeamService {
     return {...result, sessions};
   }
 
+  /** 非主要消息：只入队，不唤醒成员；下次真实消息按入队顺序附带。 */
+  enqueueAgentNote(agent, text) {
+    const key = `agent-notes:${agent}`;
+    const notes = this.store.get(key) ?? [];
+    const note = {id: notes.length ? notes.at(-1).id + 1 : 1, text, created_at: Date.now()};
+    this.store.put(key, [...notes, note]);
+    return note;
+  }
+
+  drainAgentNotes(agent) {
+    const key = `agent-notes:${agent}`;
+    const notes = this.store.get(key) ?? [];
+    if (!notes.length) return [];
+    return this.store.transaction(() => {
+      this.store.put(key, []);
+      return notes;
+    });
+  }
+
+  pendingAgentNotes(agent) {
+    return (this.store.get(`agent-notes:${agent}`) ?? []).length;
+  }
+
+  /** 各成员当前上下文占用（只读估算，不发请求、不写库）；单成员失败不拖垮整页。 */
+  async contextUsage() {
+    const usage = {};
+    let implementation;
+    try { implementation = await piCompaction(); }
+    catch { return usage; }
+    for (const agent of this.roster()) {
+      try {
+        const history = new ContextHistory(this.store, `agent:${agent}`);
+        const projected = await history.project();
+        const settings = this.roleModelSettings(this.baseAgentSettings(agent), this.roleBinding(agent), agent);
+        const window = settings.compaction?.contextWindow ?? 65536;
+        const tokens = implementation.estimateContextTokens(projected).tokens;
+        usage[agent] = {tokens, window, percent: Math.min(100, Math.round(tokens / window * 1000) / 10)};
+      } catch { /* 该成员不可读时不给数字，界面显示未知 */ }
+    }
+    return usage;
+  }
+
   state() {
     // 只读投影：到期等待由 armWaitTimer 处理，GET 不产生写副作用、也不触发派发。
     const participants = this.roster();
     const status = this.runStatusFor(participants);
     const generation = this.generation.current();
     return {
+      permission: this.conversationPermission(),
+      concurrency: this.dispatchConcurrency(),
       participants,
       can_run: status === 'ready',
       run_status: status,

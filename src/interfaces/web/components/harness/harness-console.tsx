@@ -1,6 +1,6 @@
-"use client";
+﻿"use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Activity, PanelRight, Square, Terminal } from "lucide-react";
 import { toast } from "sonner";
 
@@ -9,12 +9,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { COMMAND_LABELS, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
 import { ChatStream } from "@/components/harness/chat-stream";
-import { AgentSettingsControl } from "@/components/harness/agent-settings";
-import { AgentLibraryControl } from "@/components/harness/agent-library";
-import { HarnessAdminControl } from "@/components/harness/harness-admin";
+import Link from "next/link";
+import { buttonVariants } from "@/components/ui/button";
 import { ContextViewer } from "@/components/harness/context-viewer";
 import { SessionPermissionDialog } from "@/components/harness/session-permission";
-import { SessionAdminControl } from "@/components/harness/session-admin";
+import { MemberWorkspaceConfig } from "@/components/harness/member-workspace-config";
+import { MemberToolsPanel } from "@/components/harness/member-tools";
 import { Composer } from "@/components/harness/composer";
 import { ConversationControls } from "@/components/harness/conversation-controls";
 import { useHarness } from "@/components/harness/use-harness";
@@ -133,6 +133,11 @@ export function HarnessConsole() {
       presets={catalog?.presets.map((preset) => preset.id) ?? []}
       controls={<ConversationControls catalog={catalog} current={current} onSelect={select}
         libraryVersions={libraryVersions}
+        onChanged={(next) => {
+          setCatalog(next);
+          const active = next.sessions.find(session => session.id === current.id) ?? next.sessions[0];
+          if (active) select(active);
+        }}
         onCreated={(session) => {
           setCatalog((previous) => previous ? {
             ...previous, sessions: [previous.sessions[0], session, ...previous.sessions.slice(1)],
@@ -146,11 +151,11 @@ export function HarnessConsole() {
 function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
-  const { state, connected, error, refresh, send, stop, setReception, compactAgent, search } = useHarness(session.id);
+  const { state, connected, error, refresh, send, stop, setReception, search } = useHarness(session.id);
   const [traceOpen, setTraceOpen] = useState(true);
-  const [settingsRequest, setSettingsRequest] = useState<{agent?: string} | null>(null);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [viewingAgent, setViewingAgent] = useState<string | null>(null);
+  const [editingAgent, setEditingAgent] = useState<string | null>(null);
   const active = state?.tasks.filter((task) => task.status === "active").length ?? 0;
   const running = state?.running.length ?? 0;
 
@@ -195,16 +200,6 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     }
   }
 
-  async function handleCompact(agent: string) {
-    try {
-      const result = await compactAgent(agent);
-      toast.success(result.status === 'compacted' ? `${agent} 上下文已压缩，原始历史保留` : `${agent} 暂无可压缩的旧上下文`);
-    } catch (reason) {
-      toast.error(reason instanceof Error ? reason.message : String(reason));
-      throw reason;
-    }
-  }
-
   async function handleReception(agent: string, blocked: boolean) {
     try {
       await setReception(agent, blocked);
@@ -215,6 +210,24 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     }
   }
 
+  const settingsLink = <Link className={buttonVariants({variant: "outline", size: "sm"})}
+    href={session.id === "default" ? "/settings/" : `/settings/?session=${encodeURIComponent(session.id)}`}>Harness 管理</Link>;
+  if (!state && !error) return <div className="flex h-dvh flex-col gap-4 p-4">
+    <header className="flex gap-2">{settingsLink}{controls}</header>
+    <p role="status">正在校验会话配置…</p>
+  </div>;
+  if (state?.permission?.valid !== true || error && !state) return (
+    <div className="flex h-dvh flex-col gap-4 p-4">
+      <header className="flex gap-2">{settingsLink}{controls}</header>
+      <h1>会话配置无效，不能进入对话</h1>
+      <p>尚未选择明确的权限档位。请选择受支持权限修复，或在管理会话中直接删除。</p>
+      <Button onClick={() => setPermissionsOpen(true)}>修复会话权限</Button>
+      <Button onClick={() => void handleStop()}>停止在途工作</Button>
+      {permissionsOpen && <SessionPermissionDialog sessionId={session.id} workspace={session.workspace} onClose={() => {
+        setPermissionsOpen(false); void refresh();
+      }} />}
+    </div>
+  );
   return (
     <div className="flex h-dvh flex-col overflow-hidden font-mono">
       <header className="terminal-gutter z-20 flex h-12 shrink-0 items-center gap-2 border-b border-border bg-background">
@@ -222,8 +235,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           <Terminal className="size-4 shrink-0 text-primary" aria-hidden="true" />
           <span className="hidden truncate text-sm font-semibold sm:inline">TeamHarness</span>
         </div>
-        <HarnessAdminControl />
-        <AgentLibraryControl />
+        {settingsLink}
         {controls}
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
@@ -255,6 +267,12 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
         </div>
       </header>
 
+      {state && (state.participants.length > (state.concurrency ?? state.participants.length)) && (
+        <div role="alert" className="terminal-gutter border-b border-amber-300/40 bg-amber-300/10 px-3 py-2 text-[11.5px] text-amber-200">
+          当前会话 {state.participants.length} 个 Agent，超过并发上限 {state.concurrency}：多出的 Agent 会排队等待，出现消息堵塞。
+          请在「会话权限」里调高并发上限，或移除多余成员。
+        </div>
+      )}
       <div
         className={cn(
           "relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] transition-[grid-template-columns] duration-200 ease-out motion-reduce:transition-none",
@@ -324,18 +342,15 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           )}
         >
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setPermissionsOpen(true)}>会话权限</Button>
-            <AgentSettingsControl sessionId={session.id} participants={state?.participants}
-              request={settingsRequest} onOpen={() => setSettingsRequest({})} onClose={() => setSettingsRequest(null)} />
-            <SessionAdminControl sessionId={session.id} participants={state?.participants}
-              workspace={session.workspace} />
+            <Button type="button" variant="outline" size="sm" onClick={() => setPermissionsOpen(true)}>会话设置</Button>
+            <span className="text-[11px] text-muted-foreground">成员配置在右侧 Agent 卡片的「修改配置」里</span>
           </div>
           {state ? (
             <WorkTrace
               sessionId={session.id}
               state={state}
               onReceptionChange={handleReception}
-              onCompact={handleCompact}
+              onEditAgent={(agent) => setEditingAgent(agent)}
               onSelectAgent={(agent) => setViewingAgent(agent)}
               onSearch={search}
               onClose={() => setTraceOpen(false)}
@@ -350,7 +365,26 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           )}
         </div>
       </div>
-      {permissionsOpen && <SessionPermissionDialog sessionId={session.id} onClose={() => setPermissionsOpen(false)} />}
+      {permissionsOpen && <SessionPermissionDialog sessionId={session.id} workspace={session.workspace} onClose={() => setPermissionsOpen(false)} />}
+      {editingAgent && <AgentConfigDialog sessionId={session.id} agent={editingAgent}
+        onClose={() => setEditingAgent(null)} />}
     </div>
   );
+}
+
+/** Agent 卡片上的「修改配置」：思考程度、个人提示词、当前会话可用工具集。 */
+function AgentConfigDialog({sessionId, agent, onClose}: {sessionId: string; agent: string; onClose: () => void}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  }, []);
+  return <dialog ref={dialog} onClose={onClose} aria-label={`修改 ${agent} 配置`}
+    className="fixed inset-0 m-auto max-h-[96dvh] w-[min(96vw,100rem)] space-y-4 overflow-auto border border-border bg-card p-6 text-foreground backdrop:bg-black/65">
+    <div className="flex items-center justify-between gap-3">
+      <h2 className="text-sm font-semibold">{agent} 配置（当前会话）</h2>
+      <Button type="button" size="sm" variant="ghost" onClick={() => dialog.current?.close()}>关闭</Button>
+    </div>
+    <MemberWorkspaceConfig sessionId={sessionId} agent={agent} />
+    <MemberToolsPanel sessionId={sessionId} agent={agent} />
+  </dialog>;
 }

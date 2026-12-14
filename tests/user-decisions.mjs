@@ -5,13 +5,14 @@ import {execFileSync} from 'node:child_process';
 import {Store} from '../src/infrastructure/store.mjs';
 import {Application} from '../src/application/api.mjs';
 import {payload, row, taskInput} from './coordination.mjs';
-import {reply, settingsFor} from './accept.mjs';
+import {reply, seedPermission, settingsFor} from './accept.mjs';
 import {recoveryCli} from './recovery.mjs';
 
 export async function userDecisionTests(stage, test, settings, directory, root) {
   if (!['all', 'P6', 'P7'].includes(stage)) return;
   const filename = path.join(directory, 'user-decisions.sqlite');
   const store = new Store(filename);
+  seedPermission(store);
   const app = new Application(store, settings, {transport: reply('实际新交付')});
   const request = (method, route, body) => app.dispatch(method, `/api/${route}`, body);
   const setup = async () => {
@@ -177,6 +178,9 @@ async function scopeDependencyTests(test, directory, root) {
     const folder = fs.mkdtempSync(path.join(directory, 'scope-deps-'));
     const settings = settingsFor(folder);
     fs.writeFileSync(path.join(folder, 'config.json'), JSON.stringify({active: 'fixture', profiles: {fixture: settings}}));
+    const seed = new Store(path.join(folder, 'recovery.sqlite'));
+    seedPermission(seed);
+    seed.close();
     const transcript = [];
     const api = async (method, route, body, expected) => {
       const result = await recoveryCli(root, folder, method, route, body, expected);
@@ -224,6 +228,7 @@ async function scopeDependencyTests(test, directory, root) {
           actor: '本机用户R7', item_id: 'I004', action: 'accept', reason: '接受指定版本，仍须交付和独立验收',
           evidence: 'fixture原始材料'});
         const store = new Store(path.join(folder, 'recovery.sqlite'));
+        seedPermission(store);
         try {
           const app = new Application(store, settings, {transport: reply('I004实际交付')});
           assert.equal((await app.dispatch('POST', `/api/tasks/${source.id}/run`, {item_id: 'I004'})).session.status, 'ended');

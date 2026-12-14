@@ -6,7 +6,7 @@ import {Store} from '../src/infrastructure/store.mjs';
 import {Application} from '../src/application/api.mjs';
 import {runProcess, ToolPool, objectSchema} from '../src/infrastructure/tools.mjs';
 import {handle} from '../src/interfaces/http/server.mjs';
-import {reply, settingsFor, skipped} from './accept.mjs';
+import {reply, seedPermission, settingsFor, skipped} from './accept.mjs';
 import {schemaCall, checkedWire} from './provider.mjs';
 import {payload, row, taskInput} from './coordination.mjs';
 
@@ -44,6 +44,7 @@ export async function boundaryWorker(root) {
   const input = JSON.parse(fs.readFileSync(filename, 'utf8'));
   const directory = path.dirname(filename);
   const store = new Store(path.join(directory, 'claims.sqlite'));
+  seedPermission(store);
   try {
     if (input.mode === 'lock') {
       store.transaction(() => {
@@ -109,6 +110,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
       if (process.platform === 'win32') throw skipped('Windows 不支持 POSIX 进程组停止（runProcess 仅 POSIX）');
       const database = path.join(directory, 'exec-runtime.sqlite');
       const store = new Store(database);
+      seedPermission(store);
       try {
         const app = new Application(store, settings);
         const runtime = app.runtime;
@@ -180,6 +182,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
       for (const mode of ['error', 'cancelled']) {
         const database = path.join(directory, `control-unknown-${mode}.sqlite`);
         const store = new Store(database);
+        seedPermission(store);
         try {
           const app = new Application(store, settings);
           const session = app.runtime.session({...settings, tools: ['fixture.unknown']});
@@ -246,6 +249,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
   if (['P3', 'P6', 'all'].includes(stage)) {
     await test('P3/P6 原生team非法schema及协议错误可反馈限次修复、不耗有效握手轮', async () => {
       const store = new Store(path.join(directory, 'repair.sqlite'));
+      seedPermission(store);
       const app = new Application(store, {...settings, tools: ['team.open', 'team.reply', 'team.read']});
       try {
         const task = await app.dispatch('POST', '/api/tasks', taskInput({}));
@@ -303,6 +307,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
     await test('P3/P6 无修复普通final不掩盖、连续错误限次、权限错误不可恢复', async () => {
       for (const mode of ['final', 'limit', 'permission', 'fatal', 'unknown', 'impostor']) {
         const store = new Store(path.join(directory, `repair-${mode}.sqlite`));
+        seedPermission(store);
         try {
           const app = new Application(store, {...settings, tools: ['team.open', 'team.reply', 'team.read']});
           const task = app.tasks.create(taskInput({}));
@@ -340,6 +345,7 @@ export async function boundaryTests(stage, test, settings, directory, root) {
       for (const mode of ['same-task', 'same-resource']) {
         const folder = fs.mkdtempSync(path.join(directory, mode === 'same-task' ? 'identical-' : 'overlap-'));
         const store = new Store(path.join(folder, 'claims.sqlite'));
+        seedPermission(store);
         const app = new Application(store, settings);
         const first = await app.dispatch('POST', '/api/tasks', taskInput({resources: ['same/file']}));
         const second = mode === 'same-task' ? first : await app.dispatch('POST', '/api/tasks',

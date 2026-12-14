@@ -17,7 +17,7 @@ function queryNumber(query, name, fallback) {
 }
 
 export class Application {
-  constructor(store, settings, {transport, maxConcurrency = 2, profiles, activeProfile, defaultProfile,
+  constructor(store, settings, {transport, maxConcurrency = 3, profiles, activeProfile, defaultProfile,
     participants = [], settingsForAgent, kernel} = {}) {
     this.store = store;
     this.profiles = Object.fromEntries(Object.entries(profiles || {default: settings})

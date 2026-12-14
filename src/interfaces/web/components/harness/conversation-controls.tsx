@@ -2,7 +2,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
-import { toast } from "sonner";
+import {ConversationManager} from "./conversation-manager";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -19,7 +19,7 @@ function workspaceProblem(raw: string) {
   const value = raw.trim();
   // 留空表示「不额外绑定工作区」，由后端用默认工作区（现役后端不接受该字段）。
   if (!value) return "";
-  if (!value.startsWith("/")) return "须为以 / 开头的本机绝对路径";
+  if (!value.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(value)) return "须为本机绝对路径";
   if (value.includes("\u0000")) return "路径含非法字符";
   return "";
 }
@@ -32,8 +32,9 @@ function defaultWorkspace(catalog: ConversationCatalog | null, current: Conversa
   return "";
 }
 
-export function ConversationControls({ catalog, current, onSelect, onCreated, libraryVersions = [] }: {
+export function ConversationControls({ catalog, current, onSelect, onCreated, onChanged, libraryVersions = [] }: {
   catalog: ConversationCatalog | null;
+  onChanged: (catalog: ConversationCatalog) => void;
   current: Conversation;
   onSelect: (session: Conversation) => void;
   onCreated: (session: Conversation) => void;
@@ -44,6 +45,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
   const [title, setTitle] = useState("");
   const [agents, setAgents] = useState<string[]>([]);
   const [workspace, setWorkspace] = useState("");
+  const [permissionMode, setPermissionMode] = useState("read-only");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const workspaceIssue = workspaceProblem(workspace);
@@ -64,13 +66,8 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
     setPending(true);
     setError("");
     try {
-      const {session, workspaceApplied} = await conversations.create(title.trim(), agents, workspace.trim());
+      const {session} = await conversations.create(title.trim(), agents, workspace.trim(), permissionMode);
       dialog.current?.close();
-      if (!workspaceApplied) {
-        toast.warning("后端尚未支持会话工作区", {
-          description: "已按旧接口创建会话，本次未绑定工作区；升级后端后可重新新建。",
-        });
-      }
       onCreated(session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -81,6 +78,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
 
   return (
     <div className="flex min-w-0 items-center gap-1">
+      <ConversationManager catalog={catalog} onChanged={onChanged} onSelect={onSelect} />
       <select
         aria-label="切换会话"
         value={current.id}
@@ -124,12 +122,20 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, li
                 onChange={(event) => setWorkspace(event.target.value)} />
             </label>
             <p id="create-conversation-workspace-hint" className="text-[11px] text-muted-foreground">
-              会在该目录下创建 .teamharness/ 结构（config.toml 与 workspace-prompts/）。
+              留空使用服务端预设工作区。不支持的工作区绑定将拒绝创建，不会忽略设置。
             </p>
             {workspaceIssue && (
               <p role="alert" className="text-[11px] text-rose-300">工作区：{workspaceIssue}</p>
             )}
           </div>
+          <label className="block text-xs">会话权限
+            <select aria-label="新会话权限" value={permissionMode} onChange={event => setPermissionMode(event.target.value)}
+              className="ml-2 border border-border bg-background p-1">
+              <option value="read-only">只读</option>
+              <option value="workspace-write">工作区可写（仅路径限制，非沙箱）</option>
+              <option value="full-access">完全访问（仅已授权工具，谨慎选择）</option>
+            </select>
+          </label>
           <fieldset className="space-y-1.5">
             <legend className="mb-1.5 text-xs">Agent（来自 Agents 管理库，至少一名）</legend>
             {catalog?.presets.map((preset) => (

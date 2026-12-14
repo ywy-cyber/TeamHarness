@@ -21,13 +21,24 @@
         "version": { "type": "integer", "minimum": 1 }
       }
     },
+    "tool": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "description", "required"],
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "required": { "type": "boolean" }
+      }
+    },
     "tools": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["tools", "available_tools", "core_tools"],
+      "required": ["tools", "available_tools", "core_tools", "required_tools", "tool_catalog"],
       "properties": {
         "tools": { "type": "array", "items": { "type": "string" } },
         "available_tools": { "type": "array", "items": { "type": "string" } },
+        "required_tools": { "type": "array", "items": { "type": "string" } },
+        "tool_catalog": { "type": "array", "items": { "$ref": "#/$defs/tool" } },
         "core_tools": { "type": "array", "items": { "type": "string" } },
         "unsupported_tools": { "type": "array", "items": { "type": "string" } },
         "restricted_tools": { "type": "array", "items": { "type": "string" } },

@@ -148,6 +148,9 @@ export interface HarnessProfileView {
   base_url?: string;
   credential_ref?: string;
   key_present?: boolean;
+  /** 模型绑定的默认思考强度；成员会话配置未覆盖时使用。 */
+  reasoning_effort?: string;
+  reasoning_options?: string[];
 }
 export interface HarnessProfileDraft {
   name: string;
@@ -155,14 +158,19 @@ export interface HarnessProfileDraft {
   base_url: string;
   model: string;
   network: boolean;
+  reasoning_effort?: string;
   /** 只在需要更新时传；留空表示沿用已保存的凭据。 */
   key?: string;
 }
+export type ToolEntry = import("./contracts.generated").MemberTool;
 export interface HarnessConfig {
+  tool_catalog: ToolEntry[];
   config_file: string | null;
   revision?: string;
   system_prompt: {prompt: string; source: string; version: number; editable: boolean};
   profiles: HarnessProfileView[];
+  /** 可注册工具全集；旧服务没有该字段。 */
+  available_tools?: string[];
   active: string | null;
 }
 export function harnessApi() {
@@ -194,6 +202,7 @@ export interface ConversationConfigFile {
 export interface ConversationConfig {
   session?: string;
   source?: string;
+  personal_prompt_text?: Record<string, string>;
   agents?: string[];
   roster?: string[];
   consistent?: boolean;
@@ -205,13 +214,22 @@ export interface ConversationConfig {
   workspace?: string | null;
 }
 export interface MemberTools {
+  revision?: number;
+  personal_prompt?: string;
+  personal_prompt_inherited?: boolean;
+  reasoning_effort?: string;
+  reasoning_options?: string[];
+  model_reasoning_effort?: string;
   tools: string[];
   available_tools: string[];
   core_tools: string[];
+  required_tools?: string[];
+  tool_catalog?: ToolEntry[];
   unsupported_tools?: string[];
   restricted_tools?: string[];
   availability?: "configured" | "offline";
   writable?: boolean;
+  writable_message?: string | null;
 }
 
 export interface ConversationCatalog {
@@ -230,6 +248,10 @@ export interface ConversationCreateResult {
 }
 
 export interface HarnessState {
+  permission?: {valid: boolean; mode: string};
+  concurrency?: number;
+  /** 每成员上下文占用估算（tokens/window/percent）；旧服务没有该字段。 */
+  context_usage?: Record<string, {tokens: number; window: number; percent: number}>;
   can_run: boolean;
   participants: string[];
   tasks: Task[];
@@ -241,7 +263,7 @@ export interface HarnessState {
   /** 后端返回 [agent, context] 二元组，不是纯字符串数组。 */
   queued: Array<[string, unknown]>;
   /** 会话级运行状态与待核对派发（旧服务可能不返回）。 */
-  run_status?: "ready" | "offline" | "missing_credential";
+  run_status?: "ready" | "offline" | "missing_credential" | "invalid_config";
   reviews?: unknown[];
   dispatch_needs_check?: unknown[];
 }
@@ -336,6 +358,9 @@ function isMemberTools(value: unknown): value is MemberTools {
     "core_tools" in value && stringList(value.core_tools) &&
     (!("writable" in value) || typeof value.writable === "boolean") &&
     (!("availability" in value) || value.availability === "configured" || value.availability === "offline") &&
+    (!("required_tools" in value) || stringList(value.required_tools)) &&
+    (!("tool_catalog" in value) || (Array.isArray(value.tool_catalog) && value.tool_catalog.every(entry =>
+      entry && typeof entry.name === "string" && typeof entry.description === "string" && typeof entry.required === "boolean"))) &&
     (!("unsupported_tools" in value) || stringList(value.unsupported_tools)) &&
     (!("restricted_tools" in value) || stringList(value.restricted_tools));
 }
@@ -455,34 +480,17 @@ export const agentLibrary = {
     {method: "POST", body: JSON.stringify(draft)}, isAgentVersion, invalidLibrary, invalidLibrary),
 };
 
-/** 旧服务只认 `{title, agents}`，多带 `workspace` 会 400 拒绝。 */
-function workspaceUnsupported(reason: unknown) {
-  return reason instanceof HarnessRequestError && reason.status === 400 &&
-    reason.code === "conversation" && /接受|工作区|workspace|unsupported/i.test(reason.message);
-}
-
 export const conversations = {
   list: () => request<ConversationCatalog>("v2/conversations"),
-  /**
-   * 新契约带 `workspace`（绝对路径）建会话。后端尚未改造时按旧契约重试一次并标记
-   * `workspaceApplied: false`，由调用方提示，不让新建流程整个失败。
-   */
-  create: async (title: string, agents: string[], workspace?: string): Promise<ConversationCreateResult> => {
-    const path = "v2/conversations";
-    if (!workspace) {
-      return {session: await request<Conversation>(path, {method: "POST", body: JSON.stringify({title, agents})}),
-        workspaceApplied: false};
-    }
-    try {
-      const session = await request<Conversation>(path,
-        {method: "POST", body: JSON.stringify({title, agents, workspace})});
-      return {session, workspaceApplied: true};
-    } catch (reason) {
-      if (!workspaceUnsupported(reason)) throw reason;
-      const session = await request<Conversation>(path,
-        {method: "POST", body: JSON.stringify({title, agents})});
-      return {session, workspaceApplied: false};
-    }
+  rename: (id: string, title: string) => request<Conversation>(`v2/conversations/${encodeURIComponent(id)}`,
+    {method: "PATCH", body: JSON.stringify({title})}),
+  remove: (id: string) => request<{id: string; archived: boolean}>(`v2/conversations/${encodeURIComponent(id)}`,
+    {method: "DELETE"}),
+  /** 不重试删减配置；服务必须明确接受全部提交字段。 */
+  create: async (title: string, agents: string[], workspace?: string, permission_mode = "read-only"): Promise<ConversationCreateResult> => {
+    const session = await request<Conversation>("v2/conversations", {method: "POST",
+      body: JSON.stringify({title, agents, permission_mode, ...(workspace ? {workspace} : {})})});
+    return {session, workspaceApplied: Boolean(workspace)};
   },
 };
 
@@ -506,6 +514,8 @@ export function conversationApi(sessionId: string) {
     permission: (signal: AbortSignal) => permission({signal, cache: "no-store"}),
     /** 新旧契约共用的切档入口；旧服务只接受 read-only。 */
     setMode: (mode: string) => permission({method: "PATCH", body: JSON.stringify({mode})}),
+    /** 会话级并发上限；旧服务没有该字段，调用方需按缺失降级。 */
+    setConcurrency: (concurrency: number) => permission({method: "PATCH", body: JSON.stringify({concurrency})}),
     memberRole: (agent: string, signal: AbortSignal) => role(agent, {signal, cache: "no-store"}),
     /** 只读会话配置投影；旧服务没有该端点（404），调用方必须按缺失降级。 */
     config: (signal: AbortSignal) => request<ConversationConfig>(`${prefix}/config`,
@@ -517,6 +527,8 @@ export function conversationApi(sessionId: string) {
     updateMemberTools: (agent: string, tools: string[], signal: AbortSignal) => request<MemberTools>(
       memberTools(agent), {method: "PATCH", body: JSON.stringify({tools}), signal},
       isWritableMemberTools, "成员工具保存回执无效", "成员工具保存回执无效"),
+    updateMemberWorkspace: (agent: string, patch: {personal_prompt?: string | null; reasoning_effort?: string | null; revision?: number}) =>
+      request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify(patch)}),
     updateMemberRole: (agent: string, patch: MemberRolePatch) =>
       role(agent, {method: "PATCH", body: JSON.stringify(patch)}),
     /** 该成员在当前会话下的聊天记录（它视角的共享流 + 最近一轮过程）。 */
@@ -582,6 +594,10 @@ export interface DeniedTool {
  */
 export interface SessionPermission {
   mode: string;
+  valid?: boolean;
+  /** 会话级并发上限；旧服务没有该字段。 */
+  concurrency?: number;
+  concurrency_range?: [number, number];
   available_modes: string[] | PermissionModeOption[];
   default_mode?: string;
   granted_tools?: string[];

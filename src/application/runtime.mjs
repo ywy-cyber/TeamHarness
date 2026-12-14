@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {piAgentKernel, orderChannelResults} from './agent.mjs';
 import {ContextHistory, contextProjection} from './context-history.mjs';
 import {toolDispatch} from '../infrastructure/tools.mjs';
+import {requirePermissionMode} from '../infrastructure/permission-policy.mjs';
 import {isNativeTeamTool, itemAuthorized} from '../domain/team.mjs';
 import {isLedgerTool} from './ledger-tools.mjs';
 import {Tasks} from '../domain/tasks.mjs';
@@ -15,7 +16,6 @@ export {loadInstructions} from '../infrastructure/project-instructions.mjs';
 
 const unknownStopMessage = '工具副作用未知（unknown）；未确认停止，必须先核对，不会自动重放';
 export const CONVERSATION_PERMISSION_KEY = 'conversation-permission';
-const workspaceMutationTools = new Set(['write', 'edit', 'exec', 'bash']);
 
 function executionAlive(value) {
   if (!['running', 'pause_requested', 'cancel_requested'].includes(value.status) || !value.execution_pid) return false;
@@ -30,10 +30,6 @@ export class Runtime {
     this.trace = new Trace(store);
     this.generation = new RunGeneration(sqliteRunGeneration(store));
     this.kernel = kernel;
-  }
-  permissionTools(tools) {
-    return this.store.get(CONVERSATION_PERMISSION_KEY) === undefined ? tools :
-      tools.filter(name => !workspaceMutationTools.has(name));
   }
   session(settings) {
     const value = {id: randomUUID(), settings, messages: [], status: 'idle', events: [],
@@ -166,7 +162,9 @@ export class Runtime {
     ensure(typeof prompt === 'string' && prompt.trim(), 'prompt', 'prompt不能为空');
     ensure(Array.isArray(preloaded) && preloaded.every(message => message && message.role === 'user'),
       'context', '预装消息须为用户消息');
-    const settings = config({...value.settings, tools: this.permissionTools(value.settings.tools)});
+    const permissionMode = requirePermissionMode(this.store.get(CONVERSATION_PERMISSION_KEY));
+    // 工具清单由成员配置决定；会话权限只在调用时执行，不改变已装载的工具。
+    const settings = config({...value.settings, permission_mode: permissionMode});
     this.trace.initialize();
     let run;
     let failure;
@@ -186,8 +184,11 @@ export class Runtime {
     const controller = new AbortController();
     this.active.set(id, controller);
     try {
+      const requireMode = () => ensure(this.store.get(CONVERSATION_PERMISSION_KEY) === permissionMode,
+        'permission', '会话权限已改变，旧运行禁止继续请求或执行工具');
       const {tools} = toolDispatch(settings, extraTools, {signal: controller.signal, beforeInvoke: () => {
         this.generation.requireCurrent(generation);
+        requireMode();
         requireTeamPermission?.();
       }});
       const offered = new Set(tools.map(tool => tool.name));
@@ -208,6 +209,7 @@ export class Runtime {
           (isNativeTeamTool(tool) || isLedgerTool(tool))).map(tool => tool.name),
         beforeRequest: () => {
           this.generation.requireCurrent(generation);
+          requireMode();
           requireTeamPermission?.();
           const current = this.get(id);
           ensure(current.status === 'running', 'control_stop', '暂停或取消已到安全点');

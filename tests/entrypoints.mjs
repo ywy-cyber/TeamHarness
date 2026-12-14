@@ -13,6 +13,7 @@ export async function entrypointTests(stage, test, settings, directory, root) {
   if (!['P1', 'P4', 'P5', 'P6', 'P7', 'P8', 'all'].includes(stage)) return;
   const filename = path.join(directory, 'entrypoints.sqlite');
   const store = new Store(filename);
+  store.put('conversation-permission', 'full-access');
   try {
     if (['P1', 'P7', 'all'].includes(stage)) {
       await test('P1/P4/P7 合成秘密在CLI/API成功错误、模型工具消息及新持久记录中脱敏', async () => {
@@ -79,6 +80,7 @@ export async function entrypointTests(stage, test, settings, directory, root) {
     if (['P4', 'P8', 'all'].includes(stage)) {
       await test('P4/P5/P8 执行过的任务禁止换目标复用旧会话，元数据可改且历史保留', async () => {
         const local = new Store(path.join(directory, 'unchanged-task.sqlite'));
+        local.put('conversation-permission', 'full-access');
         try {
           const app = new Application(local, settings, {transport: reply('original result')});
           const task = await app.dispatch('POST', '/api/tasks', taskInput({goal: '原始目标'}));
@@ -120,6 +122,7 @@ export async function entrypointTests(stage, test, settings, directory, root) {
     if (['P5', 'P8', 'all'].includes(stage)) {
       await test('P5/P8 资源路径别名归一去重，根资源与全部子路径互斥', async () => {
         const local = new Store(path.join(directory, 'resource-alias.sqlite'));
+        local.put('conversation-permission', 'full-access');
         try {
           let finish;
           const app = new Application(local, settings, {transport: () => new Promise(resolve => { finish = resolve; })});
@@ -170,8 +173,9 @@ export async function entrypointTests(stage, test, settings, directory, root) {
           {actor: 'A', peer: 'B', prompt: 'bad', allowed_tools: ['write']}), /扩大/);
         const before = store.list('session:').length;
         const controller = new AbortController();
-        app.runtime.active.set('fixture-active-1', controller);
-        app.runtime.active.set('fixture-active-2', controller);
+        for (let index = 0; index < app.maxConcurrency; index++) {
+          app.runtime.active.set(`fixture-active-${index}`, controller);
+        }
         await assert.rejects(app.dispatch('POST', `/api/tasks/${task.id}/discuss`,
           {actor: 'B', peer: 'A', prompt: 'over capacity'}), /并发/);
         assert.equal(store.list('session:').length, before);

@@ -6,6 +6,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {config, loadConfig} from '../src/infrastructure/config.mjs';
 import {assistant, complete, wireRequest} from '../src/infrastructure/provider.mjs';
 import {runAgent} from '../src/application/agent.mjs';
+import {basicTools} from '../src/infrastructure/tools.mjs';
 import {piCompaction} from '../src/infrastructure/pi.mjs';
 import {compactEntries} from '../src/infrastructure/compaction.mjs';
 import {callReply, reply} from './accept.mjs';
@@ -46,6 +47,49 @@ const choice = (finishReason, message) => ({ok: true,
 const toolCall = (id, name, args) => ({id, type: 'function', function: {name, arguments: args}});
 
 export async function providerTests(stage, test, settings) {
+  if (['P1', 'all'].includes(stage)) await test('思考档位按明确模型能力映射请求，不支持值不得静默忽略', () => {
+    const model = {...settings, base_url: 'https://api.deepseek.com/v1', model: 'deepseek-flash'};
+    const context = {messages: []};
+    for (const effort of ['low', 'medium', 'high', 'max']) {
+      const request = wireRequest({...model, reasoning_effort: effort}, context);
+      assert.equal(request.reasoning_effort, effort);
+      assert.deepEqual(request.thinking, {type: 'enabled'});
+    }
+    assert.deepEqual(wireRequest({...model, reasoning_effort: 'off'}, context).thinking, {type: 'disabled'});
+    assert.equal(wireRequest(model, context).thinking, undefined);
+    const unified = wireRequest({...model, base_url: 'https://example.com/v1', model: 'any-model', reasoning_effort: 'medium'}, context);
+    assert.equal(unified.reasoning_effort, 'medium');
+    assert.deepEqual(unified.thinking, {type: 'enabled'});
+  });
+  if (['P1', 'all'].includes(stage)) await test('read目录或缺失路径可说明边界，越界仍必须停止', async () => {
+    let turn = 0;
+    const result = await runAgent({...settings, tools: ['read']}, '读取目录后如实说明', {
+      tools: basicTools({...settings, tools: ['read']}).agentTools(),
+      transport: async () => ++turn === 1 ? callReply('read', {path: '.'}, 'directory-probe') : reply('read只能读取普通文件，不能统计目录占用')(),
+    });
+    assert.equal(result.status, 'ended');
+    assert.equal(turn, 2);
+    const denied = result.messages.find(message => message.role === 'toolResult' && message.toolCallId === 'directory-probe');
+    assert.equal(denied.details.error.code, 'not_file');
+    assert.equal(denied.details.advisory, true);
+    turn = 0;
+    const missing = await runAgent({...settings, tools: ['read']}, '读取不存在的路径后换正路', {
+      tools: basicTools({...settings, tools: ['read']}).agentTools(),
+      transport: async () => ++turn === 1 ? callReply('read', {path: 'no-such-file.txt'}, 'missing-probe') : reply('该文件不存在，需要用户提供真实路径')(),
+    });
+    assert.equal(missing.status, 'ended');
+    assert.equal(turn, 2);
+    const absent = missing.messages.find(message => message.role === 'toolResult' && message.toolCallId === 'missing-probe');
+    assert.equal(absent.details.error.code, 'ENOENT');
+    assert.equal(absent.details.advisory, true);
+    turn = 0;
+    const outside = await runAgent({...settings, tools: ['read']}, '越界必须停止', {
+      tools: basicTools({...settings, tools: ['read']}).agentTools(),
+      transport: async () => { turn++; return callReply('read', {path: '../outside-forbidden'}, 'outside-probe'); },
+    });
+    assert.equal(outside.status, 'error');
+    assert.equal(turn, 1);
+  });
   if (['P1', 'all'].includes(stage)) await test('跨工具回合共享一次恢复额度，第二次截断不得重新压缩或重复工具', async () => {
     const configured = config({...settings, max_output: 100, compaction: {
       enabled: true, contextWindow: 12000, reserveTokens: 4000, keepRecentTokens: 1000}});

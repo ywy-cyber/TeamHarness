@@ -88,6 +88,7 @@ export async function routingTests(stage, test, settings, directory, root) {
       const context = teams.chatContext(team.id, 'A', 0);
       assert.equal(context.messages.length, 1);
       let sent;
+      store.put('conversation-permission', 'full-access');
       const runtime = new Runtime(store);
       const session = runtime.session(settings);
       const result = await runtime.prompt(session.id, '继续执行', {transport: async (url, request) => {

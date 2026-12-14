@@ -74,7 +74,19 @@ export class ContextHistory {
     const checkpoint = entries.findLast(entry => entry.type === 'compaction');
     const summary = messages.findIndex(message => message.role === 'compactionSummary');
     if (summary >= 0 && checkpoint?.teamSnapshot) messages.splice(summary + 1, 0, checkpoint.teamSnapshot);
-    return pi.convertToLlm(messages);
+    // 失败尝试本身保留审计，但不能发送无正文/无工具的空assistant协议消息。
+    const converted = pi.convertToLlm(messages).filter(message => !(message.role === 'assistant' &&
+      ['error', 'aborted'].includes(message.stopReason) && Array.isArray(message.content) &&
+      message.content.every(block => (block.type === 'text' && !block.text?.trim()) ||
+        (block.type === 'thinking' && !block.thinking?.trim()))));
+    if (!checkpoint) return converted;
+    // 检查点前采集的供应商usage描述的是旧上下文，不能用于新投影预算。
+    // 只修改投影副本，原始审计保留真实用量。
+    const checkpointIndex = entries.findLastIndex(entry => entry.type === 'compaction');
+    const stale = new Set(entries.slice(0, checkpointIndex).filter(entry => entry.type === 'message')
+      .map(entry => entry.message));
+    return converted.map(message => message.role === 'assistant' && stale.has(message)
+      ? {...message, usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0}} : message);
   }
 
   async compact(settings, {beforeCommit = () => {}, snapshot, ...options} = {}) {
