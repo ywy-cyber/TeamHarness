@@ -16,6 +16,7 @@ export function initializeDatabase(database) {
     try {
       new Ledger(store, {teamId: 'default'});
       new SqliteDispatch(store);
+      store.put('conversation-permission', 'read-only');
       store.database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
     } finally { store.close(); }
     if (['-wal', '-shm'].some(suffix => fs.existsSync(file + suffix))) throw new Error('SQLite 初始化未关闭日志');
