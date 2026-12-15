@@ -1,5 +1,20 @@
 # 开发记录
 
+## 2026-12-15 · 同步上游 fcaff23 到本机并补两处缺陷
+
+主人要求从 GitHub 同步最新版。走 Clash 代理 `127.0.0.1:7890` 拉取 `origin/main` `f5a8330 → fcaff23`（"迁移到 Rust serving 并清理 Node 重复业务线"）。本地原有两提交（Ledger `store` 壳、`/api/v2/harness` 路由、`state.permission`/`concurrency`）已被上游 `harness.rs`、`web_reads.rs`、`context.mjs` 覆盖，`git reset --hard origin/main` 对齐，备份分支 `backup-pre-sync-20261215` 留存旧提交。
+
+同步后修两处：
+
+1. **macOS 构建失败**：`team-runtime-host/src/workspace_read.rs` 用 `File::as_fd()` 但只导入 `BorrowedFd`，缺 `AsFd` trait，`error[E0599]`。上游 `#[cfg(unix)]` 分支在 Windows 上不编译，所以对方构建没暴露。补 `use std::os::fd::{AsFd, BorrowedFd};` 后可编译。
+2. **权限无法修复为缺省档**：`permission::restrict` 用 `mode(db)` 判"没变化"，而 `mode()` 在未记录时回落到 `workspace-write`，于是把"未设置"会话修复成 `workspace-write` 被判为无变化、不落库，页面永远停在"会话配置无效"（前端按 `permission.valid !== true` 整页阻断，修复按钮形同虚设）。改为按库里**显式记录**判断：未记录或有效执行档未变时只补写 `conversation-permission`，不推进 `control:run-generation`、不打断在途；真正换档仍走原事务。
+
+切流：停旧 PID 34492 → `sqlite3 .backup` 备份主库与两个会话库到 `tmp/prod-backup-2026-12-15T15-20-27/`（integrity ok）→ checkpoint 并清 `-wal/-shm`、把两个陈旧 `.building-*` 侧文件挪到 `tmp/stale-sidecars-20261215/`（后删）→ 三个二进制换入 `tmp/r6-release/bin/`（旧版留 `.prev-20261215`）→ 起新 PID 72891。数据路径仍为 `backend/data/harness.sqlite`（上游 `scripts/rust-service.mjs` 默认的 `var/data` 在本机不存在，未改动）。
+
+验收：`/`、`/settings/`、`/api/v2/harness`、`/api/v2/conversations` 均 200；三个会话加载齐（default/check/test2）；`default`、`test2` 原本无显式档位（新版按 Node 现役语义返回 `valid:false`），用 `PATCH .../permission {"mode":"workspace-write"}` 修复后 `valid:true`、代次不变；Chrome 实测页面不再阻断、历史与输入框正常，发消息收到 Qianyin 回复、`running/queued/needs_check=0`。`check` 会话原本就是 `read-only`，未动。
+
+未做：push（主人此前要求先不推）；上游新增的 `scripts/rust-service.mjs` 起停口径未替换本机现役启动方式；`configs/teamharness.json` 仍不存在，沿用 `tmp/r6-release/teamharness.r6.json`。
+
 ## 2026-12-15 · 正式 8765 切换 release 构建
 
 `team-runtime-host`、`r5-sealed-api`、`sqlite-manual-dispatch` 完成 `cargo build --release --offline --locked`；隔离 release 服务实测 state 正常、真实模型回复 `release ok`、context 200、`/new_task` 返回 `T-0001`。停正式 debug 服务（PID 14876），备份 `tmp/prod-backup-2026-12-15T06-41-35-867Z/`、checkpoint 全部库并清侧文件；`scripts/rust-service.mjs` 默认目标改为 `release` 并启动正式服务。当前正式 PID 19664、宿主 PID 7148，进程路径均为 `target/release`；`/`、`/settings/`、`/api/v2/harness`、会话列表、默认会话 `/state` 均 200（permission=full-access/valid=true/concurrency=3/agents=3）。未提交/推送。

@@ -64,7 +64,22 @@ pub fn restrict(db: &Database, team: &str, expected: i64, at: i64, patch: &Value
     let target = policy::parse_patch(patch).map_err(|_| invalid_error())?;
     gate.admits(target).map_err(|code| format!("permission: full-access 需要操作员显式启用（{code}）"))?;
     db.immediate(|| {
-        if mode(db)? == target {
+        // 用「库里显式记录的档位」判断是否真的没变：未记录时 mode() 会回落到缺省档，
+        // 那样把它修复成缺省档会被误判为无变化，会话永远停留在「权限无效」。
+        let stored = db.text(c"SELECT coalesce((SELECT value FROM records WHERE key='conversation-permission'),'')", &[])?;
+        let existing = if stored.is_empty() { None } else { policy::Mode::parse(&stored) };
+        if existing == Some(target) {
+            return Ok(None);
+        }
+        let current = gate.effective(existing.unwrap_or(policy::DEFAULT_MODE));
+        if current == gate.effective(target) {
+            // 实际执行档没有变化（典型是未设置时补写缺省档）：只落显式记录，
+            // 不推进代次、不打断在途，避免无意义的运行中断。
+            db.run(c"INSERT INTO records(key,value) VALUES('conversation-permission',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value", &[Text(&target.encode())])?;
+            if db.integer(c"SELECT changes()", &[])? != Some(1) {
+                return Err("conversation permission write affected zero rows".into());
+            }
             return Ok(None);
         }
         if db.integer(GENERATION, &[])?.unwrap_or(0) != expected {
