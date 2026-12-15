@@ -74,6 +74,7 @@ pub fn read(db: &Database, runtime: Option<(u32, bool)>) -> Reply {
         LEFT JOIN ledger_agent_wait w ON w.team_id=r.team_id AND w.agent=r.agent
         WHERE r.team_id='{team}' AND r.active=1 ORDER BY r.agent"))?;
     Ok(json!({"participants":participants,"can_run":ready,"run_status":status,"running":running,
+        "goals":read_json(db, "SELECT json_remove(value,'$.generation','$.dispatch','$.reports') FROM records WHERE key GLOB 'goal:G-*' ORDER BY key DESC")?,
         "queued":queued,"dispatch_needs_check":needs_check,"tasks":tasks,"events":events,"stream":stream,
         "messages":messages,"reviews":reviews,"agents":agents}))
 }

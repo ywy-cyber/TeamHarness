@@ -50,7 +50,7 @@ Pi 依赖目录由 `PI_MODULES_ROOT` 指定，本机为 `var/pi/node_modules/@ea
 - 模型链路：隔离副本上已用真实 DeepSeek 模型跑通用户聊天、工具调用与最终回复；
 - 成员聊天记录：`GET /api/v2/conversations/:id/agents/:agent/transcript`（共享流最近 200 条可见消息 + 最近一轮运行过程 + 游标），隔离实测返回 200（默认会话 A：76 条会话记录、20 条 last_run）；
 - 并发上限：`conversation-concurrency`（缺省 3、范围 1–8）、权限接口读取/修改、状态投影与宿主 `recover` 按上限排队；隔离实测 GET/PATCH/state 与非法值拒绝；多成员真实运行队列已做 concurrency=1（A/B/C 全部回复、needs_check=0）；
-- 成员屏蔽/恢复：`PATCH /agents/:agent/reception {blocked}`、`agent-reception:<agent>` 记录、游标推进/不补投、丢弃 pending/claimed 派发、屏蔽时取消该成员活动 worker、流与检索事件、`state.agents[].blocked`，以及 recovery/chat/命令/点对点入队的屏蔽过滤；隔离实测 block/unblock/state 与屏蔽后聊天 `queued=0`（运行中成员即时取消的真实模型路径尚未实测）；
+- 成员暂停活动/恢复：`PATCH /agents/:agent/reception {blocked}`、`agent-reception:<agent>` 记录、游标推进/不补投、丢弃 pending/claimed 派发、屏蔽时取消该成员活动 worker、流与检索事件、`state.agents[].blocked`，以及 recovery/chat/命令/点对点入队的屏蔽过滤；隔离实测 block/unblock/state 与屏蔽后聊天 `queued=0`（运行中成员即时取消的真实模型路径尚未实测）；
 - 配置校验：`serve-operations` 的 Pi 配置校验改为纯 Rust（profile 字段/URL/凭据/工具/压缩/预设/工作区/active-ready 校验），不再启动 Node `check_config` 子进程；隔离启动与 `run_status=ready` 实测通过；
 - 成员上下文与压缩：Rust 路由 `GET /agents/:agent/context`、`POST /agents/:agent/compact` 通过受控 `context-worker.mjs`（Pi 投影/摘要边界）执行；隔离实测 context 返回 200（messages=8、tools=14），空会话 compact=`not_needed`，默认会话 A 真实压缩 `compacted`（tokensBefore=7697），并写入 `context_compacted` 流事件；上下文历史/检查点底层实现按兼容边界保留 Node/Pi worker，不做重复 Rust 重写；
 - 凭据热刷新：Rust 配置校验在环境变量缺席时回退读取 `teamharness.credentials.json`；宿主每次启动新 Pi worker / context worker / preflight 都注入当前凭据文件变量。实测父进程不设 `DEEPSEEK_API_KEY`、仅凭据文件提供密钥时，真实聊天回复 `credential ok`，真实压缩仍成功 `compacted`；已启动运行中的 worker 仍持有启动时环境；
@@ -64,7 +64,7 @@ Pi 依赖目录由 `PI_MODULES_ROOT` 指定，本机为 `var/pi/node_modules/@ea
 
 1. 已启动运行中的 Pi worker 仍持有启动时环境变量；新 worker/helper 已按当前凭据文件注入（已实测）。
 2. Pi worker 仍依赖 Node 业务模块（包括 `provider-settings.mjs` 对 `infrastructure/config.mjs` 的使用等）。
-3. 真实浏览器其余交互全流程、全量 Node/Rust 回归及更多并发边界（运行中屏蔽、加减并发等）验收尚未完成；状态/权限额外字段需继续逐项回归。
+3. 真实浏览器其余交互全流程、全量 Node/Rust 回归及更多并发边界（运行中暂停活动、加减并发等）验收尚未完成；状态/权限额外字段需继续逐项回归。
 
 ## 四、切流前置与执行记录（2026-12-15 已执行）
 

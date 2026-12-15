@@ -185,7 +185,7 @@ export function ledgerTools(ledger, {actor, participants = null, sessions = null
         ensure(args.action === 'request', 'arguments', 'satisfy_item只支持request');
         if (participants) ensure(participants.includes(args.reviewer), 'targets',
           `核查者不是队伍成员: ${args.reviewer}`);
-        ensure(!ledger.isAgentBlocked(args.reviewer), 'agent_blocked', `Agent ${args.reviewer} 已被屏蔽，不能接收核查邀请`);
+        ensure(!ledger.isAgentBlocked(args.reviewer), 'agent_blocked', `Agent ${args.reviewer} 已暂停活动，不能接收核查邀请`);
         const result = ledger.requestReview(args.event_id, {requester: actor,
           reviewer: args.reviewer, evidence: args.evidence});
         notify([args.reviewer], {taskId: result.event.task_id, eventId: result.event.id});

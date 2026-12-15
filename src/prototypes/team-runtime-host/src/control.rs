@@ -28,7 +28,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             | "patch_conversation_config" | "migrate_conversation_config" | "stop"
             | "audit_log" | "workspace_prompt_versions" | "workspace_prompt_version"
             | "rollback_workspace_prompt") => true,
-        Some("chat" | "manual_run" | "new_task" | "satisfy_task" | "event" | "add_agent" | "remove_agent"
+        Some("goal" | "chat" | "manual_run" | "new_task" | "satisfy_task" | "event" | "add_agent" | "remove_agent"
             | "list_agent" | "help") => host.operations_pi.is_some(),
         _ => false,
     }
@@ -37,6 +37,11 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
     } else {
         match parsed["op"].as_str() {
             Some("manual_run") => host.kickoff(&parsed["body"]),
+            Some("goal") => {
+                let receipt = crate::goals::admit(host, parsed["text"].as_str().unwrap_or_default());
+                refresh = receipt.as_ref().is_ok_and(|r| r["changed"] == true);
+                receipt
+            }
             Some("chat") => match parsed["text"].as_str() {
                 Some(text) => match crate::members::reconcile(host) {
                     Ok(_) => {

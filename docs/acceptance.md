@@ -1,5 +1,17 @@
 # 实施验收摘要
 
+## 2026-12-15 · 工具失败语义与宿主并发
+
+- 复现：Qianyin 的 `du -sh` 家目录占满 5 秒执行上限，宿主串行阻塞导致 Fuhua 每轮提示词请求超时，被记成 `tool_permission`，成员状态变 `error`。
+- 修复后：`exec` 启动即挂槽位，主循环轮询收尾；提示词超时为 30 秒且码为 `tool_timeout`；命令超时、执行失败、权限拒绝作为工具结果回传，成员可在同一轮换办法；仅在本轮结束后回 `idle`。Pi 注入传输回归验证了下一次模型请求；结果不明时不继续，`error` 只留给结局不可判定、需重启的情况。
+- 离线回归：team-runtime-host 41/41、r5-sealed-api 19/19、Node 5/5、TypeScript 通过。真实并发（两个成员同时跑慢命令）待部署后验收。
+
+## 2026-12-15 · Skills / Goal 离线回归
+
+- macOS：导出 `TMPDIR="$(realpath "$TMPDIR")"` 避免已有路径断言的 `/var` 与 `/private/var` 差异。各 crate 执行 `cargo test --offline --locked -- --test-threads=1`：agent-library-schema 11、team-runtime-host 41、r5-sealed-api 19，通过。含目录链接、成员授权收窄、多行事务回滚、接力共识、暂停恢复、阻塞和上限。
+- `node --test tests/{chat-exec,chat-skills,v9-goal-web}.test.mjs`：5 项通过，含前端模拟回执、任务号补全和 React 任务卡片离线渲染。Web TypeScript 与相关文件 ESLint 通过。
+- 未重启正式服务，未做浏览器和真实模型端到端验收。进度写入会话库，不保证异常退出时自动恢复未核对派发。
+
 ## Rust 候选：权限三档、提示词分层、写工具与切流准备（2026-12-10）
 
 口径：新功能只写进 Rust 候选，现役 Node 冻结作旧契约参照；验收按 R0–R6 阶段门统一判，存量目标只抽查。阶段门条文见 `docs/rust-cutover-gates.md`，基线见 `docs/rust-baseline.md`。

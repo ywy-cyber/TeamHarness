@@ -44,12 +44,12 @@ pub fn patch(host: &mut Host<'_>, parsed: &Value) -> Result<Value, String> {
             &[Text(&format!("team-broadcast-seen:{agent}")), Text(&chat.to_string())])?;
         db.run(c"UPDATE records SET value=json_set(value,'$.status','interrupted',
                 '$.hardStop',json('true'),'$.error',CASE WHEN coalesce(json_extract(value,'$.error'),'')=''
-                    THEN '用户暂时屏蔽' ELSE json_extract(value,'$.error')||char(10)||'用户暂时屏蔽' END)
+                    THEN '用户暂停活动' ELSE json_extract(value,'$.error')||char(10)||'用户暂停活动' END)
             WHERE substr(key,1,8)='session:' AND json_extract(value,'$.actor')=?
               AND json_extract(value,'$.status') IN ('running','pause_requested','cancel_requested')",
             &[Text(agent)])?;
         let summary = format!("Agent {agent} {}，不补投此前消息",
-            if blocked { "已被屏蔽，不接收消息" } else { "已恢复接收消息" });
+            if blocked { "已暂停活动，不接收消息" } else { "已恢复活动，接收消息" });
         let indexed = format!("agent_reception_changed\n{agent}\n{summary}");
         let payload = json!({"agent": agent, "blocked": blocked}).to_string();
         db.run(c"INSERT INTO stream(team_id,kind,ref_id,source,summary,index_text,payload,at)

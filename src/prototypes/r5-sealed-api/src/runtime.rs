@@ -223,6 +223,7 @@ impl Host {
                             reply["result"]["dispatch"].as_i64().is_some_and(|value| value > 0) &&
                             reply["result"]["generation"].as_i64().is_some_and(|value| value >= 0))),
                     "chat" => reply["result"]["event"] == "chat_accepted",
+                    "goal" => reply["result"]["kind"] == "goal" && reply["result"]["goals"].is_array(),
                     "new_task" => reply["result"]["kind"] == "new_task",
                     "satisfy_task" => reply["result"]["kind"] == "satisfy_task",
                     "event" => reply["result"]["kind"] == "event",
@@ -460,6 +461,15 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
                     _ if message.starts_with("用法：") || message.starts_with("任务标题") => ("command", message),
                     _ => ("runtime_rejected", message),
                 },
+                other => other,
+            });
+        }
+        if name.eq_ignore_ascii_case("/goal") {
+            if request_id.is_some() || fields.get("run").is_some_and(|run| run != &json!(true)) {
+                return Err(("command", "/goal 不接受 request_id 或禁用运行".into()));
+            }
+            return host.control("goal", json!({"text":text})).map_err(|error| match error {
+                ("runtime_rejected", message) if message.starts_with("Goal:") => ("command", message),
                 other => other,
             });
         }

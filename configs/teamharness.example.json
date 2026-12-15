@@ -5,11 +5,7 @@
   },
   "profiles": {
     "baizhi-deepseek-flash": {
-      "provider_id": "baizhi",
-      "base_url": "https://ai-api-gateway.app.baizhi.cloud/api/openai/",
-      "api": "openai-chat-completions",
       "model": "deepseek-flash",
-      "credential_ref": "env:BAIZHI_API_KEY",
       "system_prompt": "你是工程协作 Agent。",
       "workspace": ".",
       "timeout_ms": 120000,
@@ -17,7 +13,6 @@
       "max_turns": 12,
       "max_context_chars": 60000,
       "retries": 0,
-      "network": true,
       "tools": [
         "team_task",
         "team_event",
@@ -30,8 +25,20 @@
         "view",
         "broadcast_to_team",
         "read"
-      ]
+      ],
+      "provider": "baizhi",
+      "context_window": 32768,
+      "reasoning_effort": "default"
     }
   },
-  "agent_presets_note": "名单以 Agent 库为准；这里只保留一条样例预设供新建会话兜底。"
+  "agent_presets_note": "名单以 Agent 库为准；这里只保留一条样例预设供新建会话兜底。",
+  "providers": {
+    "baizhi": {
+      "provider_id": "baizhi",
+      "base_url": "https://ai-api-gateway.app.baizhi.cloud/api/openai/",
+      "api": "openai-chat-completions",
+      "credential_ref": "env:BAIZHI_API_KEY",
+      "network": true
+    }
+  }
 }

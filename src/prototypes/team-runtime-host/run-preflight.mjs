@@ -3,8 +3,8 @@ import {basename, dirname, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {ledgerTools} from '../../application/ledger-tools.mjs';
 import {Runtime} from '../../application/runtime.mjs';
-import {config, loadProfiles, redactValue, runStatus} from '../../infrastructure/config.mjs';
-import {providerConfigEnv} from './provider-settings.mjs';
+import {config, redactValue, runStatus} from '../../infrastructure/config.mjs';
+import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
 
 const fixtureSettings = workspace => config({provider_id: 'fixture', base_url: 'https://example.invalid/v1',
   api: 'openai-chat-completions', model: 'fixture-model', credential_ref: 'env:HARNESS_TEST_MISSING_KEY',
@@ -27,17 +27,6 @@ function identity(file) {
   return `${stat.dev}:${stat.ino}`;
 }
 
-// `roleModelSettings` 的候选实现：新格式记录自带 model，旧记录仍从 profiles[profile] 解析。
-function roleModelSettings(base, role, profiles) {
-  if (!base || !role) return base;
-  const settings = role.model && typeof role.model === 'object' && !Array.isArray(role.model)
-    ? role.model : profiles[role.profile];
-  if (!settings) throw new Error('provider_config');
-  const {name, model, api, provider_id, base_url, credential_ref, network} = settings;
-  return {...base, model: name ?? model ?? base.model, api, provider_id, base_url, credential_ref,
-    network: base.network && network};
-}
-
 function withSettings(callback) {
   if (operationScope !== undefined && !filename) throw new Error('provider_config');
   if (!filename) return callback(() => fixtureSettings(process.cwd()));
@@ -51,7 +40,6 @@ function withSettings(callback) {
     if (file !== expected || identity(file) !== operation.identity || identity(catalogFile) !== operation.rootIdentity ||
         realpathSync(filename) !== filename) throw new Error('provider_config');
   }
-  const {profiles, active, presets} = loadProfiles(filename);
   const local = open(file);
   let catalog;
   try {
@@ -69,19 +57,10 @@ function withSettings(callback) {
       const prior = library.get(record.id);
       if (!prior || record.version > prior.version) library.set(record.id, record);
     }
-    const legacy = Object.keys(presets).length === 0;
-    const fallback = get('active-profile') || active;
-    return callback(member => {
-      // 会话层不再读取 `agent-role`：成员配置取 Agent 库里该 id 的最新版本（版本属于 harness 层）。
-      const role = library.get(member);
-      const inPreset = Object.hasOwn(presets, member) || (legacy && ['A', 'B', 'C'].includes(member));
-      if (!inPreset && !library.has(member) && !role) throw Object.assign(new Error('unknown_member'), {code: 'unknown_member'});
-      const preset = Object.hasOwn(presets, member) ? presets[member] : undefined;
-      const roleProfile = role?.profile && Object.hasOwn(profiles, role.profile) ? role.profile : undefined;
-      const profile = preset ?? roleProfile ?? fallback;
-      const base = Object.hasOwn(profiles, profile) ? profiles[profile] : undefined;
-      return roleModelSettings(base, role, profiles);
-    });
+    return callback(member => candidateProvider(filename, {
+      agent: member, saved, activeProfile: get('active-profile'), role: library.get(member),
+      libraryIds: [...library.keys()],
+    }));
   } finally {
     if (catalog && catalog !== local) catalog.close();
     local.close();

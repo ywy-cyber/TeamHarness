@@ -2,7 +2,7 @@ use crate::{GENERATION, Host, audit, full_access, now, permission, sqlite::Value
     workspace_prompt};
 use serde_json::{Value, json};
 use std::{
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use teamharness_permission_policy as policy;
@@ -14,19 +14,77 @@ mod handoff;
 #[path = "ledger_tools.rs"]
 mod ledger_tools;
 
-pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Value, observed: i64)
-    -> Result<Value, String> {
+/// 已启动但尚未收尾的 `exec`：宿主把它挂在主循环上轮询，等待期间仍能服务其他成员。
+pub struct PendingExec {
+    pub dispatch: i64,
+    pub actor: String,
+    target: String,
+    pub child: Child,
+    pub deadline: Instant,
+    #[cfg(unix)]
+    output: [Vec<u8>; 2],
+    #[cfg(unix)]
+    output_error: Option<&'static str>,
+}
+
+impl PendingExec {
+    pub fn ready(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Err(error) = self.drain() {
+            self.output_error = Some(error);
+            return true;
+        }
+        self.child.try_wait().map(|status| status.is_some()).unwrap_or(true)
+            || Instant::now() >= self.deadline
+    }
+
+    #[cfg(unix)]
+    fn drain(&mut self) -> Result<(), &'static str> {
+        use std::io::{Read, ErrorKind};
+        let mut buf = [0; 4096];
+        let streams: [Option<&mut dyn Read>; 2] = [
+            self.child.stdout.as_mut().map(|pipe| pipe as &mut dyn Read),
+            self.child.stderr.as_mut().map(|pipe| pipe as &mut dyn Read),
+        ];
+        let mut total = self.output.iter().map(Vec::len).sum::<usize>();
+        for (stream, output) in streams.into_iter().zip(&mut self.output) {
+            let Some(stream) = stream else { continue };
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        total += size;
+                        if total > 20_000 { return Err("output_limit"); }
+                        output.extend_from_slice(&buf[..size]);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => return Err("exec_failed"),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub enum Outcome {
+    Done(Value),
+    Pending(PendingExec),
+}
+
+/// `defer` 为真时 `exec` 只做授权与启动，由调用方轮询收尾，避免一条慢命令卡住整个宿主。
+pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Value, observed: i64,
+    defer: bool) -> Result<Outcome, String> {
     if !host.children.contains_key(&dispatch) || observed < 0 ||
         !(1..=128).contains(&call_id.len()) ||
         !call_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)) {
         return Err("tool_permission".into());
     }
     if matches!(name, "satisfy_item" | "review_item") {
-        return crate::control::worker_review(host, dispatch, name, args);
+        return crate::control::worker_review(host, dispatch, name, args).map(Outcome::Done);
     }
     if name == "read" {
         let actor = claimed_actor(host, dispatch)?;
-        return read_tool(host, dispatch, &actor, args);
+        return read_tool(host, dispatch, &actor, args).map(Outcome::Done);
     }
     // 写工具（含提示词改写与自我反省）在 claim 失效时也要留一条 denied 审计。
     if matches!(name, "write" | "edit" | "exec" | workspace_prompt::UPDATE_TOOL | workspace_prompt::SELF_REVIEW_TOOL) {
@@ -39,12 +97,15 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
                 return Err(error);
             }
         };
+        if name == "exec" && defer {
+            return exec_begin(host, dispatch, &actor, args).map(Outcome::Pending);
+        }
         return match name {
             "write" => write_tool(host, dispatch, &actor, args),
             "edit" => edit_tool(host, dispatch, &actor, args),
             "exec" => exec_tool(host, dispatch, &actor, args),
             _ => prompt_tool(host, dispatch, &actor, name, args),
-        };
+        }.map(Outcome::Done);
     }
     host.db.immediate(|| {
         let db = &host.db;
@@ -58,7 +119,7 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
             "team_event" | "team_task" => ledger_tools::run(host, &actor, name, args),
             _ => Err("tool_permission".into()),
         }
-    })
+    }).map(Outcome::Done)
 }
 
 fn claimed_actor(host: &Host<'_>, dispatch: i64) -> Result<String, String> {
@@ -141,42 +202,102 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
 /// `exec`：档位 + 白名单 + 禁解释器；`full-access` 不再查白名单但仍是"非交互"执行
 /// （stdin 恒为 /dev/null、不开 pty、5 秒超时、输出 20KB 上限）。
 fn exec_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Value, String> {
-    let args = args.as_object().ok_or("arguments")?;
-    if args.len() != 2 { return Err("arguments".into()); }
-    let command = args.get("command").and_then(Value::as_str).ok_or("arguments")?;
-    let argv: Vec<String> = args.get("args").and_then(Value::as_array).ok_or("arguments")?
-        .iter().map(|value| value.as_str().map(str::to_owned).ok_or("arguments".into()))
-        .collect::<Result<_, String>>()?;
-    let target = exec_target(command, &argv);
-    let outcome = (|| {
+    let mut pending = exec_begin(host, dispatch, actor, args)?;
+    while !pending.ready() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    exec_finish(host, pending)
+}
+
+fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<PendingExec, String> {
+    let target = exec_target_of(args)?;
+    let started = (|| {
+        let (command, argv) = exec_arguments(args)?;
         authorize_tool(host, dispatch, actor, "exec")?;
         let mode = permission::effective(host)?;
-        policy::exec_allowed(mode, command, &argv, &policy::exec_allowlist_for(mode))?;
+        policy::exec_allowed(mode, &command, &argv, &policy::exec_allowlist_for(mode))?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
-        let mut child = Command::new(command).args(&argv).current_dir(root.path())
+        let mut child = Command::new(&command).args(&argv).current_dir(root.path())
             .env_clear().env("PATH", "/usr/bin:/bin").stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|_| "exec_failed".to_owned())?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if child.try_wait().map_err(|_| "exec_failed")?.is_some() { break; }
-            std::thread::sleep(Duration::from_millis(10));
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let output = child.stdout.as_ref().unwrap().as_raw_fd();
+            let error = child.stderr.as_ref().unwrap().as_raw_fd();
+            if [output, error].into_iter().any(|fd| unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("exec_failed".to_owned());
+            }
         }
-        if child.try_wait().map_err(|_| "exec_failed")?.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("tool_timeout".into());
-        }
-        let output = child.wait_with_output().map_err(|_| "exec_failed".to_owned())?;
-        if output.stdout.len() + output.stderr.len() > 20_000 { return Err("output_limit".into()); }
-        if !output.status.success() { return Err("exec_failed".into()); }
-        authorize_tool(host, dispatch, actor, "exec")?;
-        Ok(json!({"stdout":String::from_utf8_lossy(&output.stdout).to_string(),
-            "stderr":String::from_utf8_lossy(&output.stderr).to_string(),
-            "exit":output.status.code().unwrap_or(-1), "stopped":true,
-            "bytes":output.stdout.len() + output.stderr.len()}))
+        Ok(child)
     })();
-    audited(host, actor, "exec", &target, outcome)
+    match started {
+        Ok(child) => Ok(PendingExec {dispatch, actor: actor.to_owned(), target,
+            child, deadline: Instant::now() + Duration::from_secs(5),
+            #[cfg(unix)] output: Default::default(), #[cfg(unix)] output_error: None}),
+        Err(error) => audited(host, actor, "exec", &target, Err(error)).map(|_| unreachable!()),
+    }
+}
+
+fn exec_arguments(args: &Value) -> Result<(String, Vec<String>), String> {
+    let args = args.as_object().ok_or("arguments")?;
+    if args.len() != 2 { return Err("arguments".into()); }
+    let command = args.get("command").and_then(Value::as_str).ok_or("arguments")?.to_owned();
+    let argv: Vec<String> = args.get("args").and_then(Value::as_array).ok_or("arguments")?
+        .iter().map(|value| value.as_str().map(str::to_owned).ok_or("arguments".into()))
+        .collect::<Result<_, String>>()?;
+    Ok((command, argv))
+}
+
+fn exec_target_of(args: &Value) -> Result<String, String> {
+    let (command, argv) = exec_arguments(args)?;
+    Ok(exec_target(&command, &argv))
+}
+
+/// 收尾一个已启动的 `exec`：退出即取输出，超过截止时间即杀进程并报 `tool_timeout`。
+pub fn exec_finish(host: &Host<'_>, mut pending: PendingExec) -> Result<Value, String> {
+    let target = pending.target.clone();
+    let actor = pending.actor.clone();
+    #[cfg(unix)]
+    if let Some(code) = pending.output_error {
+        let _ = pending.child.kill();
+        let _ = pending.child.wait();
+        return audited(host, &actor, "exec", &target, Err(code.into()));
+    }
+    let finished = pending.child.try_wait().map_err(|_| "exec_failed".to_owned());
+    let outcome = match finished {
+        Ok(None) => {
+            let _ = pending.child.kill();
+            let _ = pending.child.wait();
+            Err("tool_timeout".to_owned())
+        }
+        Ok(Some(status)) => (|| {
+            authorize_tool(host, pending.dispatch, &actor, "exec")?;
+            #[cfg(unix)]
+            let (stdout, stderr, status) = {
+                pending.drain()?;
+                let [stdout, stderr] = pending.output;
+                (stdout, stderr, status)
+            };
+            #[cfg(not(unix))]
+            let (stdout, stderr, status) = {
+                let _ = status;
+                let output = pending.child.wait_with_output().map_err(|_| "exec_failed".to_owned())?;
+                (output.stdout, output.stderr, output.status)
+            };
+            if stdout.len() + stderr.len() > 20_000 { return Err("output_limit".to_owned()); }
+            if !status.success() { return Err("exec_failed".to_owned()); }
+            Ok(json!({"stdout":String::from_utf8_lossy(&stdout).to_string(),
+                "stderr":String::from_utf8_lossy(&stderr).to_string(),
+                "exit":status.code().unwrap_or(-1), "stopped":true,
+                "bytes":stdout.len() + stderr.len()}))
+        })(),
+        Err(error) => Err(error),
+    };
+    audited(host, &actor, "exec", &target, outcome)
 }
 
 /// 提示词工具：`update_workspace_prompt` / `self_review` 与 write 同档位，归属与大小校验

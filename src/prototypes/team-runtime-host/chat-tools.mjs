@@ -36,6 +36,8 @@ const execPaths = new Map(['/bin/pwd', '/bin/echo', '/usr/bin/true', '/usr/bin/f
 const execUsage = 'command 填可执行文件绝对路径，不拼接参数；args 为字符串数组，无参数传 []。示例：{"command":"/bin/pwd","args":[]}';
 const execPolicy = `workspace-write 仅允许 ${[...execPaths.values()].join('、')}，仅 echo 可带参数。`;
 function execError(code) {
+  if (code === 'tool_timeout') return '命令已超时。可能已产生部分效果；先核对结果，不要原样重跑。可以缩小范围或换用其他办法。';
+  if (code === 'exec_failed') return '命令未能启动或以非零状态退出。先检查原因及可能产生的部分效果，再决定下一步。';
   if (code === 'arguments') return `${execUsage} 路径最多 1024 字节，参数最多 64 个、合计 2000 字节，不能含 NUL。`;
   if (code === 'tool_permission' || code === 'exec_denied') return `命令或参数被执行策略拒绝。${execPolicy}`;
 }
@@ -120,13 +122,15 @@ export function chatTools({actor, settings, memberSettings, grantedTools, view, 
             ['prompt_target_missing', 'tool_permission', 'path', 'output_limit', 'arguments', 'not_text'].includes(code);
           // 发言/交还控制权的校验失败同样在副作用之前：模型可以修正后重试，也可以直接说明收尾。
           const communicationError = ['broadcast_to_team', 'handoff'].includes(tool.name);
-          const advisory = (readError || promptError || communicationError) && ADVISORY_CODES.has(code);
+          const advisory = ((readError || promptError || communicationError) && ADVISORY_CODES.has(code)) ||
+            (tool.name === 'exec' && ['tool_timeout', 'exec_failed'].includes(code));
+          const unknown = ['audit', 'tool_failed', 'control_stop', 'unknown'].includes(code);
           const statusWrite = args.status !== undefined && ['create', 'update', 'edit'].includes(args.action);
           return {content: [{type: 'text', text: required
             ? 'greeting_reply_required: 先调用 broadcast_to_team（audience=user）简短回应用户问候，再停止。'
             : `${code}: ${toolError ?? (ledgerError && statusWrite ? 'status 仅用于列表筛选，状态由结项或核查流程管理' : '工具请求失败')}`}],
-          details: {ok: false, code, recoverable: required || ledgerError || readError || promptError ||
-            toolError !== undefined, advisory}};
+          details: {ok: false, code, unknown, recoverable: !unknown &&
+            (required || ledgerError || advisory || toolError !== undefined), advisory}};
         }
       },
     };

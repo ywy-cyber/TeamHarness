@@ -284,7 +284,7 @@ export class TeamService {
       'config', '仅接受 blocked 布尔值');
       if (this.ledger.isAgentBlocked(agent) !== patch.blocked) {
         this.store.transaction(() => {
-          // 屏蔽及恢复都放弃此前的收件进度，恢复不补投屏蔽期间的消息。
+          // 暂停活动及恢复都放弃此前的收件进度，恢复不补投暂停期间的消息。
           const chat = this.store.database.prepare('SELECT coalesce(max(seq),0) AS seq FROM stream').get().seq;
           const inbox = this.store.database.prepare('SELECT coalesce(max(seq),0) AS seq FROM ledger_message').get().seq;
           this.store.put(`agent-reception:${agent}`, {blocked: patch.blocked});
@@ -293,12 +293,12 @@ export class TeamService {
           this.ledger.putAgentState(agent, {state: 'idle', chat_cursor: chat, inbox_cursor: inbox});
           this.store.put(`team-broadcast-seen:${agent}`, chat);
           this.ledger.writeStream({kind: 'agent_reception_changed', source: 'harness', refId: agent,
-            summary: `Agent ${agent} ${patch.blocked ? '已被屏蔽，不接收消息' : '已恢复接收消息'}，不补投此前消息`,
+            summary: `Agent ${agent} ${patch.blocked ? '已暂停活动，不接收消息' : '已恢复活动，接收消息'}，不补投此前消息`,
             payload: {agent, blocked: patch.blocked}});
         });
         if (patch.blocked) {
-          this.cancelCompaction(agent, '用户暂时屏蔽', 'agent_blocked');
-          this.runtime.hardStopActor(agent, '用户暂时屏蔽');
+          this.cancelCompaction(agent, '用户暂停活动', 'agent_blocked');
+          this.runtime.hardStopActor(agent, '用户暂停活动');
         }
         this.armWaitTimer();
       }
@@ -319,7 +319,7 @@ export class TeamService {
     const available = () => {
       ensure(!this.running.has(agent) && !this.dispatches.hasOutstanding(this.generation.current(), agent),
         'session_busy', 'Agent 正在运行或有待处理派发，不能手动压缩');
-      ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已被屏蔽`);
+      ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已暂停活动`);
     };
     available();
     ensure(!this.compacting.has(agent), 'session_busy', '该 Agent 正在压缩');
@@ -764,7 +764,7 @@ export class TeamService {
   async run(agent, {prompt = null, taskId = null, eventId = null, replyMode} = {}, generation = this.generation.current(),
     dispatchId = null) {
     ensure(this.isMember(agent), 'permission', `不是队伍成员: ${agent}`);
-    ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已被屏蔽`);
+    ensure(!this.ledger.isAgentBlocked(agent), 'agent_blocked', `Agent ${agent} 已暂停活动`);
     const status = this.agentRunStatus(agent);
     ensure(status !== 'invalid_config', 'invalid_config', `Agent ${agent} 存在不支持的成员配置，须先清除文件绑定或恢复模型默认思考程度`);
     ensure(status !== 'missing_credential', 'missing_key', `Agent ${agent} 缺少服务端模型凭据`);

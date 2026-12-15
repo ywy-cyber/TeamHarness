@@ -40,6 +40,12 @@ pub(crate) fn append(db: &Database, fixture: &Path, draft: &Value, approved: Opt
     let config: Value = serde_json::from_slice(&fs::read(path)
         .map_err(|_| "Agent library config unavailable")?)
         .map_err(|_| "Agent library config invalid")?;
+    if let Some(value) = draft.get("skills") {
+        let names = schema::skills::parse(value).map_err(|error| error.render())?;
+        if schema::skills::descriptions(&config, &names).len() != names.len() {
+            return Err("agent_library:技能不存在或 SKILL.md 无效".into());
+        }
+    }
     let profiles = config["profiles"].as_object().ok_or("Agent library config has no profiles")?;
     let active = config["active"].as_str().ok_or("Agent library config has no active profile")?;
     // 新格式自带 model，但仍保留 profile 作为工具策略的基座 lineage；缺省落到 active。

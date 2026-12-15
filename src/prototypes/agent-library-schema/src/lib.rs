@@ -13,6 +13,7 @@
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+pub mod skills;
 
 pub const MAX_ID_CHARS: usize = 64;
 pub const MAX_PROMPT_UTF16: usize = 10_000;
@@ -21,9 +22,9 @@ pub const API: &str = "openai-chat-completions";
 pub const BAIZHI_ENDPOINT: &str = "https://ai-api-gateway.app.baizhi.cloud/api/openai";
 pub const BAIZHI_REFERENCE: &str = "auth_tokens:baizhi_api_key";
 
-const LEGACY_ALLOWED: [&str; 4] = ["id", "profile", "prompt", "tools"];
+const LEGACY_ALLOWED: [&str; 5] = ["id", "profile", "prompt", "tools", "skills"];
 const OPTIONAL_TOOLS: [&str; 4] = ["read", "write", "edit", "exec"];
-const CANONICAL_FIELDS: [&str; 6] = ["id", "version", "personal_prompt", "model", "profile", "tools"];
+const CANONICAL_FIELDS: [&str; 7] = ["id", "version", "personal_prompt", "model", "profile", "tools", "skills"];
 const MODEL_FIELDS: [&str; 6] = ["provider_id", "base_url", "api", "credential_ref", "network", "name"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +194,7 @@ pub struct LegacyDraft {
     pub profile: String,
     pub prompt: String,
     pub tools: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +205,7 @@ pub struct CanonicalDraft {
     pub model: Model,
     pub profile: Option<String>,
     pub tools: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +264,7 @@ fn parse_legacy(fields: &Map<String, Value>) -> Result<Draft, SchemaError> {
         None | Some(Value::Null) => None,
         Some(value) => Some(parse_optional_tools(value)?),
     };
-    Ok(Draft::Legacy(LegacyDraft { id: id.to_owned(), profile, prompt: prompt.to_owned(), tools }))
+    Ok(Draft::Legacy(LegacyDraft { id: id.to_owned(), profile, prompt: prompt.to_owned(), tools, skills: fields.get("skills").map(skills::parse).transpose()? }))
 }
 
 fn parse_optional_tools(value: &Value) -> Result<Vec<String>, SchemaError> {
@@ -310,7 +313,7 @@ fn parse_canonical(fields: &Map<String, Value>) -> Result<Draft, SchemaError> {
         }
     };
     Ok(Draft::Canonical(CanonicalDraft { id, version, personal_prompt: personal_prompt.to_owned(),
-        model, profile, tools }))
+        model, profile, tools, skills: fields.get("skills").map(skills::parse).transpose()? }))
 }
 
 /// 模型对象的显式白名单（`provider_id` / `base_url` / `api` / `credential_ref` / `network`，
@@ -350,6 +353,7 @@ pub fn legacy_record(draft: &LegacyDraft, version: i64) -> Value {
     if let Some(tools) = &draft.tools {
         record["tools"] = json!(tools);
     }
+    if let Some(names) = &draft.skills { record["skills"] = json!(names); }
     record
 }
 
@@ -364,6 +368,7 @@ pub fn canonical_record(draft: &CanonicalDraft, version: i64, profile: &str, cre
     if let Some(tools) = &draft.tools {
         record.insert("tools".into(), json!(tools));
     }
+    if let Some(names) = &draft.skills { record.insert("skills".into(), json!(names)); }
     record.insert("created_at".into(), json!(created_at));
     Value::Object(record)
 }
@@ -405,6 +410,7 @@ pub fn project(record: &Value, profiles: &Value) -> Result<Value, SchemaError> {
     if let Some(tools) = fields.get("tools").filter(|value| !value.is_null()) {
         projected.insert("tools".into(), tools.clone());
     }
+    if let Some(names) = fields.get("skills") { projected.insert("skills".into(), names.clone()); }
     projected.insert("created_at".into(),
         fields.get("created_at").filter(|value| !value.is_null()).cloned().unwrap_or(Value::Null));
     Ok(Value::Object(projected))

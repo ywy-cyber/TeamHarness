@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { agentTheme } from "@/lib/agent-theme";
+import { useContext, useCallback, useEffect, useRef, useState } from "react";
+import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { conversationApi, type TraceEvent } from "@/lib/harness-api";
 import { Button } from "@/components/ui/button";
 
@@ -18,6 +18,7 @@ const kindLabels: Record<string, string> = {
 };
 
 export function RunTracePanel({ sessionId }: { sessionId: string }) {
+  const colors = useContext(AgentColorsContext);
   const [events, setEvents] = useState<TraceEvent[]>([]);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -85,7 +86,7 @@ export function RunTracePanel({ sessionId }: { sessionId: string }) {
       {error && <p role="alert" className="text-xs text-destructive">读取运行轨迹失败，请刷新重试。</p>}
       {!loading && !error && !visible.length && <p className="text-xs text-muted-foreground">没有运行记录。</p>}
       {Array.from(runs).reverse().map(([runId, entries]) => (
-        <details key={runId} {...agentTheme(entries.at(-1)?.agent_id)} className="rounded border border-border px-2.5 py-2">
+        <details key={runId} {...agentTheme(entries.at(-1)?.agent_id, colors)} className="rounded border border-border px-2.5 py-2">
           <summary className="cursor-pointer break-all text-xs">
             <span className="agent-identity font-semibold">{entries.at(-1)?.agent_id}</span>{" "}
             <span className="text-muted-foreground">{kindLabels[entries.at(-1)?.kind ?? ""] ?? entries.at(-1)?.kind}</span>

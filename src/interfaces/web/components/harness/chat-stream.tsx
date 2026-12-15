@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { ArrowLeftRight, ChevronRight, Hash } from "lucide-react";
 
 import { clock, streamLabel, streamSummary, type HarnessState, type StreamEntry } from "@/lib/harness-api";
 import { cn } from "@/lib/utils";
-import { agentTheme } from "@/lib/agent-theme";
+import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { messageCommand } from "@/lib/message-command";
 import { CommandText } from "./command-text";
 
@@ -48,6 +48,7 @@ function recipients(entry: StreamEntry) {
 }
 
 function MessageRow({ entry }: { entry: StreamEntry }) {
+  const colors = useContext(AgentColorsContext);
   const user = entry.kind === "user";
   const direct = entry.kind === "direct_exchange";
   const conversation = CONVERSATION_KINDS.includes(entry.kind);
@@ -55,7 +56,7 @@ function MessageRow({ entry }: { entry: StreamEntry }) {
 
   const body = entryBody(entry, conversation);
   const command = messageCommand(entry.kind, body);
-  const theme = !user && entry.kind !== "system" ? agentTheme(entry.source) : undefined;
+  const theme = !user && entry.kind !== "system" ? agentTheme(entry.source, colors) : undefined;
   return (
     <article {...theme} data-message-command={command?.tone} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
       conversation && "py-4", theme && "my-1 rounded-sm px-2.5")}>

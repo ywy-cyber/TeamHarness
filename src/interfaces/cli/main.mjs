@@ -18,7 +18,7 @@ export async function main(args) {
       'api --method GET|POST|PATCH|DELETE --path /api/tasks --body JSON [--input JSON_FILE] （仅 HARNESS_RUNTIME_MODE=rust-http）',
       'maintenance remove-baizhi-browser-smoke --db MAIN_DB [--apply] （默认只读预览，应用前停服）',
       'maintenance cutover-audit --db MAIN_DB （只读审计停机并 checkpoint 后的默认库及保存库）',
-      'workspace-role-preview --enable --helper ABSOLUTE_BINARY --scope JSON （仅可信本地父进程；目录 FD 3，stdin 确认，不发模型）'],
+      'init-db --db MAIN_DB （仅创建新库，不覆盖已有库）'],
       defaults: {config: 'configs/teamharness.example.json', database: 'var/data/harness.sqlite'},
       runtime: 'HARNESS_RUNTIME_MODE=rust-http：api 只请求 HARNESS_RUST_HTTP_ORIGIN；Node 本地 server/agent/serve 已删除，不回退 Node',
       network: '示例配置关闭网络；真实请求需单独授权'};
@@ -29,9 +29,10 @@ export async function main(args) {
     if (result.operation === 'cutover-audit' && !result.ready) process.exitCode = 2;
     return result;
   }
-  if (command === 'workspace-role-preview') {
-    const {previewWorkspaceRole} = await import('./workspace-role-operator.mjs');
-    return previewWorkspaceRole(args.slice(1));
+  if (command === 'init-db') {
+    if (args.length !== 3 || args[1] !== '--db' || !args[2]) throw new Error('用法：init-db --db MAIN_DB');
+    const {initializeDatabase} = await import('./init-db.mjs');
+    return initializeDatabase(path.resolve(args[2]));
   }
   if (command === 'api') {
     const mode = process.env.HARNESS_RUNTIME_MODE ?? 'node';

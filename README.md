@@ -1,13 +1,19 @@
 # Agent Team Harness
 
-本机多 Agent 协作 Harness。当前体系为 V1–V9：一个聊天框是唯一用户入口，右侧工作交互流只读展示任务、事项、点对点消息和成员状态；用户用原语建任务、结任务、挂事项、增删 Agent。复用本机 Pi agent-core 1.7.0，不默认联网，不读取真实凭据。
+本机多 Agent 协作 Harness。当前体系为 V1–V9：一个聊天框是唯一用户入口，右侧工作交互流展示任务、事项、点对点消息和成员状态，并可控制任务的 Goal；用户用原语建任务、结任务、挂事项、增删 Agent。复用本机 Pi agent-core 1.7.0，不默认联网，不读取真实凭据。
+
+## Skills 与 Goal
+
+Harness 默认从 `~/.agents/skills` 探测单层技能目录；可在 Harness 设置中配置 `skills_root`。每个 Agent 版本可声明 `skills`，会话成员只能进一步收窄。运行时通过 `skill` 工具按名称按需读取对应 `SKILL.md`，不授予额外工具或文件权限。
+
+Goal 以聊天原语创建：`/goal @agent1 @agent2 --T-0001`，同一行的成员轮流接力完成任务；多行创建多个目标。可选 `--max-rounds=5`（默认 10，范围 1–100）。使用 `/goal pause G-0001`、`/goal resume G-0001`、`/goal cancel G-0001` 和 `/goal list` 管理目标。Goal 完成不替代 `/satisfy_task`。
 
 详细接口见 [docs/API.md](docs/API.md)，验收见 [docs/acceptance.md](docs/acceptance.md)，操作步骤见 [docs/workflow.md](docs/workflow.md)。正式服务使用 `var/data/harness.sqlite` 及其逐会话数据库（可用 `--db` 覆盖）。一次性报告在 `tmp/`。
 
 ## 当前运行态（2026-12-15 Rust 切流）
 
 - 正式 `http://127.0.0.1:8765/` 已切到 Rust `teamharness-r5-sealed-api serve-operations`（`release` 构建）+ `teamharness-team-runtime-host` + 受控 Pi worker；启动参数含 `--enable-full-access`。
-- 起停/状态：`node scripts/rust-service.mjs start|stop|status`；PID 与日志在 `var/run/teamharness-rust.*`。
+- 本机起停/状态统一走 `project-launcher`，工作区指定工程根；服务日志位于 `doc_project_startup/runtime/TeamHarness/`。
 - 正式配置：`configs/teamharness.json`；模型凭据不写入配置，由启动时的本机凭据（`tokens.json` / `teamharness.credentials.json`）注入。
 - 切流前已停服 checkpoint 并清理 SQLite `-wal/-shm/-journal` 侧文件；临时备份与切流证据见 `tmp/`/`docs/`。**Node 重复业务前两批已删除（HTTP server、会话应用层、atomic-file、13 个旧原型/验证文件与 interactive-demo；CLI `serve`/`agent`/本地 `api`/`accept` 已移除）；43 个 worker/Pi 依赖与陈旧的 tests 目录暂留，后续删除逐批确认。**
 - 当前迁移状态、保留边界与剩余差异见 [docs/rust-node-boundary.md](docs/rust-node-boundary.md)。
@@ -23,12 +29,17 @@ pnpm --dir src/interfaces/web install --frozen-lockfile
 pnpm --dir src/interfaces/web build
 node src/interfaces/cli/main.mjs help
 node src/interfaces/cli/main.mjs config --file configs/teamharness.example.json
-node src/interfaces/cli/main.mjs accept --stage all
-node src/interfaces/cli/main.mjs accept --stage V9
-node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.sqlite
+# 仅在数据库不存在时初始化；不会覆盖旧库。
+node src/interfaces/cli/main.mjs init-db --db var/data/harness.sqlite
+HARNESS_RUNTIME_MODE=rust-http HARNESS_RUST_HTTP_ORIGIN=http://127.0.0.1:8765 \
+  node src/interfaces/cli/main.mjs api --path /api/v2/state
 ```
 
-前端地址：`http://127.0.0.1:8765/`。当前正式起停只经 `node scripts/rust-service.mjs start|stop|status`（Rust serving）。历史 Node 启动器（macOS `project-launcher` / `doc_project_startup`）说明已不再适用于当前正式服务。
+前端地址：`http://127.0.0.1:8765/`。本机开发更新后通过统一启动器重启，不维护第二个启停脚本：
+
+```sh
+/usr/bin/python3 ~/Documents/skills/skills/project-launcher/launcher.py --workspace "$PWD" restart TeamHarness
+```
 
 ### 目录迁移状态（历史：Node 入口时期）
 
@@ -60,9 +71,9 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 构建工作台用 `pnpm --dir src/interfaces/web build`，会话专项回归用 `node src/interfaces/cli/main.mjs accept --stage conversations`。
 
-### 会话内暂时屏蔽
+### 会话内暂停活动
 
-右侧「Agent」卡片提供「暂时屏蔽／恢复接收」，替代手动唤醒。屏蔽不删除成员、不改其他会话：中止该成员当前运行，停止接收用户和队友消息，点对点发送／回复及核查邀请会返回 `agent_blocked`。恢复不自动运行，也不补投此前消息；可发送新消息或 `@成员` 继续工作。屏蔽状态随会话持久化。
+右侧「Agent」卡片提供「暂停活动／恢复活动」，替代手动唤醒。暂停活动不删除成员、不改其他会话：中止该成员当前运行，停止接收用户和队友消息，点对点发送／回复及核查邀请会返回 `agent_blocked`。恢复不自动运行，也不补投此前消息；可发送新消息或 `@成员` 继续工作。暂停活动状态随会话持久化。
 
 对应统一接口：`GET /api/v2/conversations/:session/agents/:agent/reception`；`PATCH` 同路径，正文 `{"blocked":true}` 或 `{"blocked":false}`。成员状态投影含 `blocked`。
 
@@ -94,12 +105,12 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 ### 上下文压缩（Pi 1.7.0）
 
-直接复用已安装 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。除 agent-core/pi-ai 外，现在压缩功能同样需要 `PI_MODULES_ROOT` 下的 `pi-coding-agent@1.7.0`。
+直接复用项目依赖中的 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。
 
-**Pi 模块根现在由 Harness 管理页管理**：`GET /api/v2/harness` 的 `pi_root` 给出生效值、来源（`config`/`detected`/`unset`）、自动探测结果与各候选的缺口清单；`PATCH` 收 `{"pi_root":"<路径>"}`（传 `null` 清空，回到自动探测）。探测顺序为 环境变量 `PI_MODULES_ROOT` → 仓库 `var/pi/node_modules/@earendil-works` → npm 全局（`~/.npm-global`、`/usr/local/lib`）→ Windows `%APPDATA%\npm`，每个来源同时查平铺布局与 `pi-coding-agent` 自带 `node_modules` 的嵌套布局。保存后由宿主在每次派发 worker 时注入，**改完不必重启服务**；`rust-service.mjs` 启动时也按「配置值 → 环境变量 → 仓库默认」取根。
+Pi 运行时通过项目根的锁文件固定到 1.7.0。部署前在项目根运行 `npm ci --ignore-scripts`；无需全局安装 Pi 或设置模块根。
 
-- `/compact @Agent [摘要侧重点]` 只排入非主要消息，不唤醒成员，待下次运行时投递。需要立即发起手动压缩时，接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
-- 取消：手动压缩登记独立取消控制器；`/stop`、屏蔽、移除成员和定向 `@` 打断会取消对应摘要请求。取消不替代提交闸门，迟到结果仍须通过代次、配置与历史版本校验。网络实现若忽略取消信号，任务会保留锁直到实际结束，不冒报完成；无法保证供应商服务器立即停止生成或计费。本地 HTTP 断连已测，真实供应商计费未测。此任务生命周期改进参考 [Codex CompactTask](https://github.com/openai/codex/blob/main/codex-rs/core/src/tasks/compact.rs) 的取消令牌设计，不代表整个 Harness 已与 Codex 对齐。
+- `/compact @Agent [摘要侧重点]` 只排入非主要消息，不唤醒成员，待下次运行时投递。需要立即发起手动压缩时，接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未暂停活动时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
+- 取消：手动压缩登记独立取消控制器；`/stop`、暂停活动、移除成员和定向 `@` 打断会取消对应摘要请求。取消不替代提交闸门，迟到结果仍须通过代次、配置与历史版本校验。网络实现若忽略取消信号，任务会保留锁直到实际结束，不冒报完成；无法保证供应商服务器立即停止生成或计费。本地 HTTP 断连已测，真实供应商计费未测。此任务生命周期改进参考 [Codex CompactTask](https://github.com/openai/codex/blob/main/codex-rs/core/src/tasks/compact.rs) 的取消令牌设计，不代表整个 Harness 已与 Codex 对齐。
 - 自动：在供应商 profile 显式配置 `compaction`，例如 `{"enabled":true,"contextWindow":65536,"reserveTokens":16384,"keepRecentTokens":20000}`。窗口必须按实际模型填写；示例不代表模型能力检测结果。未配置时不自动触发。项目覆盖层不可扩大该配置。
 - 预算：团队运行启用自动压缩后，以 token 窗口替代旧 `max_context_chars` 字符闸门；固定规范与个人提示词计入触发及发送前检查。未启用自动压缩或非团队运行仍保留原字符闸门。预留量必须覆盖 `max_output`。
 - 触发：模型请求前按 Pi token 估算及预留阈值检查，工具结果已追加后再切分，不拆工具结果。旧历史生成摘要并保留近期消息；再次压缩合并旧摘要。
@@ -227,7 +238,7 @@ node src/interfaces/cli/main.mjs accept --stage all
 
 ## 依赖与历史
 
-要求 Node ≥22.19（仓库无 engines 强制）。Pi 运行时需另装 `@earendil-works/pi-coding-agent@1.7.0`（会把 pi-agent-core/pi-ai 装成 1.7.0），启动时设 `PI_MODULES_ROOT=<安装目录>/node_modules/@earendil-works`；版本必须精确 1.7.0，否则拒绝启动。Windows 上 symlink/exec 相关验收用例会被标记 skipped，不是通过。
+要求 Node ≥22.19；运行 `npm ci --ignore-scripts` 安装锁定的 Pi 依赖。
 
 ### 目录导航
 

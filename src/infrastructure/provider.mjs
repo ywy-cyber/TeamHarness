@@ -185,6 +185,12 @@ export async function complete(settings, context, signal, transport, {workspaceR
     ensure(JSON.stringify(request.messages).length <= settings.max_context_chars,
       'context_limit', '含工作区角色文件的上下文超过限制');
   }
+  if (settings.context_window !== undefined) {
+    // Approximate token budget; retain the provider's authoritative limit.
+    const bytes = Buffer.byteLength(JSON.stringify([request.messages, request.tools]));
+    ensure(Math.ceil(bytes / 4) + request.max_tokens <= settings.context_window,
+      'context_limit', '请求与预留输出超过模型上下文窗口');
+  }
   const retryOutput = Math.min(request.max_tokens * 2, settings.length_retry_max_output ?? request.max_tokens);
   const endpoint = settings.base_url.replace(/\/$/, '') + '/chat/completions';
   const send = async maxOutput => {

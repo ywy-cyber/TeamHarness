@@ -69,7 +69,7 @@ export interface AgentState {
 // 契约的权威定义在 contracts/*.schema.json，类型由 scripts/generate-contract-types.mjs 生成。
 // 这里只做「读侧兼容视图」：旧记录缺 personal_prompt 时仍能降级显示，但不重新定义字段清单。
 import type {
-  AgentDraft,
+  AgentDraft as AgentDraftContract,
   AgentModel,
   AgentRef,
   AgentVersion as AgentVersionContract,
@@ -77,13 +77,15 @@ import type {
   SessionPreset,
 } from "./contracts.generated";
 
-export type {AgentDraft, AgentRef, Conversation};
+export type {AgentRef, Conversation};
+export type AgentDraft = AgentDraftContract & {skills?: string[]};
 export type {SessionPreset};
 
 /** 契约里的 model 是必填对象；读侧一律按可选处理以兼容旧记录。 */
 export type AgentModelSettings = Partial<AgentModel>;
 /** 旧记录只有 {id,version,profile,prompt}；personal_prompt 允许缺省。 */
 export type AgentVersionView = Omit<AgentVersionContract, "personal_prompt" | "model"> & {
+  skills?: string[];
   personal_prompt?: string;
   prompt?: string;
   model?: AgentModelSettings | null;
@@ -141,6 +143,9 @@ const isAgentContext = (value: unknown): value is AgentContext => {
 
 /** Harness 层配置：system prompt 与模型供应商（凭据只给引用名）。 */
 export interface HarnessProfileView {
+  provider?: string;
+  context_window?: number;
+  max_output?: number;
   name: string;
   provider_id?: string;
   model?: string;
@@ -152,33 +157,13 @@ export interface HarnessProfileView {
   reasoning_effort?: string;
   reasoning_options?: string[];
 }
+export interface HarnessModelDraft {
+  name: string; model: string; context_window: number; max_output: number; reasoning_effort: string;
+}
 export interface HarnessProfileDraft {
-  name: string;
-  provider_id: string;
-  base_url: string;
-  model: string;
-  network: boolean;
-  reasoning_effort?: string;
-  /** 只在需要更新时传；留空表示沿用已保存的凭据。 */
-  key?: string;
+  name: string; provider_id: string; base_url: string; network: boolean; key: string; models: HarnessModelDraft[];
 }
 export type ToolEntry = import("./contracts.generated").MemberTool;
-/** Pi 模块根（PI_MODULES_ROOT）的探测结果；配置值与自动探测值分开给出。 */
-export interface HarnessPiRootCandidate {
-  label: string;
-  path: string;
-  complete: boolean;
-  missing: string[];
-}
-export interface HarnessPiRoot {
-  /** 生效值：配置里保存过就是配置值，否则是自动探测值。 */
-  value: string | null;
-  source: "config" | "detected" | "unset";
-  detected: string | null;
-  valid: boolean;
-  missing: string[];
-  candidates: HarnessPiRootCandidate[];
-}
 export interface HarnessConfig {
   tool_catalog: ToolEntry[];
   config_file: string | null;
@@ -188,7 +173,9 @@ export interface HarnessConfig {
   /** 可注册工具全集；旧服务没有该字段。 */
   available_tools?: string[];
   active: string | null;
-  pi_root?: HarnessPiRoot;
+  agent_colors?: import("./agent-theme").AgentColors;
+  skills?: {root: string | null; configured: boolean; ready: boolean; invalid: string[];
+    items: {name: string; description: string}[]};
 }
 export function harnessApi() {
   return {
@@ -199,9 +186,11 @@ export function harnessApi() {
     saveProfiles: (profiles: HarnessProfileDraft[], revision?: string) => request<HarnessConfig>("v2/harness", {
       method: "PATCH", body: JSON.stringify({profiles,
         ...(revision ? {expected_revision: revision} : {})})}),
-    savePiRoot: (piRoot: string | null, revision?: string) => request<HarnessConfig>("v2/harness", {
-      method: "PATCH", body: JSON.stringify({pi_root: piRoot,
-        ...(revision ? {expected_revision: revision} : {})})}),
+    saveAgentColor: (id: string, hue: number | null, revision: string) => request<HarnessConfig>("v2/harness", {
+      method: "PATCH", body: JSON.stringify({agent_colors: {[id]: hue}, expected_revision: revision}),
+    }),
+    saveSkillsRoot: (root: string | null, revision?: string) => request<HarnessConfig>("v2/harness", {
+      method: "PATCH", body: JSON.stringify({skills_root: root, expected_revision: revision})}),
   };
 }
 
@@ -234,6 +223,9 @@ export interface ConversationConfig {
   workspace?: string | null;
 }
 export interface MemberTools {
+  skills?: string[];
+  available_skills?: string[];
+  skills_inherited?: boolean;
   revision?: number;
   personal_prompt?: string;
   personal_prompt_inherited?: boolean;
@@ -267,7 +259,22 @@ export interface ConversationCreateResult {
   workspaceApplied: boolean;
 }
 
+export interface TaskGoal {
+  id: string;
+  task_id: string;
+  agents: string[];
+  status: "running" | "paused" | "blocked" | "completed" | "cancelled" | "limit";
+  round: number;
+  max_rounds: number;
+  reason?: string | null;
+}
+
+export const goalLabels: Record<TaskGoal["status"], string> = {
+  running: "执行中", paused: "暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消", limit: "达到轮次上限",
+};
+
 export interface HarnessState {
+  goals?: TaskGoal[];
   permission?: {valid: boolean; mode: string};
   concurrency?: number;
   /** 每成员上下文占用估算（tokens/window/percent）；旧服务没有该字段。 */
@@ -308,6 +315,7 @@ export interface SearchResult {
 
 export interface ChatResult {
   kind?: string;
+  goals?: TaskGoal[];
   deferred: boolean;
 }
 
@@ -322,6 +330,9 @@ function chatReceipt(value: unknown, text: string): value is ChatResult {
   const command = /^\/([a-z_]+)(?:\s|$)/i.exec(text.trim())?.[1].toLowerCase();
   if (!command) return !("kind" in value) && "message" in value && hasReceiptId(value.message);
   if (!("kind" in value) || value.kind !== command) return false;
+  if (command === "goal") return "goals" in value && Array.isArray(value.goals) && value.goals.every(goal =>
+    hasReceiptId(goal) && typeof goal.task_id === "string" && stringList(goal.agents) &&
+    Object.hasOwn(goalLabels, goal.status) && Number.isInteger(goal.round) && Number.isInteger(goal.max_rounds));
   return command !== "new_task" || (
     "task" in value && hasReceiptId(value.task) && "message" in value && hasReceiptId(value.message)
   );
@@ -374,6 +385,9 @@ function stringList(value: unknown): value is string[] {
 function isMemberTools(value: unknown): value is MemberTools {
   return !!value && typeof value === "object" &&
     "tools" in value && stringList(value.tools) &&
+    (!('skills' in value) || stringList(value.skills)) &&
+    (!('available_skills' in value) || stringList(value.available_skills)) &&
+    (!('skills_inherited' in value) || typeof value.skills_inherited === 'boolean') &&
     "available_tools" in value && stringList(value.available_tools) &&
     "core_tools" in value && stringList(value.core_tools) &&
     (!("writable" in value) || typeof value.writable === "boolean") &&
@@ -416,6 +430,7 @@ function isAgentVersion(value: unknown): value is AgentVersion {
   if (typeof record.prompt !== "string" && typeof record.personal_prompt !== "string") return false;
   if ("model" in record && record.model !== undefined && record.model !== null &&
       !isAgentModelSettings(record.model)) return false;
+  if ("skills" in record && record.skills !== undefined && !stringList(record.skills)) return false;
   if ("tools" in record && record.tools !== undefined && !stringList(record.tools)) return false;
   return true;
 }
@@ -544,6 +559,9 @@ export function conversationApi(sessionId: string) {
       memberTools(agent), {signal, cache: "no-store"},
       (value) => isMemberTools(value) && (value.writable !== true || isWritableMemberTools(value)),
       "成员工具响应无效", "成员工具响应无效"),
+    updateMemberSkills: (agent: string, skills: string[] | null, revision: number | undefined, signal: AbortSignal) =>
+      request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify({skills, revision}), signal},
+        value => isWritableMemberTools(value) && stringList(value.skills), "成员技能保存回执无效", "成员技能保存回执无效"),
     updateMemberTools: (agent: string, tools: string[], signal: AbortSignal) => request<MemberTools>(
       memberTools(agent), {method: "PATCH", body: JSON.stringify({tools}), signal},
       isWritableMemberTools, "成员工具保存回执无效", "成员工具保存回执无效"),
@@ -627,6 +645,7 @@ export interface SessionPermission {
 }
 
 export const COMMAND_LABELS: Record<string, string> = {
+  goal: "目标指令已处理",
   new_task: "任务已建立",
   satisfy_task: "任务已结项",
   event: "事项已建立",

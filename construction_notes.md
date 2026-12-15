@@ -18,3 +18,4 @@
 16. 团队运行必须显式授予全部 11 个原生工具，缺任一即开跑前失败，不得静默降级为无工具会话。`view` 只返回摘要，正文读取走 `team_task get`/`team_event get`；`satisfy_item`/`review_item` 必须唤醒对方；修改原生工具须同步 V7/V8/V9 回归。
 17. `team_task`/`team_event` 的 `status` 只用于 `list` 过滤，`update` 必须显式拒绝 `status`；状态只能由结项/核查流程改变。工具 schema 暴露的字段必须与实际写入一致，禁止静默忽略。
 18. 本工程正式目录是 `~/Documents/TeamHarness`，不放在 Fuhua 工作区内。启动配置与运行态在工程内 `doc_project_startup/`，launcher 的 workspace 指向工程根；工程名不再强制 `project_` 前缀，配置用可选 `path` 指定真实目录。桌面按钮、配置、测试与文档引用必须与目录名一致；改名后旧按钮须删除，避免无工程按钮残留。
+19. 宿主主循环是单线程：任何工具不得在帧处理里阻塞等待。`exec` 必须启动后挂槽位轮询，退出或超时才回执；超时一律 `tool_timeout`，不得复用时 `tool_permission`。已知失败（工具拒绝、超时、轮次上限）收尾后成员回 `idle`，只有无法判定结局、需人工重启的情况才写 `error`。

@@ -112,10 +112,12 @@ pub fn project_member_tools(_node: &Path, config: &Path, scope: Value, _workspac
     };
     let profile_name = version["profile"].as_str().ok_or_else(|| storage("agent version missing profile"))?;
     let profiles = document["profiles"].as_object().ok_or_else(|| storage("config missing profiles"))?;
-    let profile = profiles.get(profile_name).ok_or_else(|| ("not_found", "Agent 预设不存在".into()))?;
-    let role_network = scope["roleProfile"].as_str()
-        .and_then(|name| profiles.get(name))
-        .is_none_or(|role| role["network"] == json!(true));
+    let raw = profiles.get(profile_name).ok_or_else(|| ("not_found", "Agent 预设不存在".into()))?;
+    let profile = crate::config_validate::resolve_profile(&document, profile_name, raw)?;
+    let role_network = match scope["roleProfile"].as_str().and_then(|name| profiles.get(name).map(|v| (name, v))) {
+        Some((name, raw)) => crate::config_validate::resolve_profile(&document, name, raw)?["network"] == json!(true),
+        None => true,
+    };
     if profile["network"] != json!(true) || !role_network {
         return Ok(offline_member_tools());
     }
@@ -125,6 +127,8 @@ pub fn project_member_tools(_node: &Path, config: &Path, scope: Value, _workspac
         .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
     let tools: Vec<String> = defaults.iter().filter(|tool| member.as_ref()
         .is_none_or(|selected| selected.iter().any(|name| name == *tool))).cloned().collect();
+    let available_skills = teamharness_agent_library::skills::effective(version, &Value::Null);
+    let skills = teamharness_agent_library::skills::effective(version, &scope["memberSettings"]);
     let member_prompt = member_settings.and_then(|value| value.get("personal_prompt")).and_then(Value::as_str);
     let personal_prompt = member_prompt
         .or_else(|| version.get("personal_prompt").and_then(Value::as_str))
@@ -144,6 +148,9 @@ pub fn project_member_tools(_node: &Path, config: &Path, scope: Value, _workspac
         "agent": actor,
         "revision": revision,
         "tools": tools,
+        "available_skills": available_skills,
+        "skills": skills,
+        "skills_inherited": member_settings.is_none_or(|s| s.get("skills").is_none()),
         "available_tools": defaults,
         "core_tools": policy::REQUIRED_TOOLS,
         "required_tools": policy::REQUIRED_TOOLS,
@@ -222,7 +229,7 @@ mod tests {
     fn member_projection_defaults_to_all_optional_tools_and_never_filters_by_mode() {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("teamharness-r5-projection-{}-{nonce}.json", std::process::id()));
-        fs::write(&path, json!({"profiles":{"deepseek":{"network":true,"tools":["read"]}}}).to_string()).unwrap();
+        fs::write(&path, json!({"providers":{"ds":{"network":true}},"profiles":{"deepseek":{"provider":"ds","tools":["read"]}}}).to_string()).unwrap();
         let scope = json!({"actor":"A","saved":true,"permissionMode":"read-only",
             "agentVersion":{"id":"A","version":1,"profile":"deepseek"},"roleProfile":"deepseek"});
         let result = project_member_tools(Path::new(""), &path, scope.clone(), true).unwrap();

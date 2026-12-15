@@ -842,8 +842,8 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert(first.some(message => message.content?.includes('Harness 队友状态快照')));
       assert.equal(second.filter(message => message.content?.includes('Harness 队友状态快照')).length, 1);
       assert(second.slice(first.length).some(message => message.role === 'user' &&
-        message.content?.includes('B 已被屏蔽')));
-      assert.equal(first.some(message => message.content?.includes('B 已被屏蔽')), false);
+        message.content?.includes('B 已暂停活动')));
+      assert.equal(first.some(message => message.content?.includes('B 已暂停活动')), false);
     } finally { await handle.close(); }
   });
 
@@ -865,7 +865,7 @@ export async function conversationTests(stage, test, settings, directory, root) 
       assert.equal(JSON.stringify(first.messages), rendered);
       service.agentReception('B', {blocked: true});
       const blocked = service.ledger.preload('A', {chatCursor: next.chatCursor});
-      assert(blocked.messages.some(message => JSON.stringify(message.content).includes('已被屏蔽')));
+      assert(blocked.messages.some(message => JSON.stringify(message.content).includes('已暂停活动')));
       assert(JSON.stringify(service.teammateSnapshot('A')).includes('blocked'));
     } finally { await handle.close(); }
   });

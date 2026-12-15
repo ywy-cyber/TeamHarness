@@ -12,6 +12,7 @@ mod operations;
 mod manual_run;
 mod members;
 mod new_task;
+mod goals;
 mod permission;
 mod reception;
 mod workspace_read;
@@ -182,6 +183,14 @@ fn emit(message: Value) {
     println!("{message}");
 }
 
+/// 已启动、等待收尾的 `exec`：连同轨迹步骤一起挂起，退出或超时后统一回执。
+struct PendingTool {
+    exec: chat_tools::PendingExec,
+    run: Option<trace::Run>,
+    step: Option<String>,
+    call_id: String,
+}
+
 struct Host<'fixture> {
     fixture: &'fixture Path,
     approved_config: Option<&'fixture Path>,
@@ -201,11 +210,16 @@ struct Host<'fixture> {
     side_effects: BTreeSet<i64>,
     runs: BTreeMap<i64, trace::Run>,
     receipts: BTreeMap<i64, std::thread::JoinHandle<Option<PiReceipt>>>,
+    pending: BTreeMap<i64, PendingTool>,
     worker_tools: mpsc::SyncSender<(i64, i64, Value)>,
 }
 
 impl Drop for Host<'_> {
     fn drop(&mut self) {
+        for tool in self.pending.values_mut() {
+            let _ = tool.exec.child.kill();
+            let _ = tool.exec.child.wait();
+        }
         for child in self.children.values_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -222,6 +236,21 @@ impl Host<'_> {
         &self.session
     }
 
+    fn worker_skills(&self, agent: &str, request: &Value) -> Option<Value> {
+        use teamharness_agent_library::skills;
+        let version = members::latest_library(self, agent).ok()??;
+        let raw = self.db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'null')",
+            &[Text(&format!("agent-settings:{agent}"))]).ok()?;
+        let settings: Value = serde_json::from_str(&raw).ok()?;
+        let config: Value = serde_json::from_slice(&std::fs::read(members::config_path(self)?).ok()?).ok()?;
+        if request.is_null() {
+            let names = skills::effective(&version, &settings);
+            Some(json!(skills::descriptions(&config, &names)))
+        } else {
+            skills::load(&config, &version, &settings, request.as_str()?).map(Value::String)
+        }
+    }
+
     /// 每请求按会话配置重建 workspace 提示词；显式声明读不到就显式失败，不静默当没有。
     fn worker_prompt(&mut self, id: i64, generation: i64, frame: &Value) -> Result<(), String> {
         if self.generation != generation { return Ok(()); }
@@ -232,6 +261,11 @@ impl Host<'_> {
             WHERE team_id=? AND agent=? AND active=1", &[Text(self.team()), Text(&agent)])? == Some(1);
         let reply = if !active {
             json!({"event":"prompt_prefix","call_id":call_id,"ok":false,"error":"tool_permission"})
+        } else if let Some(name) = frame.get("skill") {
+            match self.worker_skills(&agent, name) {
+                Some(value) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"skill":value}),
+                None => json!({"event":"prompt_prefix","call_id":call_id,"ok":false,"error":"tool_permission"}),
+            }
         } else {
             match session_config::workspace_prompt(self, &agent) {
                 Ok(Some(prompt)) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,
@@ -345,14 +379,25 @@ impl Host<'_> {
             Some(run) => Some(trace::tool_started(&self.db, run, name, now())?),
             None => None,
         };
-        let at = now();
-        let (reply, failure) = match chat_tools::run(self, id, name, call_id, &frame["args"], observed) {
-            Ok(result) => (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":result}), None),
+        let outcome = if name == "exec" && self.pending.contains_key(&id) {
+            Err("runtime_busy".into())
+        } else {
+            chat_tools::run(self, id, name, call_id, &frame["args"], observed, true)
+        };
+        let (reply, failure) = match outcome {
+            Ok(chat_tools::Outcome::Done(result)) =>
+                (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":result}), None),
             Err(error) => (json!({"event":"tool_result","call_id":call_id,"ok":false,
                 "error":tool_error_code(&error)}), Some(trace::tool_failure_code(&error))),
+            Ok(chat_tools::Outcome::Pending(exec)) => {
+                // 已启动的命令挂了槽位，主循环每轮轮询；期间仍能服务其他 worker。
+                self.side_effects.insert(id);
+                self.pending.insert(id, PendingTool {exec, run, step, call_id: call_id.to_owned()});
+                return Ok(());
+            }
         };
         if let (Some(run), Some(step)) = (&run, step) {
-            trace::tool_finished(&self.db, run, &step, failure, at)?;
+            trace::tool_finished(&self.db, run, &step, failure, now())?;
         }
         if reply["ok"] == true && side_effect_tool(name) {
             self.side_effects.insert(id);
@@ -366,7 +411,34 @@ impl Host<'_> {
         Ok(())
     }
 
+    /// 主循环轮询已启动的 `exec`；完成后照常回执、审计与刷新，不让慢命令阻塞其他成员。
+    fn poll_pending(&mut self) -> Result<bool, String> {
+        let ready: Vec<i64> = self.pending.iter_mut().filter_map(|(id, tool)| {
+            tool.exec.ready().then_some(*id)
+        }).collect();
+        for id in &ready {
+            let Some(tool) = self.pending.remove(id) else { continue };
+            let name = "exec";
+            let PendingTool {exec, run, step, call_id} = tool;
+            let result = chat_tools::exec_finish(self, exec);
+            let (reply, failure) = match result {
+                Ok(value) => (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":value}), None),
+                Err(error) => (json!({"event":"tool_result","call_id":call_id,"ok":false,
+                    "error":tool_error_code(&error)}), Some(trace::tool_failure_code(&error))),
+            };
+            if let (Some(run), Some(step)) = (&run, step) {
+                trace::tool_finished(&self.db, run, &step, failure, now())?;
+            }
+            if reply["ok"] == true && side_effect_tool(name) { self.side_effects.insert(*id); }
+            if let Some(input) = self.children.get_mut(id).and_then(|child| child.stdin.as_mut()) {
+                let _ = writeln!(input, "{reply}");
+            }
+        }
+        Ok(!ready.is_empty())
+    }
+
     fn recover(&mut self) -> Result<(), String> {
+        goals::tick(&self.db, self.team(), self.generation)?;
         let concurrency = permission::concurrency(&self.db)?;
         let result = self.recovery.recover_with_limit(self.generation, now(), self.owner, alive,
             |_| true, concurrency as usize)?;
@@ -489,6 +561,7 @@ impl Host<'_> {
             if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
                 return Err("control_stop".into());
             }
+            goals::projected(&self.db, self.team(), self.generation, id)?;
             self.db.run(c"UPDATE records SET value=json_set(value,'$.status','ended')
                 WHERE key=(SELECT 'session:' || session_id FROM team_dispatch WHERE id=?
                     AND json_extract(context,'$.replyMode')='manual_run')", &[Integer(id)])?;
@@ -532,9 +605,11 @@ impl Host<'_> {
             if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
                 return Err("control_stop".into());
             }
+            // 已知失败（工具拒绝、超时、轮次上限等）只结束本轮，成员回空闲可继续派活；
+            // 「错误」状态留给无法判定、需要人工重启的情况（见 reap 的未知结局分支）。
             self.db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at)
-                VALUES (?,?,'error',?) ON CONFLICT(team_id,agent) DO UPDATE SET
-                state='error', updated_at=excluded.updated_at",
+                VALUES (?,?,'idle',?) ON CONFLICT(team_id,agent) DO UPDATE SET
+                state='idle', updated_at=excluded.updated_at",
                 &[Text(self.team()), Text(&agent), Integer(at)])?;
             let summary = format!("{agent} 运行失败：{reason}");
             let indexed = format!("system\n{agent}\n{reason}\n{summary}");
@@ -588,6 +663,7 @@ impl Host<'_> {
                 stale.push(id);
             }
         }
+        self.drop_pending(&stale)?;
         let confirmed = self.cancel_workers(&stale)?;
         self.generation = generation;
         if !stale.is_empty() {
@@ -605,6 +681,10 @@ impl Host<'_> {
         }
         for &(id, success) in &exited {
             self.children.remove(&id);
+            if let Some(mut tool) = self.pending.remove(&id) {
+                let _ = tool.exec.child.kill();
+                let _ = tool.exec.child.wait();
+            }
             let reader = self.receipts.remove(&id);
             let projected = reader.map(|reader| reader.join().ok().flatten());
             let success = success && !matches!(projected, Some(None));
@@ -614,7 +694,8 @@ impl Host<'_> {
             };
             // 只有"有宿主可见副作用"的已知失败才收尾；纯尝试失败仍留给人工核对。
             let run = self.runs.get(&id).cloned();
-            let closed = failed.as_ref().is_some_and(|_| self.side_effects.contains(&id));
+            let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
+                && (self.side_effects.contains(&id) || reason == "tool_timeout"));
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");
                 self.finish_failed(id, status, reason, run.as_ref())?;
@@ -678,6 +759,7 @@ impl Host<'_> {
                 &[Integer(generation)])?;
             self.db.run(c"UPDATE team_dispatch SET status='discarded'
                 WHERE generation < ? AND status IN ('pending','claimed')", &[Integer(generation)])?;
+            goals::pause_all(&self.db)?;
             self.db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=?", &[Text(self.team())])?;
             self.db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=?
                 WHERE team_id=? AND state IN ('waiting','running')", &[Integer(now()), Text(self.team())])
@@ -685,6 +767,7 @@ impl Host<'_> {
         self.generation = generation;
         self.deadline = None;
         let cancelled: Vec<_> = self.children.keys().copied().collect();
+        self.drop_pending(&cancelled)?;
         let confirmed = self.cancel_workers(&cancelled)?;
         Ok(json!({"event":"stopped","generation":generation,"cancelled":cancelled,"piConfirmed":confirmed}))
     }
@@ -693,6 +776,17 @@ impl Host<'_> {
         let input = self.children.get_mut(&id).and_then(|child| child.stdin.as_mut())
             .ok_or("no active dispatch")?;
         writeln!(input, "finish").map_err(|error| error.to_string())
+    }
+
+    /// 派发被取消时先杀未收尾的命令：命令可能已产生副作用，取消不代表它是纯尝试。
+    fn drop_pending(&mut self, ids: &[i64]) -> Result<(), String> {
+        for id in ids {
+            if let Some(mut tool) = self.pending.remove(id) {
+                let _ = tool.exec.child.kill();
+                let _ = tool.exec.child.wait();
+            }
+        }
+        Ok(())
     }
 
     fn cancel_workers(&mut self, ids: &[i64]) -> Result<Vec<i64>, String> {
@@ -779,7 +873,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         node: node.as_deref(), recovery, db,
         owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
-        receipts: BTreeMap::new(), worker_tools };
+        receipts: BTreeMap::new(), pending: BTreeMap::new(), worker_tools };
     let (send, receive) = mpsc::sync_channel(32);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -859,14 +953,17 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                     let name = parts.next().filter(|name| !name.is_empty()).ok_or("expected tool name")?;
                     let args: Value = serde_json::from_str(parts.next().unwrap_or("{}"))
                         .map_err(|_| "invalid tool arguments")?;
-                    match chat_tools::run(&host, id, name, "fixture-call", &args, 0) {
-                        Ok(result) => emit(json!({"event":"tool_result","ok":true,"result":result})),
+                    match chat_tools::run(&host, id, name, "fixture-call", &args, 0, false) {
+                        Ok(chat_tools::Outcome::Done(result)) =>
+                            emit(json!({"event":"tool_result","ok":true,"result":result})),
+                        Ok(chat_tools::Outcome::Pending(_)) =>
+                            emit(json!({"event":"tool_result","ok":false,"error":"tool_failed"})),
                         Err(error) => emit(json!({"event":"tool_result","ok":false,"error":tool_error_code(&error)})),
                     }
                 }
                 ("stop", "") => emit(host.stop()?),
                 ("refresh", "") => host.refresh()?,
-                ("quit", "") if host.children.is_empty() => break,
+                ("quit", "") if host.children.is_empty() && host.pending.is_empty() => break,
                 _ => emit(json!({"event":"rejected","error":"invalid command or workers still active"})),
             },
             Err(RecvTimeoutError::Disconnected) => break,
@@ -879,6 +976,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                 host.worker_tool(id, generation, frame)?;
             }
         }
+        host.poll_pending()?;
         if host.reap()? || host.deadline.is_some_and(|deadline| now() >= deadline) {
             host.recover()?;
         }

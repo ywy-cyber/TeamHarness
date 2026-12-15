@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, type ComponentType } from "react";
+import { useContext, useMemo, useState, type ComponentType } from "react";
 import {
   ArrowRight,
   Check,
@@ -16,10 +16,11 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { agentTheme } from "@/lib/agent-theme";
+import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { RunTracePanel } from "@/components/harness/run-trace-panel";
 import {
   clock,
+  goalLabels,
   statusLabel,
   streamLabel,
   streamSummary,
@@ -99,7 +100,40 @@ function EventRow({ event }: { event: LedgerEvent }) {
   );
 }
 
-function TaskCard({ task, events }: { task: Task; events: LedgerEvent[] }) {
+type GoalActions = { onGoal: (command: string) => Promise<boolean> };
+type Goal = NonNullable<HarnessState["goals"]>[number];
+
+
+function GoalRow({ goal, onGoal }: { goal: Goal } & GoalActions) {
+  const [pending, setPending] = useState(false);
+  const running = goal.status === "running";
+  async function control(action: "pause" | "resume" | "cancel") {
+    if (pending) return;
+    setPending(true);
+    try {
+      await onGoal(`/goal ${action} ${goal.id}`);
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div className="space-y-1 border-t border-border pt-2 text-[11px]">
+      <p>{goal.id} · {goalLabels[goal.status]} · {goal.round}/{goal.max_rounds} 轮</p>
+      <p className="text-muted-foreground">{goal.agents.join("、")}</p>
+      {goal.reason && <p>{goal.reason}</p>}
+      {(running || goal.status === "paused" || goal.status === "blocked") && (
+        <div className="flex gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={pending}
+            onClick={() => control(running ? "pause" : "resume")}>{running ? "暂停" : "恢复"}</Button>
+          <Button type="button" size="sm" variant="ghost" disabled={pending}
+            onClick={() => control("cancel")}>取消目标</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TaskCard({ task, events, goals, onGoal }: { task: Task; events: LedgerEvent[]; goals: Goal[] } & GoalActions) {
   const active = task.status === "active";
   return (
     <article className={cn(
@@ -120,6 +154,7 @@ function TaskCard({ task, events }: { task: Task; events: LedgerEvent[] }) {
             <span>· 优先级 {task.priority}</span>
             <span>· 版本 {task.revision}</span>
           </div>
+          {goals.map(goal => <GoalRow key={goal.id} goal={goal} onGoal={onGoal} />)}
           {events.length > 0 && (
             <div className="space-y-1.5 border-t border-white/[0.06] pt-2">
               {events.map((event) => (
@@ -140,7 +175,7 @@ function TaskCard({ task, events }: { task: Task; events: LedgerEvent[] }) {
   );
 }
 
-function TaskPanel({ state }: { state: HarnessState }) {
+function TaskPanel({ state, onGoal }: { state: HarnessState } & GoalActions) {
   const tasks = useMemo(
     () => [...state.tasks].sort((left, right) => right.created_at - left.created_at),
     [state.tasks],
@@ -156,6 +191,8 @@ function TaskPanel({ state }: { state: HarnessState }) {
         <TaskCard
           key={task.id}
           task={task}
+          goals={state.goals?.filter(goal => goal.task_id === task.id) ?? []}
+          onGoal={onGoal}
           events={state.events.filter((event) => event.task_id === task.id)}
         />
       ))}
@@ -174,9 +211,10 @@ function TaskPanel({ state }: { state: HarnessState }) {
 }
 
 function MessageCard({ message }: { message: DirectMessage }) {
+  const colors = useContext(AgentColorsContext);
   const mounted = [message.task_id, message.event_id].filter(Boolean);
   return (
-    <article {...agentTheme(message.source)} className="space-y-2 rounded-sm border-b border-border p-3 wrap-anywhere">
+    <article {...agentTheme(message.source, colors)} className="space-y-2 rounded-sm border-b border-border p-3 wrap-anywhere">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
           <span className="agent-identity font-medium text-foreground/85">{message.source}</span>
@@ -245,6 +283,7 @@ function AgentsPanel({
   onSelectAgent?: (agent: string) => void;
   onEditAgent?: (agent: string) => void;
 }) {
+  const colors = useContext(AgentColorsContext);
   const [pending, setPending] = useState<string | null>(null);
   async function toggle(agent: string, blocked: boolean) {
     if (pending) return;
@@ -263,7 +302,7 @@ function AgentsPanel({
         return (
           <article
             key={agent.agent}
-            {...agentTheme(agent.agent)}
+            {...agentTheme(agent.agent, colors)}
             className="relative rounded-sm border-b border-border p-3 wrap-anywhere"
           >
             <div className="flex items-center justify-between gap-2">
@@ -280,7 +319,7 @@ function AgentsPanel({
               chat {agent.chat_cursor} · inbox {agent.inbox_cursor}
             </p>
             <p className={cn("mt-1 text-[11px]", agent.blocked ? "text-amber-300" : "text-muted-foreground")}>
-              {agent.blocked ? "已屏蔽 · 不接收消息" : "正在接收消息"}
+              {agent.blocked ? "已暂停活动 · 不接收消息" : "正在接收消息"}
             </p>
             <p className="mt-1 text-[10px] text-muted-foreground">
               自动压缩：{agent.compaction?.enabled ? "已启用" : "未启用"} · 检查点 {agent.compaction?.checkpoints ?? 0}
@@ -311,7 +350,7 @@ function AgentsPanel({
                 title={agent.blocked ? "恢复后仅接收新消息，不补投旧消息" : "中止当前运行，并停止接收用户及队友消息"}
                 onClick={() => void toggle(agent.agent, !agent.blocked)}
               >
-                {pending === agent.agent ? "处理中…" : agent.blocked ? "恢复接收" : "暂时屏蔽"}
+                {pending === agent.agent ? "处理中…" : agent.blocked ? "恢复活动" : "暂停活动"}
               </Button>
             }
           </article>
@@ -424,6 +463,7 @@ function SearchPanel({
 }
 
 export function WorkTrace({
+  onGoal,
   sessionId,
   state,
   onReceptionChange,
@@ -438,6 +478,7 @@ export function WorkTrace({
   onEditAgent?: (agent: string) => void;
   onSelectAgent?: (agent: string) => void;
   onSearch: (query: string, include: string[]) => Promise<SearchResult>;
+  onGoal: GoalActions["onGoal"];
   onClose: () => void;
 }) {
   return (
@@ -478,7 +519,7 @@ export function WorkTrace({
         </TabsList>
         <TabsContent value="tasks" className="min-h-0 flex-1">
           <ScrollArea className="h-full">
-            <TaskPanel state={state} />
+            <TaskPanel state={state} onGoal={onGoal} />
           </ScrollArea>
         </TabsContent>
         <TabsContent value="search" className="min-h-0 flex-1">

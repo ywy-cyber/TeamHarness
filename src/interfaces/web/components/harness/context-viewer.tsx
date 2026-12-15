@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Bot, Brain, RefreshCw, Wrench } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { agentTheme } from "@/lib/agent-theme";
+import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { messageCommand } from "@/lib/message-command";
 import { CommandText } from "./command-text";
 import { conversationApi, type AgentTranscript, type TranscriptEntry } from "@/lib/harness-api";
@@ -23,9 +23,10 @@ function kindLabel(entry: TranscriptEntry, agent: string) {
 }
 
 function ConversationRow({ entry, agent }: { entry: TranscriptEntry; agent: string }) {
+  const colors = useContext(AgentColorsContext);
   const fromUser = entry.kind === "user";
   const fromAgent = AGENT_KINDS.has(entry.kind);
-  const theme = fromAgent ? agentTheme(entry.from) : undefined;
+  const theme = fromAgent ? agentTheme(entry.from, colors) : undefined;
   const command = messageCommand(entry.kind, entry.text);
   return (
     <article {...theme} data-message-command={command?.tone} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 border-b border-border py-3",
@@ -93,6 +94,7 @@ export function ContextViewer({sessionId, agent, onBack}: {
   agent: string;
   onBack: () => void;
 }) {
+  const colors = useContext(AgentColorsContext);
   const [transcript, setTranscript] = useState<AgentTranscript | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -125,7 +127,7 @@ export function ContextViewer({sessionId, agent, onBack}: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div {...agentTheme(agent)} className="flex shrink-0 flex-wrap items-center gap-2 rounded-sm border-b border-border px-2.5 py-2">
+      <div {...agentTheme(agent, colors)} className="flex shrink-0 flex-wrap items-center gap-2 rounded-sm border-b border-border px-2.5 py-2">
         <span className="agent-identity inline-flex items-center gap-1.5 text-[12.5px] font-semibold">
           <Bot className="size-3.5" aria-hidden="true" /> {agent} 视角的聊天记录
         </span>

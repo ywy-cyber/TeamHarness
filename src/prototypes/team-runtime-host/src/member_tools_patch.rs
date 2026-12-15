@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub const INVALID_PATCH: &str = "config: 仅接受 tools、personal_prompt、reasoning_effort、agents_md 或 revision";
+pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、personal_prompt、reasoning_effort、agents_md 或 revision";
 pub const DENIED_TOOL: &str = "permission: 只能选择 Agent 默认工具中已注册的可选工具";
 pub const UNAVAILABLE: &str = "permission: 成员工具配置不可用";
 pub const CONFLICT: &str = "conflict: 成员配置已改变，请重新打开配置后再保存";
@@ -13,7 +13,7 @@ const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high",
 pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value) -> Result<Value, &'static str> {
     let fields = patch.as_object().filter(|fields| !fields.is_empty()).ok_or(INVALID_PATCH)?;
     if fields.keys().any(|key| !matches!(key.as_str(),
-        "tools" | "personal_prompt" | "reasoning_effort" | "agents_md" | "revision"))
+        "tools" | "skills" | "personal_prompt" | "reasoning_effort" | "agents_md" | "revision"))
     {
         return Err(INVALID_PATCH);
     }
@@ -38,6 +38,18 @@ pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value)
         if !revision.as_u64().is_some_and(|value| value == current_revision) { return Err(CONFLICT); }
     }
     let next_fields = next.as_object_mut().ok_or(UNAVAILABLE)?;
+    if let Some(requested) = fields.get("skills") {
+        if requested.is_null() {
+            next_fields.remove("skills");
+        } else {
+            let allowed = tool_names(&projection["available_skills"])?;
+            let names = teamharness_agent_library::skills::parse(requested).map_err(|_| INVALID_PATCH)?;
+            if names.iter().any(|n| !allowed.contains(n.as_str())) {
+                return Err("permission: 只能选择该 Agent 已授权的技能");
+            }
+            next_fields.insert("skills".into(), requested.clone());
+        }
+    }
     if let Some(requested) = fields.get("tools") {
         if requested.is_null() {
             next_fields.remove("tools");
@@ -96,6 +108,18 @@ mod tests {
         json!({"availability":"configured", "available_tools":["read","write","edit","exec"],
             "defaults":{"tools":["read","write","edit","exec"]}, "tools":["read"],
             "core_tools":["stop_working","broadcast_to_team"],"unsupported_tools":[],"restricted_tools":[]})
+    }
+
+    #[test]
+    fn skills_override_narrows_or_inherits() {
+        let mut projected = projection();
+        projected["available_skills"] = json!(["sample"]);
+        for names in [json!(["other"]), json!(["sample","sample"]), json!("sample")] {
+            assert!(next_override(None, &projected, &json!({"skills":names})).is_err());
+        }
+        let empty = next_override(None, &projected, &json!({"skills":[]})).unwrap();
+        assert_eq!(empty, json!({"skills":[]}));
+        assert_eq!(next_override(Some(&empty), &projected, &json!({"skills":null})), Ok(json!({})));
     }
 
     #[test]

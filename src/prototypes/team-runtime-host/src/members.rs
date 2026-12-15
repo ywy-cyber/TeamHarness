@@ -20,7 +20,7 @@ pub struct Catalog {
     library: BTreeSet<String>,
 }
 
-fn config_path(host: &Host<'_>) -> Option<PathBuf> {
+pub(crate) fn config_path(host: &Host<'_>) -> Option<PathBuf> {
     host.approved_config.map(PathBuf::from).or_else(|| env::var_os(CONFIG_ENV).map(PathBuf::from))
         .or_else(|| {
             let directory = host.fixture.parent()?;

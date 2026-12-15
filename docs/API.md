@@ -1,5 +1,15 @@
 # API 与 CLI
 
+## Harness 成员主题色
+
+`GET /api/v2/harness` 返回 `agent_colors`（Agent ID → 色相）。`PATCH` 例：`{"agent_colors":{"Fuhua":195},"expected_revision":"当前 revision"}`。色相为 `0–359` 的整数；传 `null` 仅清除对应 Agent 的自定义色，不影响其他成员。配色存放于 Harness 配置，不创建 Agent 版本，不影响模型或工具权限。
+
+## Rust 会话：Goal 与 Skills
+
+- `POST /api/v2/conversations/{id}/chat` 传 `{"text":"/goal @A @B --T-0001\n/goal @B --T-0002 --max-rounds=5","run":true}`。每行一组成员对应一个任务，默认 10 轮，允许 1–100 轮。控制命令单独发送：`/goal pause G-0001`、`/goal resume G-0001`、`/goal cancel G-0001`；查询 `/goal list`。
+- 返回 `kind: "goal"`、`deferred`、`goals`。会话状态的 `goals[]` 包含 `id, task_id, agents, status, round, max_rounds, reason`。`running` 可暂停，`paused`、`blocked` 可申请恢复，`completed`、`cancelled`、`limit` 为终态。目标状态不代替任务验收。
+- `PATCH /api/v2/harness`：`skills_root` 为受信任的绝对目录，`null` 恢复默认值；与其他设置一样携带 `expected_revision`。Agent 版本的 `skills` 为不重复的名称数组，未配置默认无技能。成员设置 `skills: null` 继承版本，`[]` 关闭全部，数组仅允许授权子集。模型调用 `skill({name})` 取说明，不接受文件路径。
+
 当前用户路径是 V1–V9：一个聊天框、斜杠原语、会话级 Agent 增删、任务/事项解耦。本机受信入口，不提供远程多用户身份认证；API、CLI、网页调用同一 `Application`。
 
 统一 CLI：在工程根 `~/Documents/TeamHarness` 执行 `node src/interfaces/cli/main.mjs`。

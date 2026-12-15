@@ -13,6 +13,7 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState<{projection: MemberTools} | {error: string} | null>(null);
   const [draft, setDraft] = useState<string[] | null>(null);
+  const [skills, setSkills] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{text: string; error?: boolean} | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -30,17 +31,18 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
     };
   }, [agent, sessionId, attempt]);
 
-  async function save(projection: MemberTools, tools: string[]) {
+  async function save(projection: MemberTools, tools: string[] | null, selectedSkills?: string[] | null) {
     const signal = active.current?.signal;
     if (projection.writable !== true || projection.availability !== "configured" || saving || !signal || signal.aborted) return;
     const api = conversationApi(sessionId);
     setSaving(true);
     setNotice(null);
     try {
-      const saved = await api.updateMemberTools(agent, tools, signal);
+      const saved = tools ? await api.updateMemberTools(agent, tools, signal)
+        : await api.updateMemberSkills(agent, selectedSkills ?? null, projection.revision, signal);
       if (signal.aborted) return;
       setResult({projection: saved});
-      setNotice({text: "成员工具选择已保存。"});
+      setNotice({text: tools ? "成员工具选择已保存。" : "成员技能选择已保存。"});
     } catch (reason) {
       if (signal.aborted) return;
       if (memberToolSaveRejected(reason)) {
@@ -61,12 +63,16 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
       }
     } finally {
       if (!signal.aborted) {
-        setDraft(null);
+        if (tools) setDraft(null);
+        else setSkills(null);
         setSaving(false);
       }
     }
   }
 
+  const projection = result && "projection" in result ? result.projection : null;
+  const choices = projection?.available_skills ?? [];
+  const locked = !projection?.writable || saving;
   return (
     <section aria-label="成员可用工具" className="mt-4 space-y-2 border-t border-border pt-4 text-xs">
       <h3 className="font-semibold">可用工具</h3>
@@ -81,6 +87,17 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
           }}>重试读取</Button>
         </> : <MemberToolProjectionView projection={result.projection} draft={draft} setDraft={setDraft}
           saving={saving} onSave={save} />}
+      {projection && (choices.length > 0 || projection.skills_inherited === false) && <>
+        <h3 className="font-semibold">Skills · {projection.skills_inherited ? "继承 Agent" : "会话自定义"}</h3>
+        <ToolRows catalog={choices.map(name => ({name, required: false, description: ""}))}
+          selected={skills ?? projection.skills ?? []} allowed={choices} disabled={locked} onChange={setSkills} />
+        <div className="flex gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={locked || !skills}
+            onClick={() => void save(projection, null, skills)}>保存技能选择</Button>
+          <Button type="button" size="sm" variant="ghost" disabled={locked || projection.skills_inherited}
+            onClick={() => void save(projection, null, null)}>恢复继承</Button>
+        </div>
+      </>}
     </section>
   );
 }

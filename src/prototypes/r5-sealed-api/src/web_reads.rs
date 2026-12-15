@@ -34,9 +34,10 @@ fn default_session() -> Value {
 fn library_profiles(config: &Path) -> Result<Value, (&'static str, String)> {
     let config: Value = serde_json::from_slice(&fs::read(config).map_err(storage)?)
         .map_err(storage)?;
-    Ok(config["profiles"].as_object()
-        .map(|profiles| Value::Object(profiles.clone()))
-        .ok_or_else(|| storage("missing profiles"))?)
+    let profiles = config["profiles"].as_object().ok_or_else(|| storage("missing profiles"))?;
+    Ok(Value::Object(profiles.iter().map(|(name, profile)| {
+        crate::config_validate::resolve_profile(&config, name, profile).map(|resolved| (name.clone(), resolved))
+    }).collect::<Result<serde_json::Map<_, _>, _>>()?))
 }
 
 pub fn library(config: &Path, root: &Database) -> Reply {

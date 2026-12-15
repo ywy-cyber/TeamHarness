@@ -1,6 +1,6 @@
 "use client";
 
-import { agentTheme } from "@/lib/agent-theme";
+import { AGENT_COLOR_PRESETS, agentHue, agentTheme } from "@/lib/agent-theme";
 
 import { useEffect, useState, type FormEvent } from "react";
 import { ToolRows } from "./tool-rows";
@@ -50,7 +50,11 @@ function buildRows(versions: AgentVersion[]) {
   }));
 }
 
-export function AgentRepository({config}: {config: HarnessConfig}) {
+export function AgentRepository({config, saveColor, colorsBusy}: {
+  config: HarnessConfig;
+  saveColor: (id: string, hue: number | null) => Promise<void>;
+  colorsBusy: boolean;
+}) {
   const [library, setLibrary] = useState<AgentLibrary | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -75,11 +79,12 @@ export function AgentRepository({config}: {config: HarnessConfig}) {
     {error && <div role="alert">{error} <Button onClick={() => { setError(""); setRetry(retry + 1); }}>重新加载</Button></div>}
     {!library && !error && <p role="status">正在读取版本库…</p>}
     {library && <>
-      {rows.map(({id, versions}) => <details key={id} {...agentTheme(id)} className="rounded-lg border border-border bg-background/50">
+      {rows.map(({id, versions}) => <details key={id} {...agentTheme(id, config.agent_colors)} className="rounded-lg border border-border bg-background/50">
         <summary className="cursor-pointer p-4 hover:bg-muted/40">
           <span className="agent-identity ml-2 font-semibold">{id}</span>
           <span className="ml-4 text-xs text-muted-foreground">v{versions[0].version} · {agentModelLabel(versions[0])} · {versions[0].tools ? `${versions[0].tools.length} 个可选工具` : "默认全部工具"}</span>
         </summary>
+        {config.agent_colors && <AgentColorControl id={id} config={config} busy={colorsBusy} save={saveColor} />}
         <AgentEditor config={config} versions={versions} update={update} />
       </details>)}
       <details className="rounded-lg border border-dashed border-border">
@@ -90,9 +95,33 @@ export function AgentRepository({config}: {config: HarnessConfig}) {
   </section>;
 }
 
+function AgentColorControl({id, config, busy, save}: {
+  id: string; config: HarnessConfig; busy: boolean; save: (id: string, hue: number | null) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const customized = !!config.agent_colors && Object.hasOwn(config.agent_colors, id);
+  const saved = agentHue(id, config.agent_colors);
+  const selected = draft ?? saved;
+  const disabled = busy || !config.system_prompt.editable || !config.revision;
+  return <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-2">
+    <label className="flex items-center gap-2">
+      <span className="rounded px-1.5" {...agentTheme(id, {[id]: selected})}><span className="agent-identity">主题色</span></span>
+      <select className="rounded border border-border bg-background px-2 py-1" aria-label={`${id} 主题色`}
+        value={selected} disabled={disabled} onChange={event => setDraft(Number(event.target.value))}>
+        {!AGENT_COLOR_PRESETS.some(([hue]) => hue === selected) && <option value={selected}>色相 {selected}°</option>}
+        {AGENT_COLOR_PRESETS.map(([hue, label]) => <option key={hue} value={hue}>{label}</option>)}
+      </select>
+    </label>
+    <Button type="button" size="sm" variant="outline" disabled={disabled || draft === null || (customized && draft === saved)}
+      onClick={() => { if (draft !== null) void save(id, draft); }}>保存主题色</Button>
+    <Button type="button" size="sm" variant="ghost" disabled={disabled || !customized}
+      onClick={() => { setDraft(null); void save(id, null); }}>恢复默认</Button>
+  </div>;
+}
+
 function versionDraft(version?: AgentVersion) {
-  return version ? {id: version.id, profile: version.profile ?? "", prompt: personalPrompt(version) ?? "", tools: version.tools}
-    : {...emptyDraft, tools: undefined};
+  return version ? {id: version.id, profile: version.profile ?? "", prompt: personalPrompt(version) ?? "", tools: version.tools, skills: version.skills ?? []}
+    : {...emptyDraft, tools: undefined, skills: [] as string[]};
 }
 
 function AgentEditor({config, versions, update, ids = []}: {
@@ -107,9 +136,11 @@ function AgentEditor({config, versions, update, ids = []}: {
   // 工具装载与权限分离：所有已注册的可选工具都可为 Agent 装载；
   // 新建或未显式配置时默认全部勾选，自定义时取消勾选部分工具即可。
   const optionalNames = catalog.filter(item => !item.required).map(item => item.name);
+  const skills = config.skills?.items ?? [];
+  const missing = draft.skills.filter(name => !skills.some(item => item.name === name));
   const selected = draft.tools ?? optionalNames;
   const duplicate = ids.includes(draft.id.trim());
-  const canSave = !duplicate && profile && catalog.length &&
+  const canSave = !missing.length && !duplicate && profile && catalog.length &&
     /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(draft.id.trim()) && draft.prompt.trim() && draft.prompt.length <= 10000;
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -151,6 +182,7 @@ function AgentEditor({config, versions, update, ids = []}: {
                                 {version.profile && <div>profile：{version.profile}</div>}
                               </dl>
                             </details>
+                            <p>技能：{version.skills?.join("、") || "无"}</p>
                             <p>可选工具：{version.tools === undefined ? "默认全部工具" : (version.tools.length ? version.tools.join("、") : "无")}</p>
                             <Button type="button" size="sm" variant="outline" disabled={busy}
                               onClick={() => {setDraft(versionDraft(version)); setError(""); setSaved(`已载入 v${version.version}，尚未保存`);}}>载入历史版本</Button>
@@ -183,6 +215,15 @@ function AgentEditor({config, versions, update, ids = []}: {
       </div>
       {catalog.length ? <ToolRows catalog={catalog} allowed={optionalNames} selected={selected} disabled={busy || !profile}
         onChange={tools => setDraft({...draft, tools})} /> : <p role="alert">缺少工具目录，暂不能保存。</p>}
+      {config.skills && <details>
+        <summary className="cursor-pointer font-semibold">Skills · 已选择 {draft.skills.length} 项</summary>
+        <p className="my-2 text-muted-foreground">默认不授予技能。按需加载说明，不授予额外工具权限。</p>
+        {missing.length > 0 && <Button type="button" size="sm" variant="outline" disabled={busy}
+          onClick={() => setDraft({...draft, skills: draft.skills.filter(name => !missing.includes(name))})}>移除不可用技能：{missing.join("、")}</Button>}
+        {skills.length ? <ToolRows catalog={skills.map(item => ({...item, required: false}))}
+          allowed={skills.map(item => item.name)} selected={draft.skills} disabled={busy}
+          onChange={skills => setDraft({...draft, skills})} /> : <a href="#skills">配置 Skills 根目录</a>}
+      </details>}
       <Button type="submit" disabled={!canSave || busy}>{busy ? "保存中…" : versions.length ? "保存为新版本" : "创建 Agent"}</Button>
       {saved && <p role="status">{saved}</p>}
       {error && <p role="alert" className="text-rose-300">{error}</p>}

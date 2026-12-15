@@ -9,7 +9,6 @@ use crate::{Reply, operations, storage};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
@@ -18,7 +17,7 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use teamharness_permission_policy as policy;
 
-const HARNESS_FIELDS: [&str; 4] = ["system_prompt", "profiles", "pi_root", "expected_revision"];
+const HARNESS_FIELDS: [&str; 5] = ["agent_colors", "skills_root", "system_prompt", "profiles", "expected_revision"];
 const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high", "max"];
 const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】
 
@@ -49,75 +48,25 @@ static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_
 static PROFILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,32}$").unwrap());
 static HTTPS_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[^\s/]+(/[^\s]*)?$").unwrap());
 
+static COLOR_AGENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").unwrap());
+
+fn color_agent(id: &str) -> bool {
+    COLOR_AGENT_ID.is_match(id) && !["user", "system", "harness"].iter().any(|reserved| id.eq_ignore_ascii_case(reserved))
+}
+
+fn color_hue(value: &Value) -> bool {
+    value.as_u64().is_some_and(|hue| hue < 360)
+}
+
+fn agent_colors(document: &Value) -> serde_json::Map<String, Value> {
+    document["agent_colors"].as_object().into_iter().flatten()
+        .filter(|(id, value)| color_agent(id) && color_hue(value))
+        .map(|(id, value)| (id.clone(), value.clone())).collect()
+}
+
 /// Pi 模块根需要的三个模块（`pi.mjs` 运行时同样按这三个名字解析）。
-const PI_MODULES: [&str; 3] = ["pi-coding-agent", "pi-agent-core", "pi-ai"];
-const PI_MODULE_VERSION: &str = "1.7.0";
 
 /// 某个目录作为 Pi 模块根时的缺口；空表示可用。
-fn pi_root_gaps(root: &Path) -> Vec<String> {
-    PI_MODULES.iter().filter_map(|name| {
-        let manifest = root.join(name).join("package.json");
-        let Ok(bytes) = fs::read(&manifest) else { return Some(format!("{name}（缺 package.json）")); };
-        let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
-            return Some(format!("{name}（package.json 无法解析）"));
-        };
-        let version = document.get("version").and_then(Value::as_str).unwrap_or("");
-        (version != PI_MODULE_VERSION).then(|| format!("{name}（版本 {version}，需 {PI_MODULE_VERSION}）"))
-    }).collect()
-}
-
-fn home_directory() -> Option<PathBuf> {
-    env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).map(PathBuf::from)
-}
-
-/// 探测顺序：环境变量 → 仓库 `var/pi` → npm 全局（macOS/Linux）→ `%APPDATA%\npm`（Windows）。
-/// 同一来源既查平铺布局，也查 `pi-coding-agent` 自带 `node_modules` 的嵌套布局。
-fn pi_root_candidates(config: &Path) -> Vec<(&'static str, PathBuf)> {
-    let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
-    if let Some(value) = env::var_os("PI_MODULES_ROOT") {
-        candidates.push(("环境变量 PI_MODULES_ROOT", PathBuf::from(value)));
-    }
-    if let Some(repository) = config.parent().and_then(Path::parent) {
-        candidates.push(("仓库 var/pi", repository.join("var/pi/node_modules/@earendil-works")));
-    }
-    let mut bases: Vec<(&'static str, PathBuf)> = Vec::new();
-    if let Some(home) = home_directory() {
-        bases.push(("npm 全局 ~/.npm-global", home.join(".npm-global/lib/node_modules/@earendil-works")));
-    }
-    bases.push(("npm 全局 /usr/local/lib", PathBuf::from("/usr/local/lib/node_modules/@earendil-works")));
-    if let Some(appdata) = env::var_os("APPDATA") {
-        bases.push(("Windows %APPDATA%\\npm", PathBuf::from(appdata).join("npm/node_modules/@earendil-works")));
-    }
-    for (label, base) in bases {
-        candidates.push((label, base.clone()));
-        candidates.push((label, base.join("pi-coding-agent/node_modules/@earendil-works")));
-    }
-    candidates
-}
-
-fn pi_root_view(config: &Path, document: &Value) -> Value {
-    let configured = document.get("pi_root").and_then(Value::as_str).map(str::trim)
-        .filter(|value| !value.is_empty()).map(str::to_owned);
-    let candidates: Vec<Value> = pi_root_candidates(config).into_iter().filter_map(|(label, path)| {
-        if !path.is_dir() { return None; }
-        let gaps = pi_root_gaps(&path);
-        Some(json!({"label": label, "path": path.display().to_string(),
-            "complete": gaps.is_empty(), "missing": gaps}))
-    }).collect();
-    let detected = candidates.iter().find(|candidate| candidate["complete"] == json!(true))
-        .and_then(|candidate| candidate["path"].as_str()).map(str::to_owned);
-    let value = configured.clone().or_else(|| detected.clone());
-    let gaps: Vec<String> = value.as_deref().map(|path| pi_root_gaps(Path::new(path))).unwrap_or_default();
-    json!({
-        "value": value,
-        "source": if configured.is_some() { "config" } else if detected.is_some() { "detected" } else { "unset" },
-        "detected": detected,
-        "valid": value.is_some() && gaps.is_empty(),
-        "missing": gaps,
-        "candidates": candidates,
-    })
-}
-
 fn fail(message: impl Into<String>) -> (&'static str, String) {
     ("config", message.into())
 }
@@ -207,7 +156,8 @@ fn validate_profile_document(document: &Value) -> Result<(), (&'static str, Stri
     if profiles.is_empty() { return Err(fail("至少需要一个模型供应商")); }
     let active = document.get("active").and_then(Value::as_str).ok_or_else(|| fail("缺少 active 模型供应商"))?;
     if !profiles.contains_key(active) { return Err(fail("active 供应商不存在")); }
-    for (name, profile) in profiles {
+    for (name, raw) in profiles {
+        let profile = crate::config_validate::resolve_profile(document,name,raw)?;
         if !PROFILE_NAME.is_match(name) { return Err(fail("供应商名不合法")); }
         let Some(fields) = profile.as_object() else { return Err(fail("供应商配置须为对象")); };
         for field in ["provider_id", "base_url", "api", "model", "credential_ref", "system_prompt", "workspace"] {
@@ -267,7 +217,7 @@ pub fn view(config: &Path, editable: bool) -> Reply {
         None => (DEFAULT_HARNESS_SYSTEM_PROMPT.to_owned(), "default".to_owned(), 0),
     };
     let profiles: Vec<Value> = document.get("profiles").and_then(Value::as_object)
-        .map(|profiles| profiles.iter().map(|(name, profile)| profile_view(name, profile)).collect())
+        .map(|profiles| profiles.iter().map(|(name, profile)| { let resolved = crate::config_validate::resolve_profile(&document,name,profile).unwrap_or_else(|_| profile.clone()); let mut v = profile_view(name,&resolved); v["provider"] = profile.get("provider").cloned().unwrap_or_else(|| json!(name)); v["context_window"] = json!(resolved["context_window"].as_u64().unwrap_or(32768)); v["max_output"] = json!(resolved["max_output"].as_u64().unwrap_or(4096)); v }).collect())
         .unwrap_or_default();
     let mut available: Vec<String> = policy::REQUIRED_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
     available.extend(policy::OPTIONAL_TOOLS.iter().map(|tool| (*tool).to_owned()));
@@ -279,80 +229,53 @@ pub fn view(config: &Path, editable: bool) -> Reply {
         "available_tools": available,
         "tool_catalog": operations::tool_catalog(),
         "active": document.get("active").cloned().unwrap_or(Value::Null),
-        "pi_root": pi_root_view(config, &document),
+        "agent_colors": agent_colors(&document),
+        "skills": teamharness_agent_library::skills::catalog(&document),
     }))
 }
 
 fn update_profiles(document: &mut Value, profiles: &[Value], referenced: &BTreeSet<String>)
     -> Result<(BTreeMap<String, String>, Vec<String>), (&'static str, String)> {
-    let existing_profiles = document.get("profiles").and_then(Value::as_object)
-        .ok_or_else(|| fail("配置缺少 profiles"))?.clone();
-    let template = existing_profiles.values().next().cloned().ok_or_else(|| fail("至少需要一个模型供应商"))?;
-    let mut derived = BTreeMap::new();
-    let mut next = existing_profiles.clone();
+    let old = document["profiles"].as_object().ok_or_else(|| fail("缺少 profiles"))?.clone();
+    let mut providers = serde_json::Map::new();
+    let mut models = serde_json::Map::new();
     let mut additions = BTreeMap::new();
-    let mut keep = BTreeSet::new();
-    for profile in profiles {
-        let Some(fields) = profile.as_object() else { return Err(fail("供应商配置须为对象")); };
-        let name = fields.get("name").and_then(Value::as_str).filter(|name| PROFILE_NAME.is_match(name))
-            .ok_or_else(|| fail("供应商名须为 1–32 位字母、数字、下划线或连字符"))?;
-        if derived.insert(env_name(name), name.to_owned()).is_some() {
-            return Err(fail(format!("供应商名 {name} 派生出的凭据变量名重复")));
+    let mut envs = BTreeSet::new();
+    for item in profiles {
+        let key = item["name"].as_str().filter(|k| PROFILE_NAME.is_match(k)).ok_or_else(|| fail("供应商 ID 不合法"))?;
+        let env = env_name(key);
+        if !envs.insert(env.clone()) { return Err(fail("供应商 ID 或凭据变量重复")); }
+        let previous = document["providers"].get(key).or_else(|| old.get(key).filter(|p| p.get("provider").is_none()));
+        let url = item["base_url"].as_str().filter(|v| HTTPS_URL.is_match(v)).ok_or_else(|| fail("base_url 须为 HTTPS 地址"))?;
+        let secret = item["key"].as_str().unwrap_or("").trim();
+        if secret.is_empty() && previous.and_then(|p| p["base_url"].as_str()) != Some(url) { return Err(fail("新增或更改地址必须重新填写 API Key")); }
+        if !secret.is_empty() { additions.insert(env.clone(), secret.to_owned()); }
+        providers.insert(key.into(), json!({"provider_id":item["provider_id"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(key),"base_url":url,
+          "api":"openai-chat-completions","credential_ref":if secret.is_empty() { previous.unwrap()["credential_ref"].clone() } else { json!(format!("env:{env}")) },"network":item["network"].as_bool().unwrap_or(false)}));
+        for entry in item["models"].as_array().ok_or_else(|| fail("models 须为数组"))? {
+            let name = entry["name"].as_str().filter(|v| PROFILE_NAME.is_match(v)).ok_or_else(|| fail("模型配置 ID 不合法"))?;
+            if models.contains_key(name) { return Err(fail("模型配置 ID 重复")); }
+            let mut model = old.get(name).or_else(|| old.values().next()).and_then(Value::as_object).cloned().unwrap_or_default();
+            for field in ["provider_id","base_url","api","credential_ref","network"] { model.remove(field); }
+            model.remove("tools");
+            model.insert("provider".into(),json!(key));
+            let id = entry["model"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| fail("模型名不能为空"))?;
+            model.insert("model".into(),json!(id));
+            for field in ["context_window","max_output"] {
+                let value = entry[field].as_u64().filter(|v| (1..=10_000_000).contains(v)).ok_or_else(|| fail(format!("{field} 须为正整数")))?;
+                model.insert(field.into(),json!(value));
+            }
+            if model["max_output"].as_u64() > model["context_window"].as_u64() { return Err(fail("单次输出不能超过上下文窗口")); }
+            model.insert("reasoning_effort".into(),entry["reasoning_effort"].clone());
+            models.insert(name.into(), Value::Object(model));
         }
-        keep.insert(name.to_owned());
-        let base_url = fields.get("base_url").and_then(Value::as_str).map(str::trim)
-            .filter(|value| HTTPS_URL.is_match(value)).ok_or_else(|| fail("base_url 须为 HTTPS 地址"))?;
-        let model = fields.get("model").and_then(Value::as_str).map(str::trim)
-            .filter(|value| !value.is_empty()).ok_or_else(|| fail("模型名不能为空"))?;
-        let existing = existing_profiles.get(name);
-        let is_new = existing.is_none();
-        let base = existing.cloned().unwrap_or_else(|| template.clone());
-        let provider = fields.get("provider_id").and_then(Value::as_str).map(str::trim)
-            .filter(|value| !value.is_empty()).map(str::to_owned)
-            .or_else(|| base.get("provider_id").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "custom".to_owned());
-        let key = fields.get("key").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let credential_env = env_name(name);
-        if is_new && key.is_empty() { return Err(fail(format!("新增供应商 {name} 必须填写 API Key"))); }
-        if existing.is_some_and(|existing| existing.get("base_url").and_then(Value::as_str) != Some(base_url))
-            && key.is_empty()
-        {
-            return Err(fail(format!("供应商 {name} 的 base_url 变更后必须重新填写 API Key（旧密钥不可发往新主机）")));
-        }
-        if !key.is_empty() { additions.insert(credential_env.clone(), key.to_owned()); }
-        let credential_ref = if key.is_empty() {
-            existing.and_then(|value| value.get("credential_ref")).and_then(Value::as_str)
-                .map(str::to_owned).unwrap_or_else(|| format!("env:{credential_env}"))
-        } else {
-            format!("env:{credential_env}")
-        };
-        let reasoning = match fields.get("reasoning_effort") {
-            Some(Value::String(value)) if REASONING_OPTIONS.contains(&value.as_str()) => value.clone(),
-            Some(_) => return Err(fail(format!("供应商 {name} 的默认思考强度不被该模型支持"))),
-            None => base.get("reasoning_effort").and_then(Value::as_str).unwrap_or("default").to_owned(),
-        };
-        let mut next_profile = base.as_object().cloned().unwrap_or_default();
-        next_profile.remove("tools");
-        next_profile.insert("provider_id".into(), json!(provider));
-        next_profile.insert("base_url".into(), json!(base_url));
-        next_profile.insert("api".into(), json!("openai-chat-completions"));
-        next_profile.insert("model".into(), json!(model));
-        next_profile.insert("credential_ref".into(), json!(credential_ref));
-        next_profile.insert("reasoning_effort".into(), json!(reasoning));
-        next_profile.insert("network".into(), json!(fields.get("network").and_then(Value::as_bool)
-            .unwrap_or_else(|| base.get("network").and_then(Value::as_bool).unwrap_or(false))));
-        next.insert(name.to_owned(), Value::Object(next_profile));
     }
-    let active = document.get("active").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let mut removals = Vec::new();
-    for name in existing_profiles.keys() {
-        if keep.contains(name) { continue; }
-        if name == &active { return Err(fail(format!("不能删除当前使用的供应商: {name}"))); }
-        if referenced.contains(name) { return Err(fail(format!("供应商 {name} 仍被 Agent 库的版本引用，请先改绑再删除"))); }
-        next.remove(name);
-        removals.push(env_name(name));
+    for name in old.keys() {
+        if !models.contains_key(name) && (document["active"] == name.as_str() || referenced.contains(name)) { return Err(fail(format!("模型 {name} 仍在使用"))); }
     }
-    document["profiles"] = Value::Object(next);
+    document["profiles"] = Value::Object(models);
+    document["providers"] = Value::Object(providers);
+    let removals = vec![];
     Ok((additions, removals))
 }
 
@@ -360,7 +283,7 @@ pub fn patch(config: &Path, body: &Value, referenced: &BTreeSet<String>, editabl
     if !editable { return Err(fail("当前没有可写的部署配置")); }
     let Some(object) = body.as_object() else { return Err(fail("请求体必须是对象")); };
     if object.keys().any(|key| !HARNESS_FIELDS.contains(&key.as_str())) {
-        return Err(fail("Harness 管理只接受 system_prompt、profiles、pi_root 与 expected_revision"));
+        return Err(fail("Harness 管理只接受 system_prompt、profiles、skills_root、agent_colors 与 expected_revision"));
     }
     let current_revision = revision(config);
     if let Some(expected) = object.get("expected_revision") {
@@ -369,6 +292,18 @@ pub fn patch(config: &Path, body: &Value, referenced: &BTreeSet<String>, editabl
         }
     }
     let mut document = read_document(config)?;
+    // UI 偏好按精确的 Agent ID 合并，清除单项不会覆盖别的成员。
+    if let Some(changes) = object.get("agent_colors") {
+        let changes = changes.as_object().ok_or_else(|| fail("agent_colors 须为以 Agent ID 为键的对象"))?;
+        let mut colors = agent_colors(&document);
+        for (id, hue) in changes {
+            if !color_agent(id) || !(hue.is_null() || color_hue(hue)) {
+                return Err(fail("主题色须使用合法 Agent ID，色相为 0–359 的整数或 null（恢复默认）"));
+            }
+            if hue.is_null() { colors.remove(id); } else { colors.insert(id.clone(), hue.clone()); }
+        }
+        document["agent_colors"] = Value::Object(colors);
+    }
     if let Some(prompt) = object.get("system_prompt") {
         let Some(prompt) = prompt.as_str() else { return Err(fail("harness system prompt 须为字符串")); };
         if prompt.trim().is_empty() || prompt.encode_utf16().count() > 20_000 {
@@ -392,24 +327,14 @@ pub fn patch(config: &Path, body: &Value, referenced: &BTreeSet<String>, editabl
         let credentials_path = credentials_path(config).ok_or_else(|| fail("配置路径没有父目录"))?;
         credentials_change = Some((credentials_path, old_bytes, updated, additions, removals));
     }
-    if let Some(value) = object.get("pi_root") {
-        let raw = value.as_str().map(str::trim).filter(|value| !value.is_empty());
-        match (value, raw) {
-            (Value::Null, _) | (Value::String(_), None) => {
-                if let Some(fields) = document.as_object_mut() { fields.remove("pi_root"); }
-            }
-            (Value::String(_), Some(path)) => {
-                let directory = PathBuf::from(path);
-                if !directory.is_dir() {
-                    return Err(fail(format!("Pi 模块根必须是已有目录：{path}")));
-                }
-                let gaps = pi_root_gaps(&directory);
-                if !gaps.is_empty() {
-                    return Err(fail(format!("Pi 模块根缺少必需模块：{}", gaps.join("、"))));
-                }
-                document["pi_root"] = json!(directory.display().to_string());
-            }
-            (_, _) => return Err(fail("pi_root 须为字符串路径，或传 null 清空")),
+    if let Some(value) = object.get("skills_root") {
+        if value.is_null() {
+            if let Some(fields) = document.as_object_mut() { fields.remove("skills_root"); }
+        } else {
+            let path = value.as_str().map(str::trim).map(PathBuf::from)
+                .filter(|p| p.is_absolute() && fs::read_dir(p).is_ok())
+                .ok_or_else(|| fail("skills_root 须为可读目录的绝对路径或 null"))?;
+            document["skills_root"] = json!(path);
         }
     }
     validate_profile_document(&document)?;
@@ -459,15 +384,78 @@ mod tests {
         let config = directory.join("teamharness.json");
         let document = json!({
             "active": "record",
-            "profiles": {"record": {
-                "provider_id": "fixture", "base_url": "https://api.deepseek.com/v1",
-                "api": "openai-chat-completions", "model": "deepseek-chat",
-                "credential_ref": "env:HARNESS_RECORD_KEY", "system_prompt": "fixture system",
-                "workspace": ".", "network": true, "tools": ["read"]
-            }}
+            "providers":{"record":{"provider_id":"fixture","base_url":"https://api.deepseek.com/v1","api":"openai-chat-completions","credential_ref":"env:HARNESS_RECORD_KEY","network":true}},
+            "profiles":{"record":{"provider":"record","model":"deepseek-chat","system_prompt":"fixture system","workspace":".","tools":["read"]}}
         });
         fs::write(&config, serde_json::to_string_pretty(&document).unwrap()).unwrap();
         (directory, config, document)
+    }
+
+    #[test]
+    fn agent_colors_merge_persist_and_clear_per_id() {
+        let (directory, config, _) = fixture();
+        let patch_colors = |changes: Value, before: &Value, editable| {
+            patch(&config, &json!({"agent_colors":changes,"expected_revision":before["revision"]}),
+                &BTreeSet::new(), editable)
+        };
+        let before = view(&config, true).unwrap();
+        assert_eq!(before["agent_colors"], json!({}));
+        assert!(patch_colors(json!({"Fuhua":0}), &before, false).is_err());
+        let first = patch_colors(json!({"Fuhua":0}), &before, true).unwrap();
+        assert_eq!(first["agent_colors"], json!({"Fuhua":0}));
+        assert_eq!(patch_colors(json!({"Qianyin":359}), &before, true).unwrap_err().0, "conflict");
+        let second = patch_colors(json!({"Qianyin":359}), &first, true).unwrap();
+        assert_eq!(second["agent_colors"], json!({"Fuhua":0,"Qianyin":359}));
+        assert_eq!(read_document(&config).unwrap()["agent_colors"], second["agent_colors"]);
+        for invalid in [json!([]), json!({"Qianyin":360}), json!({"Qianyin":-1}),
+            json!({"Qianyin":1.5}), json!({"Qianyin":"25"}), json!({"../Qianyin":25}),
+            json!({"SYSTEM":25}), json!({"Fuhua":null,"Qianyin":360})] {
+            assert!(patch_colors(invalid, &second, true).is_err());
+        }
+        assert_eq!(view(&config, true).unwrap()["revision"], second["revision"]);
+        let reset = patch_colors(json!({"Fuhua":null}), &second, true).unwrap();
+        assert_eq!(reset["agent_colors"], json!({"Qianyin":359}));
+        assert_eq!(reset["profiles"], before["profiles"]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn skills_catalog_uses_metadata_and_checks_each_load() {
+        use teamharness_agent_library::{skills, parse_draft, legacy_record, Draft};
+        let (directory, config, _) = fixture();
+        let root = directory.join("skills");
+        let child = root.join("sample");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("SKILL.md"), "---\nname: sample\ndescription: >-\n  summary\n---\nprivate body").unwrap();
+        #[cfg(unix)] {
+            let linked = directory.join("linked");
+            fs::create_dir(&linked).unwrap();
+            fs::write(linked.join("SKILL.md"), "---\nname: linked\ndescription: link\n---\ntext").unwrap();
+            std::os::unix::fs::symlink(&linked, root.join("linked")).unwrap();
+            let bad = root.join("bad");
+            fs::create_dir(&bad).unwrap();
+            std::os::unix::fs::symlink(linked.join("SKILL.md"), bad.join("SKILL.md")).unwrap();
+        }
+        let save = |path: Value| patch(&config, &json!({"skills_root":path}), &BTreeSet::new(), true);
+        assert!(save(json!("../oops")).is_err());
+        let view = save(json!(root)).unwrap();
+        assert!(!view.to_string().contains("private body"));
+        assert!(view["skills"]["items"].as_array().unwrap().iter().any(|item| item["description"] == "summary"));
+        #[cfg(unix)] {
+            assert_eq!(view["skills"]["items"][0]["name"], "linked");
+            assert_eq!(view["skills"]["invalid"], json!(["bad"]));
+        }
+        let draft = json!({"id":"A","profile":"record","prompt":"hi","skills":["sample"]});
+        let Draft::Legacy(draft) = parse_draft(&draft).unwrap() else { panic!() };
+        let version = legacy_record(&draft, 1);
+        let doc = read_document(&config).unwrap();
+        let load = |settings: Value, name| skills::load(&doc, &version, &settings, name);
+        assert!(load(json!({}), "sample").unwrap().contains("private body"));
+        assert!(load(json!({"skills":[]}), "sample").is_none());
+        assert!(load(json!({"skills":["linked"]}), "linked").is_none());
+        assert!(load(json!({}), "../sample").is_none());
+        assert_eq!(save(Value::Null).unwrap()["skills"]["configured"], false);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -494,11 +482,14 @@ mod tests {
         assert_eq!(changed["system_prompt"]["version"], 1);
         let saved = patch(&config, &json!({
             "profiles": [{"name":"record", "provider_id":"fixture",
-                "base_url":"https://api.deepseek.com/v1", "model":"deepseek-flash",
-                "network":true, "reasoning_effort":"medium", "key":"fixture-key-new"}],
+                "base_url":"https://api.deepseek.com/v1", "models":[{"name":"record","model":"deepseek-flash","context_window":32768,"max_output":4096,"reasoning_effort":"medium"},{"name":"secondary","model":"deepseek-chat","context_window":65536,"max_output":8192,"reasoning_effort":"low"}],
+                "network":true, "key":"fixture-key-new"}],
             "expected_revision": changed["revision"]
         }), &BTreeSet::new(), true).unwrap();
         assert_eq!(saved["profiles"][0]["model"], "deepseek-flash");
+        assert_eq!(saved["profiles"][1]["provider"], "record");
+        assert_eq!(saved["profiles"][1]["context_window"], 65536);
+        assert_eq!(saved["profiles"][1]["max_output"], 8192);
         assert_eq!(saved["profiles"][0]["reasoning_effort"], "medium");
         assert!(saved["profiles"][0].get("tools").is_none());
         let persisted: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();

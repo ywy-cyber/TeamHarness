@@ -5,6 +5,7 @@ import {isBusyError, openContextReader} from './context.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
 import {chatTools, toolActorView} from './chat-tools.mjs';
 import {observeProviderRejection} from './provider-response-observer.mjs';
+import {skillTool} from './skill-tool.mjs';
 import {composePromptPrefixes} from './prompt-prefixes.mjs';
 
 const fixtureSettings = () => ({
@@ -106,21 +107,22 @@ try {
   if (!allowed.includes('fixture_stop')) throw new Error('tool_permission');
   let promptRequests = 0;
   // 出站拼装时向 Rust 宿主现取 workspace 前缀：文件从宿主持有的根 fd 读，Node 不按路径另开。
-  async function requestWorkspacePrompt() {
+  async function requestWorkspacePrompt(skill) {
     const callId = `workspace-${++promptRequests}`;
     const pending = Promise.withResolvers();
     promptReplies.set(callId, pending);
     const onAbort = () => pending.reject(controller.signal.reason ?? new Error('cancelled'));
     controller.signal.addEventListener('abort', onAbort, {once: true});
+    // 宿主可能正忙于别的成员的长命令；超时是暂态，不得报成权限拒绝。
     const timer = setTimeout(() => pending.reject(Object.assign(new Error('workspace prompt timeout'),
-      {code: 'tool_permission'})), 5000);
+      {code: 'tool_timeout'})), 30000);
     try {
-      emit('prompt_request', {call_id: callId, agent: toolScope.agent});
+      emit('prompt_request', {call_id: callId, agent: toolScope.agent, skill});
       const frame = await pending.promise;
       controller.signal.throwIfAborted();
       if (!frame.ok) throw Object.assign(new Error('workspace prompt unavailable'),
         {code: typeof frame.error === 'string' ? frame.error : 'instructions'});
-      return frame.workspace ?? null;
+      return skill === undefined ? frame.workspace ?? null : frame.skill;
     } finally {
       clearTimeout(timer);
       controller.signal.removeEventListener('abort', onAbort);
@@ -185,6 +187,16 @@ try {
       requireProviderCurrent();
       return toolActorView(reader, options);
     }, request, observed: () => broadcastCursor, workspaceRead}) : gate.tools;
+  if (nativeChat && modelScope.role?.skills?.length) {
+    const fetchSkill = async name => {
+      requireProviderCurrent();
+      const result = await requestWorkspacePrompt(name);
+      requireProviderCurrent();
+      return result;
+    };
+    const skill = skillTool(await fetchSkill(null), fetchSkill);
+    if (skill) tools.push(skill);
+  }
   const preloadNext = () => {
     requireCurrent();
     const batch = reader.readPreload(cursor);
@@ -271,7 +283,8 @@ try {
     // 宿主据此落可查询的系统错误；只取冒号前代码，不把正文/凭据带出去。
     const code = result.error?.split(':')[0]?.trim();
     const current = isCurrent();
-    reason = /^[a-z][a-z0-9_]{0,63}$/.test(code ?? '') ? code
+    const unknownTool = result.events?.some(event => event.type === 'tool_execution_end' && event.result?.details?.unknown === true);
+    reason = unknownTool ? 'unknown_outcome' : /^[a-z][a-z0-9_]{0,63}$/.test(code ?? '') ? code
       : current === undefined ? 'runtime_busy' : current ? 'pi_failed' : 'tool_permission';
   }
 } catch (error) {

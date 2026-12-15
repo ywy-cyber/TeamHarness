@@ -1,5 +1,5 @@
 import path from 'node:path';
-import {config, ensure, loadProfiles} from '../../infrastructure/config.mjs';
+import {ensure, loadProfiles} from '../../infrastructure/config.mjs';
 import {composeSystemPrompt, loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
 
 export const providerConfigEnv = 'TEAMHARNESS_CANDIDATE_PROVIDER_CONFIG';
@@ -25,13 +25,6 @@ export function candidateProvider(filename, {agent, saved, activeProfile, role, 
   ensure(profile && Object.hasOwn(profiles, profile), 'provider_config', '成员未配置模型');
   const base = profiles[profile];
   ensure(base.network === true, 'network_denied', '基座模型未启用网络');
-  if (!role) return withReasoning(withHarness(base));
-  // 新格式记录自带 model；旧记录仍按 profile 从配置解析。
-  const settings = role.model && typeof role.model === 'object' && !Array.isArray(role.model)
-    ? role.model : (Object.hasOwn(profiles, role.profile) ? profiles[role.profile] : undefined);
-  ensure(settings, 'provider_config', '角色引用的模型不可用');
-  ensure(settings.network === true, 'network_denied', '角色模型未启用网络');
-  return withReasoning(withHarness(config({...base, model: settings.name ?? settings.model ?? base.model,
-    api: settings.api, provider_id: settings.provider_id, base_url: settings.base_url,
-    credential_ref: settings.credential_ref, network: settings.network})));
+  ensure(!role || roleProfile, 'provider_config', '成员引用的模型不可用');
+  return withReasoning(withHarness(base));
 }

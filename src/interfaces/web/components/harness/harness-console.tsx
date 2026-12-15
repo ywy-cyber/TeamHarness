@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Activity, PanelRight, Square, Terminal } from "lucide-react";
@@ -7,7 +7,9 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
-import { COMMAND_LABELS, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
+import { COMMAND_LABELS, goalLabels, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
+import { AgentColorsContext, type AgentColors } from "@/lib/agent-theme";
+import { harnessApi } from "@/lib/harness-api";
 import { ChatStream } from "@/components/harness/chat-stream";
 import Link from "next/link";
 import { buttonVariants } from "@/components/ui/button";
@@ -116,6 +118,26 @@ export function HarnessConsole() {
     };
   }, []);
 
+  const [agentColors, setAgentColors] = useState<AgentColors>();
+
+  useEffect(() => {
+    let controller: AbortController | undefined;
+    const load = () => {
+      controller?.abort();
+      const next = new AbortController();
+      controller = next;
+      void harnessApi().read(next.signal).then(config => {
+        if (!next.signal.aborted) setAgentColors(config.agent_colors);
+      }).catch(() => { /* 色彩读取失败不影响用户操作；保留最近一次可用的配置。 */ });
+    };
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      controller?.abort();
+      window.removeEventListener("focus", load);
+    };
+  }, []);
+
   function select(session: Conversation) {
     const url = new URL(location.href);
     if (session.id === "default") url.searchParams.delete("session");
@@ -128,6 +150,7 @@ export function HarnessConsole() {
     <div className="flex h-dvh flex-col font-mono" aria-label="正在加载会话"><LoadingState /></div>
   );
   return (
+    <AgentColorsContext.Provider value={agentColors}>
     <ConversationWorkspace key={current.id} session={current}
       libraryAgents={mergeAgentIds([], libraryVersions.map((version) => version.id))}
       presets={catalog?.presets.map((preset) => preset.id) ?? []}
@@ -145,6 +168,7 @@ export function HarnessConsole() {
           select(session);
         }} />}
     />
+    </AgentColorsContext.Provider>
   );
 }
 
@@ -182,6 +206,15 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     }
     try {
       const result = await send(text, requestId);
+      if (result.kind === "goal" && /^\/goal\s+list$/i.test(command) && result.goals) {
+        toast.info(result.goals.length ? `目标列表（${result.goals.length}）` : "当前会话暂无目标", {
+          description: <div className="max-h-60 overflow-auto">{result.goals.map(goal => (
+            <p key={goal.id}>{goal.id} · {goal.task_id} · {goal.agents.join("、")} · {goalLabels[goal.status]} {goal.round}/{goal.max_rounds}</p>
+          ))}</div>,
+          duration: 12000,
+        });
+        return true;
+      }
       const label = (result.kind && COMMAND_LABELS[result.kind]) || "已发送";
       toast.success(result.deferred ? `${label}（记录模式，未唤醒模型）` : label);
       return true;
@@ -203,7 +236,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   async function handleReception(agent: string, blocked: boolean) {
     try {
       await setReception(agent, blocked);
-      toast.success(blocked ? `${agent} 已屏蔽，当前运行已中止` : `${agent} 已恢复接收，不补投旧消息`);
+      toast.success(blocked ? `${agent} 已暂停活动，当前运行已中止` : `${agent} 已恢复活动，不补投旧消息`);
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : String(reason));
       throw reason;
@@ -316,7 +349,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
                     </div>
                   )
                   : <LoadingState />}
-              <Composer onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
+              <Composer tasks={state?.tasks} onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
                 libraryAgents={libraryAgents} />
             </>
           )}
@@ -347,6 +380,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           </div>
           {state ? (
             <WorkTrace
+              onGoal={handleSend}
               sessionId={session.id}
               state={state}
               onReceptionChange={handleReception}

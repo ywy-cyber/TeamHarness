@@ -7,10 +7,10 @@ use std::{env, fs, path::{Path, PathBuf}};
 
 type Failure = (&'static str, String);
 
-const PROFILE_FIELDS: [&str; 18] = [
+const PROFILE_FIELDS: &[&str] = &[
     "provider_id", "base_url", "api", "model", "credential_ref", "system_prompt",
     "workspace", "timeout_ms", "max_output", "length_retry_max_output", "max_turns",
-    "max_context_chars", "retries", "network", "tools", "compaction", "reasoning_effort",
+    "context_window", "max_context_chars", "retries", "network", "tools", "compaction", "reasoning_effort",
     "permission_mode",
 ];
 const BAZHI_ENDPOINT: &str = "https://ai-api-gateway.app.baizhi.cloud/api/openai";
@@ -137,12 +137,17 @@ fn validate_profile(name: &str, value: &Value) -> Result<Value, Failure> {
     }
     // Defaults and validation mirroring Node `config()`.
     integer_field(value, "timeout_ms", Some(10_000), 300_000)?;
-    let max_output = integer_field(value, "max_output", Some(1_024), 65_536)?;
+    let max_output = integer_field(value, "max_output", Some(1_024), 262_144)?;
+    if let Some(window) = fields.get("context_window") {
+        if !window.as_i64().is_some_and(|n| n > max_output && n <= 2_000_000) {
+            return Err(invalid("context_window 必须大于 max_output 且不超过 2000000"));
+        }
+    }
     integer_field(value, "max_turns", Some(8), 100)?;
-    integer_field(value, "max_context_chars", Some(60_000), 1_000_000)?;
+    integer_field(value, "max_context_chars", Some(60_000), 12_000_000)?;
     if let Some(value) = fields.get("length_retry_max_output") {
         let amount = value.as_i64().ok_or_else(|| invalid("非法 length_retry_max_output"))?;
-        if amount <= 0 || amount > 65_536 { return Err(invalid("非法 length_retry_max_output")); }
+        if amount <= 0 || amount > 262_144 { return Err(invalid("非法 length_retry_max_output")); }
     }
     if let Some(compaction) = fields.get("compaction") {
         let Some(object) = compaction.as_object() else { return Err(invalid("compaction 须为明确对象")); };
@@ -192,6 +197,19 @@ fn validate_profile(name: &str, value: &Value) -> Result<Value, Failure> {
     Ok(Value::Object(normalized))
 }
 
+pub(crate) fn resolve_profile(document: &Value, name: &str, profile: &Value) -> Result<Value, Failure> {
+    let mut fields = profile.as_object().cloned().ok_or_else(|| invalid("模型配置须为对象"))?;
+    let provider = fields.remove("provider").and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid(format!("模型 {name} 须引用供应商")))?;
+    let connection = document["providers"][&provider].as_object()
+        .ok_or_else(|| invalid(format!("模型 {name} 引用不存在的供应商")))?;
+    for key in ["provider_id", "base_url", "api", "credential_ref", "network"] {
+        if fields.contains_key(key) { return Err(invalid("连接配置须定义在供应商层")); }
+        if let Some(value) = connection.get(key) { fields.insert(key.to_owned(), value.clone()); }
+    }
+    Ok(Value::Object(fields))
+}
+
 pub fn check_config(config: &Path) -> Result<(Value, PathBuf), Failure> {
     let document: Value = serde_json::from_slice(&fs::read(config).map_err(|error| invalid(error.to_string()))?)
         .map_err(|error| invalid(error.to_string()))?;
@@ -202,7 +220,7 @@ pub fn check_config(config: &Path) -> Result<(Value, PathBuf), Failure> {
     let mut workspaces = std::collections::BTreeSet::new();
     let mut workspace_path = None;
     for (name, profile) in profiles {
-        let normalized = validate_profile(name, profile)?;
+        let normalized = validate_profile(name, &resolve_profile(&document, name, profile)?)?;
         let path = normalized["workspace"].as_str().ok_or_else(|| invalid("workspace 路径无效"))?.to_owned();
         workspaces.insert(path.clone());
         workspace_path = Some(PathBuf::from(path));
@@ -256,6 +274,37 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn document(mut model: Value) -> Value {
+        let fields = model.as_object_mut().unwrap();
+        let mut provider = serde_json::Map::new();
+        for key in ["provider_id", "base_url", "api", "credential_ref", "network"] {
+            if let Some(value) = fields.remove(key) { provider.insert(key.into(), value); }
+        }
+        fields.insert("provider".into(), json!("test"));
+        json!({"active":"p","providers":{"test":provider},"profiles":{"p":model}})
+    }
+
+    #[test]
+    fn one_provider_resolves_distinct_model_budgets() {
+        let (root, workspace) = fixture();
+        let mut config = document(profile(&workspace));
+        for (name, window, output, effort) in [("p",8192,1024,"low"),("q",1048576,262144,"high")] {
+            let mut model = config["profiles"]["p"].clone();
+            model["model"] = json!(name);
+            model["context_window"] = json!(window);
+            model["max_output"] = json!(output);
+            model["reasoning_effort"] = json!(effort);
+            config["profiles"][name] = model;
+            let resolved = resolve_profile(&config,name,&config["profiles"][name]).unwrap();
+            assert_eq!(resolved["context_window"],window);
+            assert_eq!(resolved["max_output"],output);
+            assert_eq!(resolved["reasoning_effort"],effort);
+            assert_eq!(resolved["base_url"], config["providers"]["test"]["base_url"]);
+            validate_profile(name,&resolved).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn fixture() -> (PathBuf, PathBuf) {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let directory = std::env::temp_dir().join(format!("teamharness-config-{}-{stamp}", std::process::id()));
@@ -276,7 +325,7 @@ mod tests {
         unsafe { std::env::set_var("HARNESS_CONFIG_TEST_KEY", "fixture-key"); }
         let (directory, workspace) = fixture();
         let config = directory.join("config.json");
-        fs::write(&config, json!({"active":"p", "profiles":{"p": profile(&workspace)}}).to_string()).unwrap();
+        fs::write(&config, document(profile(&workspace)).to_string()).unwrap();
         let (presets, resolved) = check_config(&config).unwrap();
         assert_eq!(resolved, workspace);
         let presets = presets.as_array().unwrap();
@@ -295,7 +344,7 @@ mod tests {
         let mut profile = profile(&workspace);
         profile["credential_ref"] = json!("env:HARNESS_CONFIG_FILE_KEY");
         let config = directory.join("config.json");
-        fs::write(&config, json!({"active":"p", "profiles":{"p": profile}}).to_string()).unwrap();
+        fs::write(&config, document(profile).to_string()).unwrap();
         fs::write(directory.join("teamharness.credentials.json"),
             r#"{"HARNESS_CONFIG_FILE_KEY":"saved-key"}"#).unwrap();
         let (presets, _) = check_config(&config).expect("saved credential should mark profile ready");
@@ -310,19 +359,19 @@ mod tests {
         let config = directory.join("config.json");
         let mut bad = profile(&workspace);
         bad["base_url"] = json!("http://example.invalid/v1");
-        fs::write(&config, json!({"active":"p", "profiles":{"p": bad}}).to_string()).unwrap();
+        fs::write(&config, document(bad).to_string()).unwrap();
         assert_eq!(check_config(&config).unwrap_err().0, "config");
         let mut bad = profile(&workspace);
         bad["extra"] = json!(1);
-        fs::write(&config, json!({"active":"p", "profiles":{"p": bad}}).to_string()).unwrap();
+        fs::write(&config, document(bad).to_string()).unwrap();
         assert!(check_config(&config).is_err());
         let mut bad = profile(&workspace);
         bad["credential_ref"] = json!("env:HARNESS_CONFIG_TEST_MISSING");
-        fs::write(&config, json!({"active":"p", "profiles":{"p": bad}}).to_string()).unwrap();
+        fs::write(&config, document(bad).to_string()).unwrap();
         assert!(check_config(&config).is_err());
         let mut bad = profile(&workspace);
         bad["workspace"] = json!(directory.join("missing"));
-        fs::write(&config, json!({"active":"p", "profiles":{"p": bad}}).to_string()).unwrap();
+        fs::write(&config, document(bad).to_string()).unwrap();
         assert!(check_config(&config).is_err());
         unsafe { std::env::remove_var("HARNESS_CONFIG_TEST_KEY"); }
         let _ = fs::remove_dir_all(directory);

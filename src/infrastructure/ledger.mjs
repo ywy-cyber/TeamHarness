@@ -619,7 +619,7 @@ export class Ledger {
     const to = DIRECT_KIND.has(kind) ? normalizeTargets(targets) : targets.map(text).filter(Boolean);
     if (DIRECT_KIND.has(kind)) {
       ensure(!to.includes(actor), 'targets', '不能向自己发送点对点消息');
-      for (const target of to) ensure(!this.isAgentBlocked(target), 'agent_blocked', `Agent ${target} 已被屏蔽，消息未投递`);
+      for (const target of to) ensure(!this.isAgentBlocked(target), 'agent_blocked', `Agent ${target} 已暂停活动，消息未投递`);
     }
     if (replyTo) ensure(this.getMessage(replyTo), 'not_found', `被回复消息不存在: ${replyTo}`);
     let task = null;

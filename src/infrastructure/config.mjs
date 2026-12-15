@@ -14,7 +14,7 @@ export function ensure(condition, code, message) {
 }
 
 const fields = new Set(['provider_id', 'base_url', 'api', 'model', 'credential_ref', 'system_prompt',
-  'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
+  'context_window', 'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
   'retries', 'network', 'tools', 'compaction', 'reasoning_effort', 'permission_mode']);
 const projectFields = new Set(['system_prompt', 'timeout_ms', 'max_output', 'max_turns', 'max_context_chars']);
 const envReference = /^env:[A-Z_][A-Z0-9_]*$/;
@@ -78,14 +78,17 @@ export function config(input, project = {}, explicit = {}) {
     'config', 'base_url 必须是无凭据/查询参数的 HTTPS URL');
   ensure(envReference.test(result.credential_ref) || isBaizhiCredential(result), 'credential',
     '凭据须引用 env:变量名，或使用百智云官方端点专用的 auth_tokens 引用');
-  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', 1024, 65536],
-    ['max_turns', 8, 100], ['max_context_chars', 60000, 1000000]]) {
+  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', 1024, 262144],
+    ['max_turns', 8, 100], ['max_context_chars', result.context_window ? Math.min(result.context_window * 6, 12000000) : 60000, 12000000]]) {
     result[field] ??= fallback;
     ensure(Number.isInteger(result[field]) && result[field] > 0 && result[field] <= ceiling, 'config', `非法 ${field}`);
   }
+  if (result.context_window !== undefined) ensure(Number.isInteger(result.context_window) &&
+    result.context_window <= 2_000_000 && result.context_window > result.max_output,
+    'config', 'context_window 必须大于 max_output 且不超过 2000000');
   if (result.length_retry_max_output !== undefined) {
     ensure(Number.isInteger(result.length_retry_max_output) && result.length_retry_max_output > 0 &&
-      result.length_retry_max_output <= 65536, 'config', '非法 length_retry_max_output');
+      result.length_retry_max_output <= 262144, 'config', '非法 length_retry_max_output');
   }
   if (result.compaction !== undefined) {
     const value = result.compaction;
@@ -127,18 +130,29 @@ export function config(input, project = {}, explicit = {}) {
   return result;
 }
 
+export function resolveProfile(document, name) {
+  const model = document.profiles?.[name];
+  ensure(model && typeof model.provider === 'string' && Object.hasOwn(document.providers ?? {}, model.provider),
+    'config', `模型 ${name} 须引用已有供应商`);
+  const {provider, ...settings} = model;
+  const connection = document.providers[provider];
+  const keys = ['provider_id', 'base_url', 'api', 'credential_ref', 'network'];
+  ensure(keys.every(key => !Object.hasOwn(settings, key)), 'config', '连接配置须定义在供应商层');
+  return config({...settings, ...Object.fromEntries(keys.map(key => [key, connection[key]]))});
+}
+
 export function loadConfig(filename, profile) {
   const document = JSON.parse(fs.readFileSync(filename, 'utf8'));
   const name = profile || document.active;
   ensure(document.profiles && Object.hasOwn(document.profiles, name), 'config', `配置不存在: ${name}`);
-  return config(document.profiles[name]);
+  return resolveProfile(document, name);
 }
 
 export function loadProfiles(filename) {
   const document = JSON.parse(fs.readFileSync(filename, 'utf8'));
   ensure(document.profiles && typeof document.profiles === 'object' && !Array.isArray(document.profiles),
     'config', 'profiles须为命名配置对象');
-  const profiles = Object.fromEntries(Object.entries(document.profiles).map(([name, value]) => [name, config(value)]));
+  const profiles = Object.fromEntries(Object.entries(document.profiles).map(([name]) => [name, resolveProfile(document, name)]));
   ensure(Object.hasOwn(profiles, document.active), 'config', 'active须引用已有profile');
   const presets = document.agent_presets ?? {};
   ensure(presets && typeof presets === 'object' && !Array.isArray(presets),
