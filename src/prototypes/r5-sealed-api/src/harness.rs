@@ -9,6 +9,7 @@ use crate::{Reply, operations, storage};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
@@ -17,7 +18,7 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use teamharness_permission_policy as policy;
 
-const HARNESS_FIELDS: [&str; 3] = ["system_prompt", "profiles", "expected_revision"];
+const HARNESS_FIELDS: [&str; 4] = ["system_prompt", "profiles", "pi_root", "expected_revision"];
 const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high", "max"];
 const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】
 
@@ -47,6 +48,75 @@ const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高�
 static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*$").unwrap());
 static PROFILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,32}$").unwrap());
 static HTTPS_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[^\s/]+(/[^\s]*)?$").unwrap());
+
+/// Pi 模块根需要的三个模块（`pi.mjs` 运行时同样按这三个名字解析）。
+const PI_MODULES: [&str; 3] = ["pi-coding-agent", "pi-agent-core", "pi-ai"];
+const PI_MODULE_VERSION: &str = "1.7.0";
+
+/// 某个目录作为 Pi 模块根时的缺口；空表示可用。
+fn pi_root_gaps(root: &Path) -> Vec<String> {
+    PI_MODULES.iter().filter_map(|name| {
+        let manifest = root.join(name).join("package.json");
+        let Ok(bytes) = fs::read(&manifest) else { return Some(format!("{name}（缺 package.json）")); };
+        let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+            return Some(format!("{name}（package.json 无法解析）"));
+        };
+        let version = document.get("version").and_then(Value::as_str).unwrap_or("");
+        (version != PI_MODULE_VERSION).then(|| format!("{name}（版本 {version}，需 {PI_MODULE_VERSION}）"))
+    }).collect()
+}
+
+fn home_directory() -> Option<PathBuf> {
+    env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).map(PathBuf::from)
+}
+
+/// 探测顺序：环境变量 → 仓库 `var/pi` → npm 全局（macOS/Linux）→ `%APPDATA%\npm`（Windows）。
+/// 同一来源既查平铺布局，也查 `pi-coding-agent` 自带 `node_modules` 的嵌套布局。
+fn pi_root_candidates(config: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Some(value) = env::var_os("PI_MODULES_ROOT") {
+        candidates.push(("环境变量 PI_MODULES_ROOT", PathBuf::from(value)));
+    }
+    if let Some(repository) = config.parent().and_then(Path::parent) {
+        candidates.push(("仓库 var/pi", repository.join("var/pi/node_modules/@earendil-works")));
+    }
+    let mut bases: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Some(home) = home_directory() {
+        bases.push(("npm 全局 ~/.npm-global", home.join(".npm-global/lib/node_modules/@earendil-works")));
+    }
+    bases.push(("npm 全局 /usr/local/lib", PathBuf::from("/usr/local/lib/node_modules/@earendil-works")));
+    if let Some(appdata) = env::var_os("APPDATA") {
+        bases.push(("Windows %APPDATA%\\npm", PathBuf::from(appdata).join("npm/node_modules/@earendil-works")));
+    }
+    for (label, base) in bases {
+        candidates.push((label, base.clone()));
+        candidates.push((label, base.join("pi-coding-agent/node_modules/@earendil-works")));
+    }
+    candidates
+}
+
+fn pi_root_view(config: &Path, document: &Value) -> Value {
+    let configured = document.get("pi_root").and_then(Value::as_str).map(str::trim)
+        .filter(|value| !value.is_empty()).map(str::to_owned);
+    let candidates: Vec<Value> = pi_root_candidates(config).into_iter().filter_map(|(label, path)| {
+        if !path.is_dir() { return None; }
+        let gaps = pi_root_gaps(&path);
+        Some(json!({"label": label, "path": path.display().to_string(),
+            "complete": gaps.is_empty(), "missing": gaps}))
+    }).collect();
+    let detected = candidates.iter().find(|candidate| candidate["complete"] == json!(true))
+        .and_then(|candidate| candidate["path"].as_str()).map(str::to_owned);
+    let value = configured.clone().or_else(|| detected.clone());
+    let gaps: Vec<String> = value.as_deref().map(|path| pi_root_gaps(Path::new(path))).unwrap_or_default();
+    json!({
+        "value": value,
+        "source": if configured.is_some() { "config" } else if detected.is_some() { "detected" } else { "unset" },
+        "detected": detected,
+        "valid": value.is_some() && gaps.is_empty(),
+        "missing": gaps,
+        "candidates": candidates,
+    })
+}
 
 fn fail(message: impl Into<String>) -> (&'static str, String) {
     ("config", message.into())
@@ -209,6 +279,7 @@ pub fn view(config: &Path, editable: bool) -> Reply {
         "available_tools": available,
         "tool_catalog": operations::tool_catalog(),
         "active": document.get("active").cloned().unwrap_or(Value::Null),
+        "pi_root": pi_root_view(config, &document),
     }))
 }
 
@@ -289,7 +360,7 @@ pub fn patch(config: &Path, body: &Value, referenced: &BTreeSet<String>, editabl
     if !editable { return Err(fail("当前没有可写的部署配置")); }
     let Some(object) = body.as_object() else { return Err(fail("请求体必须是对象")); };
     if object.keys().any(|key| !HARNESS_FIELDS.contains(&key.as_str())) {
-        return Err(fail("Harness 管理只接受 system_prompt、profiles 与 expected_revision"));
+        return Err(fail("Harness 管理只接受 system_prompt、profiles、pi_root 与 expected_revision"));
     }
     let current_revision = revision(config);
     if let Some(expected) = object.get("expected_revision") {
@@ -320,6 +391,26 @@ pub fn patch(config: &Path, body: &Value, referenced: &BTreeSet<String>, editabl
         for name in &removals { updated.remove(name); }
         let credentials_path = credentials_path(config).ok_or_else(|| fail("配置路径没有父目录"))?;
         credentials_change = Some((credentials_path, old_bytes, updated, additions, removals));
+    }
+    if let Some(value) = object.get("pi_root") {
+        let raw = value.as_str().map(str::trim).filter(|value| !value.is_empty());
+        match (value, raw) {
+            (Value::Null, _) | (Value::String(_), None) => {
+                if let Some(fields) = document.as_object_mut() { fields.remove("pi_root"); }
+            }
+            (Value::String(_), Some(path)) => {
+                let directory = PathBuf::from(path);
+                if !directory.is_dir() {
+                    return Err(fail(format!("Pi 模块根必须是已有目录：{path}")));
+                }
+                let gaps = pi_root_gaps(&directory);
+                if !gaps.is_empty() {
+                    return Err(fail(format!("Pi 模块根缺少必需模块：{}", gaps.join("、"))));
+                }
+                document["pi_root"] = json!(directory.display().to_string());
+            }
+            (_, _) => return Err(fail("pi_root 须为字符串路径，或传 null 清空")),
+        }
     }
     validate_profile_document(&document)?;
     let text = format!("{}\n", serde_json::to_string_pretty(&document).map_err(storage)?);

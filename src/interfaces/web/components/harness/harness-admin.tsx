@@ -33,6 +33,7 @@ export function HarnessSettings() {
   const [draft, setDraft] = useState("");
   const [profiles, setProfiles] = useState<HarnessProfileDraft[]>([]);
   const [newName, setNewName] = useState("");
+  const [piRoot, setPiRoot] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
@@ -44,6 +45,7 @@ export function HarnessSettings() {
       setConfig(result);
       setDraft(result.system_prompt.prompt);
       setProfiles(toDraft(result));
+      setPiRoot(result.pi_root?.value ?? "");
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason));
     });
@@ -80,12 +82,25 @@ export function HarnessSettings() {
     } finally { setBusy(false); }
   }
 
+  async function savePiRoot(value: string | null) {
+    if (!config || busy) return;
+    setBusy(true); setError(""); setSaved("");
+    try {
+      const next = await harnessApi().savePiRoot(value, config.revision);
+      setConfig(next);
+      setPiRoot(next.pi_root?.value ?? "");
+      setSaved(value ? "Pi 模块根已保存" : "已清空，回退到自动探测");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setBusy(false); }
+  }
+
   return (
     <main className="mx-auto h-dvh w-[min(96vw,100rem)] overflow-y-auto overscroll-contain pb-16 text-foreground">
       <header className="sticky top-0 z-10 mb-5 flex flex-wrap items-center gap-4 border-b border-border bg-background/95 py-4 backdrop-blur">
         <Link href={session ? `/?session=${encodeURIComponent(session)}` : "/"} className="flex items-center gap-1 text-sm text-primary"><ArrowLeft className="size-4" />返回对话</Link>
         <h1 className="text-lg font-semibold">Harness 管理</h1>
-        <nav className="ml-auto flex gap-4 text-sm text-muted-foreground"><a href="#providers">模型供应商</a><a href="#agents">Agents 仓库</a><a href="#prompt">宏观提示词</a></nav>
+        <nav className="ml-auto flex gap-4 text-sm text-muted-foreground"><a href="#providers">模型供应商</a><a href="#agents">Agents 仓库</a><a href="#prompt">宏观提示词</a><a href="#piroot">Pi 模块根</a></nav>
         {saved && <span role="status" className="text-sm text-primary">{saved}</span>}
         {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
       </header>
@@ -184,6 +199,36 @@ export function HarnessSettings() {
             <div className="flex flex-wrap items-center gap-2">
               <Button type="button" size="sm" disabled={busy || !config.system_prompt.editable || !draft.trim()}
                 onClick={() => void saveSystemPrompt()}>{busy ? "保存中…" : "保存宏观提示词"}</Button>
+            </div>
+          </section>
+          <section id="piroot" className="scroll-mt-24 space-y-3 rounded-xl border border-border bg-card p-4 sm:p-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold">04 · Pi 模块根</h3>
+              <span className="text-muted-foreground">
+                {config.pi_root?.source === "config" ? "已保存" :
+                  config.pi_root?.source === "detected" ? "自动探测" : "未探测到"}
+                {" · "}{config.pi_root?.valid ? "可用" : "不可用"}
+              </span>
+              {(config.pi_root?.missing?.length ?? 0) > 0 && (
+                <span className="text-rose-300">缺 {config.pi_root?.missing.join("、")}</span>
+              )}
+            </div>
+            <label className="space-y-1">
+              <span className="block text-muted-foreground">
+                PI_MODULES_ROOT（需包含 pi-coding-agent、pi-agent-core、pi-ai 1.7.0）
+              </span>
+              <input className={fieldClass} value={piRoot} aria-label="Pi 模块根" disabled={busy}
+                placeholder={config.pi_root?.detected ?? "未探测到默认安装位置，请手动填写"}
+                onChange={event => setPiRoot(event.target.value)} />
+            </label>
+            {config.pi_root?.detected && config.pi_root.detected !== piRoot && (
+              <p className="text-muted-foreground">自动探测：{config.pi_root.detected}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" size="sm" disabled={busy || !piRoot.trim()}
+                onClick={() => void savePiRoot(piRoot.trim())}>{busy ? "保存中…" : "保存 Pi 模块根"}</Button>
+              <Button type="button" size="sm" variant="ghost" disabled={busy || !config.pi_root?.value}
+                onClick={() => void savePiRoot(null)}>清空（回退自动探测）</Button>
             </div>
           </section>
 

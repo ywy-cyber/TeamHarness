@@ -84,8 +84,16 @@ for (const file of [server, host, worker, config, rootDb, path.join(web, 'index.
   }
 }
 fs.mkdirSync(runDir, {recursive: true});
+// Harness 管理里保存的 Pi 模块根优先，其次环境变量，最后用仓库内 var/pi 默认布局。
+const configuredPiRoot = (() => {
+  try {
+    const document = JSON.parse(fs.readFileSync(config, 'utf8'));
+    return typeof document.pi_root === 'string' ? document.pi_root.trim() : '';
+  } catch { return ''; }
+})();
 const env = {...process.env,
-  PI_MODULES_ROOT: process.env.PI_MODULES_ROOT || path.join(root, 'var/pi/node_modules/@earendil-works')};
+  PI_MODULES_ROOT: process.env.PI_MODULES_ROOT || configuredPiRoot ||
+    path.join(root, 'var/pi/node_modules/@earendil-works')};
 credentialsInto(env);
 const args = [
   'serve-operations', '--approve-write-root', rootDb, config, web, String(port),

@@ -31,9 +31,18 @@ const editTool = {
   parameters: {type: 'object', properties: {path: {type: 'string'}, old: {type: 'string'},
     replacement: {type: 'string'}}, required: ['path', 'old', 'replacement'], additionalProperties: false},
 };
+const execPaths = new Map(['/bin/pwd', '/bin/echo', '/usr/bin/true', '/usr/bin/false']
+  .map(path => [path.split('/').pop(), path]));
+const execUsage = 'command 填可执行文件绝对路径，不拼接参数；args 为字符串数组，无参数传 []。示例：{"command":"/bin/pwd","args":[]}';
+const execPolicy = `workspace-write 仅允许 ${[...execPaths.values()].join('、')}，仅 echo 可带参数。`;
+function execError(code) {
+  if (code === 'arguments') return `${execUsage} 路径最多 1024 字节，参数最多 64 个、合计 2000 字节，不能含 NUL。`;
+  if (code === 'tool_permission' || code === 'exec_denied') return `命令或参数被执行策略拒绝。${execPolicy}`;
+}
+
 const execTool = {
   name: 'exec', label: 'exec',
-  description: '在宿主工作区执行白名单命令，不提供 shell 解释器；白名单放宽仅 full-access 档位',
+  description: `在宿主工作区执行命令。${execUsage} ${execPolicy}`,
   parameters: {type: 'object', properties: {command: {type: 'string'},
     args: {type: 'array', items: {type: 'string'}}}, required: ['command', 'args'], additionalProperties: false},
 };
@@ -92,14 +101,17 @@ export function chatTools({actor, settings, memberSettings, grantedTools, view, 
         try {
           const clean = directTools.has(tool.name) ? {...args, text: redact(args.text),
             ...(args.points ? {points: args.points.map(redact)} : {})} :
-            tool.name === 'handoff' || ledgerToolsViaHost.has(tool.name) ? redactValue(args) : args;
+            tool.name === 'handoff' || ledgerToolsViaHost.has(tool.name) ? redactValue(args) :
+            tool.name === 'exec' && execPaths.has(args.command)
+              ? {...args, command: execPaths.get(args.command)} : args;
           const result = await request(tool.name, callId, clean, observed());
           const endTurn = tool.name === 'satisfy_item' && result.wait != null;
           return {content: [{type: 'text', text: JSON.stringify(result)}], details: {ok: true, endTurn}};
         } catch (error) {
           const code = error.code ?? 'tool_permission';
           const required = code === 'greeting_reply_required';
-          const handoffError = tool.name === 'handoff' ? handoffErrors.get(code) : undefined;
+          const toolError = tool.name === 'handoff' ? handoffErrors.get(code) :
+            tool.name === 'exec' ? execError(code) : undefined;
           const ledgerError = ledgerToolsViaHost.has(tool.name) && recoverableToolCodes.has(code);
           const readError = ['read', 'write', 'edit', 'exec'].includes(tool.name);
           // 提示词工具的前置条件/授权/大小类拒绝是可解释、可恢复的：模型应能向用户说明后收尾，
@@ -112,9 +124,9 @@ export function chatTools({actor, settings, memberSettings, grantedTools, view, 
           const statusWrite = args.status !== undefined && ['create', 'update', 'edit'].includes(args.action);
           return {content: [{type: 'text', text: required
             ? 'greeting_reply_required: 先调用 broadcast_to_team（audience=user）简短回应用户问候，再停止。'
-            : `${code}: ${handoffError ?? (ledgerError && statusWrite ? 'status 仅用于列表筛选，状态由结项或核查流程管理' : '工具请求失败')}`}],
+            : `${code}: ${toolError ?? (ledgerError && statusWrite ? 'status 仅用于列表筛选，状态由结项或核查流程管理' : '工具请求失败')}`}],
           details: {ok: false, code, recoverable: required || ledgerError || readError || promptError ||
-            handoffError !== undefined, advisory}};
+            toolError !== undefined, advisory}};
         }
       },
     };

@@ -96,6 +96,8 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 
 直接复用已安装 Pi coding-agent 的 `prepareCompaction`、`compact`、`buildSessionProjection` 和 `convertToLlm`，不维护另一套切分或摘要提示词。除 agent-core/pi-ai 外，现在压缩功能同样需要 `PI_MODULES_ROOT` 下的 `pi-coding-agent@1.7.0`。
 
+**Pi 模块根现在由 Harness 管理页管理**：`GET /api/v2/harness` 的 `pi_root` 给出生效值、来源（`config`/`detected`/`unset`）、自动探测结果与各候选的缺口清单；`PATCH` 收 `{"pi_root":"<路径>"}`（传 `null` 清空，回到自动探测）。探测顺序为 环境变量 `PI_MODULES_ROOT` → 仓库 `var/pi/node_modules/@earendil-works` → npm 全局（`~/.npm-global`、`/usr/local/lib`）→ Windows `%APPDATA%\npm`，每个来源同时查平铺布局与 `pi-coding-agent` 自带 `node_modules` 的嵌套布局。保存后由宿主在每次派发 worker 时注入，**改完不必重启服务**；`rust-service.mjs` 启动时也按「配置值 → 环境变量 → 仓库默认」取根。
+
 - `/compact @Agent [摘要侧重点]` 只排入非主要消息，不唤醒成员，待下次运行时投递。需要立即发起手动压缩时，接口为 `POST /api/v2/conversations/:session/agents/:agent/compact`，正文 `{}` 或 `{"instructions":"保留当前目标"}`。空闲且未屏蔽时可用；无足够旧历史返回 `not_needed`。摘要调用模型会消耗 token。
 - 取消：手动压缩登记独立取消控制器；`/stop`、屏蔽、移除成员和定向 `@` 打断会取消对应摘要请求。取消不替代提交闸门，迟到结果仍须通过代次、配置与历史版本校验。网络实现若忽略取消信号，任务会保留锁直到实际结束，不冒报完成；无法保证供应商服务器立即停止生成或计费。本地 HTTP 断连已测，真实供应商计费未测。此任务生命周期改进参考 [Codex CompactTask](https://github.com/openai/codex/blob/main/codex-rs/core/src/tasks/compact.rs) 的取消令牌设计，不代表整个 Harness 已与 Codex 对齐。
 - 自动：在供应商 profile 显式配置 `compaction`，例如 `{"enabled":true,"contextWindow":65536,"reserveTokens":16384,"keepRecentTokens":20000}`。窗口必须按实际模型填写；示例不代表模型能力检测结果。未配置时不自动触发。项目覆盖层不可扩大该配置。

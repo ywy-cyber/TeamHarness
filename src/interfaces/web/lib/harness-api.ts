@@ -163,6 +163,22 @@ export interface HarnessProfileDraft {
   key?: string;
 }
 export type ToolEntry = import("./contracts.generated").MemberTool;
+/** Pi 模块根（PI_MODULES_ROOT）的探测结果；配置值与自动探测值分开给出。 */
+export interface HarnessPiRootCandidate {
+  label: string;
+  path: string;
+  complete: boolean;
+  missing: string[];
+}
+export interface HarnessPiRoot {
+  /** 生效值：配置里保存过就是配置值，否则是自动探测值。 */
+  value: string | null;
+  source: "config" | "detected" | "unset";
+  detected: string | null;
+  valid: boolean;
+  missing: string[];
+  candidates: HarnessPiRootCandidate[];
+}
 export interface HarnessConfig {
   tool_catalog: ToolEntry[];
   config_file: string | null;
@@ -172,6 +188,7 @@ export interface HarnessConfig {
   /** 可注册工具全集；旧服务没有该字段。 */
   available_tools?: string[];
   active: string | null;
+  pi_root?: HarnessPiRoot;
 }
 export function harnessApi() {
   return {
@@ -181,6 +198,9 @@ export function harnessApi() {
         ...(revision ? {expected_revision: revision} : {})})}),
     saveProfiles: (profiles: HarnessProfileDraft[], revision?: string) => request<HarnessConfig>("v2/harness", {
       method: "PATCH", body: JSON.stringify({profiles,
+        ...(revision ? {expected_revision: revision} : {})})}),
+    savePiRoot: (piRoot: string | null, revision?: string) => request<HarnessConfig>("v2/harness", {
+      method: "PATCH", body: JSON.stringify({pi_root: piRoot,
         ...(revision ? {expected_revision: revision} : {})})}),
   };
 }
