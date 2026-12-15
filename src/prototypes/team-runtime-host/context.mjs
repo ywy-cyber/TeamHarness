@@ -36,6 +36,9 @@ function canonicalIdentity(file) {
 }
 
 export function openContextReader(file, {id, generation, owner, operation}) {
+  const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
+  file = stripVerbose(file);
+  if (operation) operation = {...operation, root: stripVerbose(operation.root)};
   const directory = dirname(file);
   const savedId = operation ? operation.session === 'default' ? undefined : savedName.exec(basename(file))?.[1]
     : extname(directory) === '.conversations' && extname(dirname(directory)) === '.r5-runtime' &&
@@ -83,7 +86,8 @@ export function openContextReader(file, {id, generation, owner, operation}) {
     db.close();
     throw busyError(error);
   }
-  const ledger = Object.assign(Object.create(Ledger.prototype), {db, teamId});
+  const ledger = Object.assign(Object.create(Ledger.prototype), {db, teamId,
+    store: {get, database: db}});
   const activeMember = db.prepare('SELECT 1 FROM ledger_roster WHERE team_id=? AND agent=? AND active=1');
 
   function read(project) {
@@ -151,7 +155,14 @@ export function openContextReader(file, {id, generation, owner, operation}) {
         catalog.close();
       }
     }
-    return {agent, saved: Boolean(savedId), activeProfile: get('active-profile'), role: library?.get(agent),
+    const baseRole = library?.get(agent);
+    const overrides = get(`agent-settings:${agent}`);
+    const role = baseRole && typeof baseRole === 'object' ? {...baseRole} : baseRole;
+    if (role && overrides && typeof overrides === 'object') {
+      if (typeof overrides.personal_prompt === 'string') role.personal_prompt = overrides.personal_prompt;
+      if (typeof overrides.reasoning_effort === 'string') role.reasoning_effort = overrides.reasoning_effort;
+    }
+    return {agent, saved: Boolean(savedId), activeProfile: get('active-profile'), role,
       libraryIds: library ? [...library.keys()] : []};
   }
 

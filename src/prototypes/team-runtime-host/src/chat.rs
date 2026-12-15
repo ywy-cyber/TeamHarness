@@ -44,6 +44,11 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> 
             (SELECT agent FROM ledger_roster WHERE team_id=? AND active=1 ORDER BY agent)", &[Text(team)])?;
         let agents: Vec<String> = serde_json::from_str(&targets).map_err(|error| error.to_string())?;
         if agents.is_empty() { return Err("empty roster".into()); }
+        let dispatch_agents: Vec<String> = serde_json::from_str(&db.text(
+            c"SELECT json_group_array(agent) FROM (SELECT agent FROM ledger_roster
+                WHERE team_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM records
+                    WHERE key='agent-reception:'||agent AND json_extract(value,'$.blocked')=1)
+                ORDER BY agent)", &[Text(team)])?).map_err(|error| error.to_string())?;
         let everyone = mentions.iter().any(|name| name == "all");
         let interrupted: Vec<_> = agents.iter().filter(|agent| everyone || mentions.contains(&agent.to_lowercase())).collect();
         let global_stop = interrupted.len() == agents.len();
@@ -96,7 +101,7 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> 
             }
         }
         let context = json!({"chatSeq":seq,"replyMode":mode}).to_string();
-        for agent in &agents {
+        for agent in &dispatch_agents {
             db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES (?,?,?,'pending')",
                 &[Integer(generation), Text(agent), Text(&context)])?;
         }

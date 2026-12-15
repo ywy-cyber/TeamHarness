@@ -92,6 +92,7 @@ pub(super) fn event(host: &Host<'_>, raw: &str, requested: &[String], task_id: O
         if dispatched {
             let context = json!({"taskId":task_id,"eventId":id}).to_string();
             for agent in &eligible {
+                if crate::reception::blocked(&host.db, agent)? { continue; }
                 host.db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES (?,?,?,'pending')",
                     &[Integer(generation), Text(agent), Text(&context)])?;
             }

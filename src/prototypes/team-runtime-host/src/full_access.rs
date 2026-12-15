@@ -4,7 +4,7 @@
 //! 仍然保留的护栏（不是沙箱，是"别把路径写歪"）：
 //! - 路径必须是普通、非空、无 NUL；叶子不能是 `.`/`..`；
 //! - 父目录必须已存在（不自动建目录），解析后按真实路径拼接；
-//! - 叶子经 `O_NOFOLLOW` 打开，符号链接与多硬链接一律拒绝；
+//! - 叶子拒绝符号链接/重解析点与多硬链接；
 //! - 单文件上限沿用 `workspace_write::MAX_BYTES`（20000 字节），读同样受限且必须是 UTF-8。
 //!
 //! 真正的闸门在档位与操作员闸门（`permission_policy::Gate`）上：没有
@@ -12,10 +12,12 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: usize = crate::workspace_write::MAX_BYTES;
+#[cfg(unix)]
 const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// 解析目标为 `(规范父目录, 叶子名)`；父目录不存在、路径非法或叶子越界一律拒绝。
@@ -33,24 +35,23 @@ fn resolve(cwd: &Path, raw: &str) -> Result<(PathBuf, String), String> {
     if !directory.is_dir() {
         return Err("path".into());
     }
+    #[cfg(windows)]
+    let directory = crate::platform::normalize_canonical(&directory);
     Ok((directory, leaf))
 }
 
-fn existing_regular(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() || nlink(&metadata) != 1 {
+fn checked_regular(path: &Path, allow_missing: bool, single_link: bool) -> Result<Option<crate::platform::FileInfo>, String> {
+    match crate::platform::file_info(path) {
+        Ok(info) => {
+            if info.reparse || !info.is_file || (single_link && info.links != 1) {
                 return Err("tool_permission".into());
             }
-            Ok(())
+            Ok(Some(info))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_missing => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("path".into()),
         Err(_) => Err("tool_permission".into()),
     }
-}
-
-fn nlink(metadata: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::nlink(metadata)
 }
 
 /// 写文件；返回写入字节数。父目录不存在、叶子是符号链接/硬链接或超限时拒绝。
@@ -60,11 +61,15 @@ pub fn write(cwd: &Path, raw: &str, content: &[u8]) -> Result<usize, String> {
     }
     let (directory, leaf) = resolve(cwd, raw)?;
     let path = directory.join(&leaf);
-    existing_regular(&path)?;
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
-        .custom_flags(FLAGS).open(&path).map_err(|_| "tool_permission".to_owned())?;
+    checked_regular(&path, true, true)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(FLAGS);
+    let mut file = options.open(&path).map_err(|_| "tool_permission".to_owned())?;
+    checked_regular(&path, false, true)?;
     let metadata = file.metadata().map_err(|_| "tool_permission")?;
-    if !metadata.is_file() || nlink(&metadata) != 1 {
+    if !metadata.is_file() {
         return Err("tool_permission".into());
     }
     file.write_all(content).map_err(|_| "tool_permission".to_owned())?;
@@ -74,8 +79,13 @@ pub fn write(cwd: &Path, raw: &str, content: &[u8]) -> Result<usize, String> {
 /// 读文本文件；只读普通文件、不跟随符号链接、单文件上限 `MAX_BYTES`。
 pub fn read(cwd: &Path, raw: &str) -> Result<String, String> {
     let (directory, leaf) = resolve(cwd, raw)?;
-    let mut file = OpenOptions::new().read(true).custom_flags(FLAGS)
-        .open(directory.join(&leaf)).map_err(|_| "tool_permission".to_owned())?;
+    let path = directory.join(&leaf);
+    checked_regular(&path, false, false)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(FLAGS);
+    let mut file = options.open(&path).map_err(|_| "tool_permission".to_owned())?;
     let metadata = file.metadata().map_err(|_| "tool_permission")?;
     if !metadata.is_file() {
         return Err("tool_permission".into());
@@ -104,7 +114,7 @@ mod tests {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir_all(path.join("workspace")).unwrap();
             std::fs::create_dir_all(path.join("outside")).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(crate::platform::normalize_canonical(&path.canonicalize().unwrap()))
         }
 
         fn root(&self) -> PathBuf {
@@ -134,16 +144,19 @@ mod tests {
     fn refuses_symlinks_hardlinks_and_missing_parents() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("outside/secret.txt"), "secret").unwrap();
-        std::os::unix::fs::symlink(fixture.0.join("outside/secret.txt"), fixture.0.join("outside/link.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fixture.0.join("outside/secret.txt"), fixture.0.join("outside/link.txt")).unwrap();
+            assert_eq!(write(&fixture.root(), fixture.0.join("outside/link.txt").to_str().unwrap(), b"x"),
+                Err("tool_permission".into()));
+        }
         std::fs::hard_link(fixture.0.join("outside/secret.txt"), fixture.0.join("outside/hard.txt")).unwrap();
-        assert_eq!(write(&fixture.root(), fixture.0.join("outside/link.txt").to_str().unwrap(), b"x"),
-            Err("tool_permission".into()));
         assert_eq!(write(&fixture.root(), fixture.0.join("outside/hard.txt").to_str().unwrap(), b"x"),
             Err("tool_permission".into()));
         assert_eq!(read(&fixture.root(), fixture.0.join("outside/secret.txt").to_str().unwrap()).unwrap(), "secret");
         // 根外写入是本档的合法能力；只有父目录不存在/路径非法才拒。
         assert_eq!(write(&fixture.root(), "../missing-p7/x.txt", b"x"), Err("path".into()));
-        assert_eq!(write(&fixture.root(), "/nonexistent-p7/dir/file.txt", b"x"), Err("path".into()));
+        assert_eq!(write(&fixture.root(), fixture.0.join("missing-p7/dir/file.txt").to_str().unwrap(), b"x"), Err("path".into()));
         assert_eq!(write(&fixture.root(), "", b"x"), Err("path".into()));
         assert_eq!(write(&fixture.root(), &"a/".repeat(2200), b"x"), Err("path".into()));
         assert_eq!(write(&fixture.root(), fixture.0.join("outside/big.txt").to_str().unwrap(),

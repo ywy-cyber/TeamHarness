@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -37,8 +36,15 @@ pub fn resolve(value: Option<&Value>, default: Option<&Path>) -> Result<Option<P
 /// 被换到别处”的口子。
 pub fn validate(path: &Path) -> Result<(), Failure> {
     let text = path.to_str().ok_or_else(|| invalid("workspace 必须是 UTF-8 绝对路径"))?;
+    #[cfg(unix)]
     if !path.is_absolute() || !text.starts_with('/') {
         return Err(invalid("workspace 必须是绝对路径"));
+    }
+    #[cfg(windows)]
+    if !path.is_absolute() || text.starts_with("\\\\") || text.starts_with("//")
+        || !text.as_bytes().get(1).is_some_and(|byte| *byte == b':')
+    {
+        return Err(invalid("workspace 必须是本地盘符绝对路径"));
     }
     if path.parent().is_none() {
         return Err(invalid("workspace 不能是文件系统根"));
@@ -48,18 +54,20 @@ pub fn validate(path: &Path) -> Result<(), Failure> {
     }
     let entry = fs::symlink_metadata(path)
         .map_err(|_| invalid("workspace 路径不存在或不可访问"))?;
-    if entry.file_type().is_symlink() {
-        return Err(invalid("workspace 不允许符号链接"));
+    let info = crate::platform::file_info(path)
+        .map_err(|_| invalid("workspace 路径不存在或不可访问"))?;
+    if entry.file_type().is_symlink() || info.reparse {
+        return Err(invalid("workspace 不允许符号链接或重解析点"));
     }
     if !entry.is_dir() {
         return Err(invalid("workspace 必须是目录"));
     }
     let canonical = path.canonicalize()
         .map_err(|_| invalid("workspace 路径不存在或不可访问"))?;
-    if canonical.as_os_str() != path.as_os_str() {
+    if !crate::platform::canonical_matches(path, &canonical) {
         return Err(invalid("workspace 必须是绝对规范路径（不得经符号链接或 .. 逃逸）"));
     }
-    if entry.permissions().mode() & 0o222 == 0 {
+    if entry.permissions().readonly() {
         return Err(invalid("workspace 目录不可写"));
     }
     writable_probe(path)?;
@@ -72,8 +80,8 @@ fn writable_probe(path: &Path) -> Result<(), Failure> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
     let probe = path.join(format!(".teamharness-probe-{}-{nonce}", std::process::id()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .open(&probe).map_err(|_| invalid("workspace 目录不可写"))?;
+    let mut file = crate::platform::create_private(&probe)
+        .map_err(|_| invalid("workspace 目录不可写"))?;
     let result = file.write_all(b"probe").map_err(|_| invalid("workspace 目录不可写"));
     drop(file);
     let _ = fs::remove_file(&probe);
@@ -83,7 +91,19 @@ fn writable_probe(path: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    fn normalized(path: PathBuf) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let text = path.to_string_lossy();
+            if let Some(stripped) = text.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+        path
+    }
 
     struct Fixture(PathBuf);
 
@@ -92,13 +112,17 @@ mod tests {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("teamharness-bind-{}-{nonce}", std::process::id()));
             fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(normalized(path.canonicalize().unwrap()))
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
             let _ = fs::remove_dir_all(&self.0);
         }
     }
@@ -119,16 +143,21 @@ mod tests {
         let file = fixture.0.join("file.txt");
         fs::write(&file, "x").unwrap();
         assert!(validate(&file).is_err());
-        let link = fixture.0.join("link");
-        symlink(&fixture.0, &link).unwrap();
-        assert!(validate(&link).is_err());
+        #[cfg(unix)]
+        {
+            let link = fixture.0.join("link");
+            symlink(&fixture.0, &link).unwrap();
+            assert!(validate(&link).is_err());
+        }
         let nested = fixture.0.join("a/../b");
         fs::create_dir_all(fixture.0.join("b")).unwrap();
         assert!(validate(&nested).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new();
         fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o555)).unwrap();
         assert_eq!(validate(&fixture.0).unwrap_err().0, "workspace");

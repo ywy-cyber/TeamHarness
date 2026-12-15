@@ -8,6 +8,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub const STORAGE_KEY: &str = "conversation-permission";
+/// Harness 必需的团队工具：始终装载，不受会话权限或 Agent 可选工具配置影响。
+pub const REQUIRED_TOOLS: [&str; 10] = [
+    "broadcast_to_team", "send_message_to_team_member", "reply_message", "handoff", "stop_working",
+    "team_task", "team_event", "satisfy_item", "review_item", "view",
+];
+/// 已注册的可选工具：Agent 新建未指定时默认全部装载；会话权限只在调用时放行或拒绝。
+pub const OPTIONAL_TOOLS: [&str; 4] = ["read", "write", "edit", "exec"];
+
 pub const DEFAULT_MODE: Mode = Mode::WorkspaceWrite;
 pub const MODES: [Mode; 3] = [Mode::ReadOnly, Mode::WorkspaceWrite, Mode::FullAccess];
 /// 会改落地状态的工具：`read-only` 档一律不授予（含提示词改写与自我反省）。
@@ -190,21 +198,17 @@ pub fn denials(mode: Mode, profile: &[String], member: Option<&[String]>) -> Vec
 /// 三档真枚举：每档是否可用、原因码、原因与实际会授予的工具。
 ///
 /// `full-access` 先过操作员闸门：未显式启用时一律 `available:false` + `operator_not_enabled`。
-pub fn available_modes_with(gate: Gate, profile: &[String], member: Option<&[String]>) -> Vec<Value> {
-    let readonly = granted_tools(Mode::ReadOnly, profile, member);
-    let baseline: BTreeSet<&str> = readonly.iter().map(String::as_str).collect();
+pub fn available_modes_with(gate: Gate, _profile: &[String], _member: Option<&[String]>) -> Vec<Value> {
+    // 档位可用性不由工具清单决定：工具始终装载，权限只在调用时拒绝。
     MODES.iter().map(|mode| {
-        let tools = granted_tools(*mode, profile, member);
-        let extra: Vec<&str> = tools.iter().map(String::as_str).filter(|tool| !baseline.contains(tool)).collect();
         let (available, code, reason) = match *mode {
-            Mode::ReadOnly => (true, "available", "文件只读；write/edit/exec 不授予".to_owned()),
-            _ if gate.admits(*mode).is_err() => (false, OPERATOR_NOT_ENABLED,
+            Mode::ReadOnly => (true, "available", "文件只读；write/edit/exec 在调用时拒绝".to_owned()),
+            Mode::WorkspaceWrite => (true, "available", "工作区写入；write/edit/exec 按工作区边界检查".to_owned()),
+            Mode::FullAccess if gate.admits(*mode).is_err() => (false, OPERATOR_NOT_ENABLED,
                 "操作员未显式启用 full-access：需宿主启动参数 --enable-full-access 或环境变量 TEAMHARNESS_ENABLE_FULL_ACCESS=1".to_owned()),
-            _ if extra.is_empty() =>
-                (false, "profile_ceiling", "profile/成员设置未授予该档可放开的工具，与 read-only 等价".to_owned()),
-            _ => (true, "available", format!("在当前 profile 上限内额外授予 {}", extra.join("、"))),
+            Mode::FullAccess => (true, "available", "完整本机访问；由操作员闸门启用".to_owned()),
         };
-        json!({"mode": mode.as_str(), "available": available, "code": code, "reason": reason, "tools": tools})
+        json!({"mode": mode.as_str(), "available": available, "code": code, "reason": reason})
     }).collect()
 }
 
@@ -553,22 +557,22 @@ mod tests {
     }
 
     #[test]
-    fn modes_are_unavailable_when_profile_cannot_grant_them() {
+    fn modes_are_available_independently_of_profile_tools() {
         let read_only_profile = tools(&["read", "team_task"]);
         let modes = available_modes(&read_only_profile, None);
         assert_eq!(modes.len(), 3);
         assert_eq!(modes[0]["mode"], "read-only");
         assert_eq!(modes[0]["available"], true);
         assert_eq!(modes[1]["mode"], "workspace-write");
-        assert_eq!(modes[1]["available"], false);
-        assert!(modes[1]["reason"].as_str().unwrap().contains("未授予"));
+        assert_eq!(modes[1]["available"], true);
+        assert!(modes[1]["reason"].as_str().unwrap().contains("工作区"));
+        // 默认算子闸门关闭，full-access 仍不可用；与工具清单无关。
         assert_eq!(modes[2]["available"], false);
 
         let writable = tools(&["read", "write"]);
-        let modes = available_modes(&writable, None);
-        assert_eq!(modes[1]["available"], true);
-        assert!(modes[1]["tools"].as_array().unwrap().iter().any(|tool| tool == "write"));
-        assert_eq!(modes[2]["tools"], json!(["read", "write"]));
+        let modes = available_modes_with(Gate::open(true), &writable, None);
+        assert!(modes.iter().all(|mode| mode["available"] == true));
+        assert!(modes.iter().all(|mode| mode.get("tools").is_none()));
     }
 
     #[test]
@@ -749,4 +753,81 @@ pub fn conversation_tools_from_config(document: &Value) -> Vec<String> {
         None => out = profile_tools_from_config(document, None, None).unwrap_or_default(),
     }
     out
+}
+
+/// Agent 版本的默认可选工具：未配置 `tools` 时默认全部可选工具；显式配置只保留已注册可选工具。
+pub fn default_optional_tools(version: Option<&Value>) -> Vec<String> {
+    let Some(tools) = version.and_then(|record| record.get("tools")) else {
+        return OPTIONAL_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
+    };
+    let Some(values) = tools.as_array() else { return Vec::new(); };
+    OPTIONAL_TOOLS.iter()
+        .filter(|tool| values.iter().any(|value| value.as_str() == Some(**tool)))
+        .map(|tool| (*tool).to_owned())
+        .collect()
+}
+
+/// Agent 的默认工具集合（必需工具 + 默认可选工具）。
+pub fn agent_default_tools(version: Option<&Value>) -> Vec<String> {
+    let mut tools: Vec<String> = REQUIRED_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
+    tools.extend(default_optional_tools(version));
+    tools
+}
+
+/// 实际提供给模型的工具集合：必需工具始终包含，可选工具按 Agent 默认与会话覆盖过滤。
+/// 会话权限不在这里删减工具；权限档位在执行工具时检查。
+pub fn offered_tools(defaults: &[String], member: Option<&[String]>) -> Vec<String> {
+    let member_set: Option<BTreeSet<&str>> = member.map(|tools| tools.iter().map(String::as_str).collect());
+    let mut out: Vec<String> = REQUIRED_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
+    for tool in OPTIONAL_TOOLS {
+        if defaults.iter().any(|name| name == tool)
+            && member_set.as_ref().is_none_or(|member| member.contains(tool))
+            && !out.iter().any(|name| name == tool)
+        {
+            out.push(tool.to_owned());
+        }
+    }
+    for tool in defaults {
+        if !REQUIRED_TOOLS.contains(&tool.as_str()) && !OPTIONAL_TOOLS.contains(&tool.as_str())
+            && tool != "bash"
+            && member_set.as_ref().is_none_or(|member| member.contains(tool.as_str()))
+            && !out.iter().any(|name| name == tool)
+        {
+            // 保留原型中额外注册的旧工具（如 workspace_prompt/self_review），但永不授予 bash。
+            out.push(tool.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod toolset_tests {
+    use super::*;
+
+    #[test]
+    fn new_agents_default_to_all_optional_tools_and_required_tools() {
+        assert_eq!(REQUIRED_TOOLS.len(), 10);
+        assert_eq!(OPTIONAL_TOOLS, ["read", "write", "edit", "exec"]);
+        let defaults = agent_default_tools(None);
+        assert_eq!(defaults.len(), 14);
+        assert!(REQUIRED_TOOLS.iter().all(|tool| defaults.iter().any(|name| name == tool)));
+        assert!(OPTIONAL_TOOLS.iter().all(|tool| defaults.iter().any(|name| name == tool)));
+        assert_eq!(default_optional_tools(Some(&json!({"tools": []}))), Vec::<String>::new());
+        assert_eq!(default_optional_tools(Some(&json!({"tools": ["write", "unknown"]}))), vec!["write"]);
+    }
+
+    #[test]
+    fn offered_tools_keep_required_tools_and_never_filter_by_permission_mode() {
+        let defaults = agent_default_tools(None);
+        let offered = offered_tools(&defaults, None);
+        assert_eq!(offered.len(), 14);
+        let narrowed = offered_tools(&defaults, Some(&["read".to_owned()]));
+        assert_eq!(narrowed.len(), 11);
+        assert!(narrowed.contains(&"read".to_owned()));
+        assert!(!narrowed.contains(&"write".to_owned()));
+        assert!(narrowed.contains(&"broadcast_to_team".to_owned()));
+        // 即使成员覆盖为空，必需团队工具仍保留。
+        assert_eq!(offered_tools(&defaults, Some(&[])).len(), REQUIRED_TOOLS.len());
+        assert_eq!(allows(Mode::ReadOnly, "write"), false);
+    }
 }

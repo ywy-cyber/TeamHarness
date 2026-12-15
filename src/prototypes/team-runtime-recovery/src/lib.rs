@@ -45,6 +45,12 @@ impl RecoveryStore {
 
     pub fn recover(&self, generation: i64, now: i64, owner: i64, is_alive: impl Fn(i64) -> bool,
         is_ready: impl Fn(i64) -> bool) -> Result<Recovery, String> {
+        self.recover_with_limit(generation, now, owner, is_alive, is_ready, usize::MAX)
+    }
+
+    pub fn recover_with_limit(&self, generation: i64, now: i64, owner: i64,
+        is_alive: impl Fn(i64) -> bool, is_ready: impl Fn(i64) -> bool, concurrency: usize)
+        -> Result<Recovery, String> {
         if owner <= 0 || !is_alive(owner) {
             return Err("claim owner must be alive".into());
         }
@@ -79,18 +85,24 @@ impl RecoveryStore {
                          (json_extract(pending.context,'$.inboxSeq') > 0 AND
                           json_extract(pending.context,'$.inboxSeq') <= state.inbox_cursor))
                 )", &[Integer(generation), Text(&self.team)])?;
+            let active = self.db.integer(c"SELECT count(*) FROM team_dispatch
+                WHERE generation=? AND status='claimed'", &[Integer(generation)])?.unwrap_or(0) as usize;
+            let capacity = concurrency.saturating_sub(active);
             let mut claimed = Vec::new();
             let mut after = 0;
-            while let Some(id) = self.db.integer(c"SELECT candidate.id FROM team_dispatch AS candidate
+            while claimed.len() < capacity {
+                let Some(id) = self.db.integer(c"SELECT candidate.id FROM team_dispatch AS candidate
                 WHERE candidate.generation=? AND candidate.status='pending' AND candidate.id>?
                 AND EXISTS (SELECT 1 FROM ledger_roster WHERE team_id=? AND agent=candidate.agent AND active=1)
                 AND NOT EXISTS (SELECT 1 FROM ledger_agent_wait WHERE team_id=? AND agent=candidate.agent AND kind='review')
+                AND NOT EXISTS (SELECT 1 FROM records AS reception WHERE reception.key='agent-reception:'||candidate.agent
+                    AND json_extract(reception.value,'$.blocked')=1)
                 AND NOT EXISTS (
                     SELECT 1 FROM team_dispatch AS prior WHERE prior.generation=candidate.generation
                     AND prior.agent=candidate.agent AND (prior.status IN ('claimed','needs_check')
                     OR (prior.status='pending' AND prior.id<candidate.id))
                 ) ORDER BY candidate.id LIMIT 1",
-                &[Integer(generation), Integer(after), Text(&self.team), Text(&self.team)])? {
+                &[Integer(generation), Integer(after), Text(&self.team), Text(&self.team)])? else { break; };
                 if is_ready(id) {
                     self.db.run(c"UPDATE team_dispatch SET status='claimed', claimant_pid=? WHERE id=?",
                         &[Integer(owner), Integer(id)])?;

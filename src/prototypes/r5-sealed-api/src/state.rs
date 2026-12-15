@@ -63,6 +63,8 @@ pub fn read(db: &Database, runtime: Option<(u32, bool)>) -> Reply {
         'chat_cursor',coalesce(s.chat_cursor,0),'inbox_cursor',coalesce(s.inbox_cursor,0),
         'state',CASE WHEN s.state='waiting' AND (w.kind IS NULL OR w.kind!='review' OR w.deadline<={now})
             THEN 'idle' ELSE coalesce(s.state,'idle') END,
+        'blocked',json(CASE WHEN EXISTS(SELECT 1 FROM records WHERE key='agent-reception:'||r.agent
+            AND json_extract(value,'$.blocked')=1) THEN 'true' ELSE 'false' END),
         'updated_at',CASE WHEN s.state='waiting' AND (w.kind IS NULL OR w.kind!='review' OR w.deadline<={now})
             THEN {now} ELSE coalesce(s.updated_at,0) END,
         'wait',CASE WHEN w.kind='review' AND w.deadline>{now}

@@ -281,6 +281,10 @@ fn authorize_tool(host: &Host<'_>, dispatch: i64, agent: &str, tool: &str) -> Re
     if !permission::grants(host, agent)?.iter().any(|name| name == tool) {
         return Err("tool_permission".into());
     }
+    // 权限不删减模型可见的工具清单；在调用时拒绝不允许的工具。
+    if policy::deny_reason(permission::effective(host)?, tool).is_some() {
+        return Err("tool_permission".into());
+    }
     Ok(())
 }
 

@@ -1,5 +1,122 @@
 # 开发记录
 
+## 2026-12-15 · 正式 8765 切换 release 构建
+
+`team-runtime-host`、`r5-sealed-api`、`sqlite-manual-dispatch` 完成 `cargo build --release --offline --locked`；隔离 release 服务实测 state 正常、真实模型回复 `release ok`、context 200、`/new_task` 返回 `T-0001`。停正式 debug 服务（PID 14876），备份 `tmp/prod-backup-2026-12-15T06-41-35-867Z/`、checkpoint 全部库并清侧文件；`scripts/rust-service.mjs` 默认目标改为 `release` 并启动正式服务。当前正式 PID 19664、宿主 PID 7148，进程路径均为 `target/release`；`/`、`/settings/`、`/api/v2/harness`、会话列表、默认会话 `/state` 均 200（permission=full-access/valid=true/concurrency=3/agents=3）。未提交/推送。
+
+## 2026-12-15 · 第二批 Node 无引用文件删除（主人确认后执行）
+
+主人确认第二批后删除 13 个旧原型/验证文件（chat-admission-lane、root-markdown-transport、session-admission-entry、root-markdown-host、root-markdown-helper/tests/protocol、team-runtime-host 的 member-tool-projection/provider-failure/verify、team-runtime-candidate/verify、team-runtime-recovery/verify、workspace-role-serve/broker/policy）与 `scripts/interactive-demo.mjs`；`src/interfaces/cli/main.mjs` 移除已失效的 `accept`。`tests/` 按主人选择保留为资料但已陈旧。复测：CLI help/config/Rust HTTP api 正常，`accept`/`serve` 返回未知命令；隔离真实模型回复 `batch2 ok`（messages=2、needs=0）；正式 8765 PID 14876 保持运行；未提交/推送。
+
+## 2026-12-15 · 第一批 Node 重复业务删除（主人确认后执行）
+
+主人确认第一批后删除：`src/interfaces/http/server.mjs`、`src/application/conversations.mjs`、`src/infrastructure/atomic-file.mjs`；`src/interfaces/cli/main.mjs` 移除 `serve`、`agent` 与 Node 本地 `api` 运行时，保留 `config`、`accept`、`maintenance`、`workspace-role-preview` 及仅走 Rust HTTP 的 `api`。验证：CLI help/config 正常，`serve` 返回未知命令，`HARNESS_RUNTIME_MODE=rust-http` 的 api GET 成功；隔离服务删除后真实模型回复 `post-delete ok`，context 返回 200；正式 8765 PID 14876 保持运行。`tests/` 与 `scripts/interactive-demo.mjs` 中引用了已删除模块的脚本暂时保留但已陈旧，待主人确认下一批；未提交/推送。
+
+## 2026-12-15 · Chrome 交互复测：供应商保存与会话重命名
+
+隔离 8767 浏览器操作：设置页点击“保存供应商”显示 `供应商已保存（1 个）`；会话管理中把 `UI rename smoke` 改为 `UI rename done`，接口列表确认新标题生效。正式 8765 PID 14876 不受影响；隔离服务、浏览器与临时数据已清理。
+
+## 2026-12-15 · Chrome 交互复测：宏观提示词保存与新建/删除会话
+
+隔离 8767 浏览器操作：设置页“保存宏观提示词”成功并显示 `系统规范已保存 · v6`；首页“新建会话”弹窗显示名称、工作区、权限、Agent 列表，创建 `UI create smoke`（仅 A）后接口列表为 2；会话管理点击“删除”→“确认删除”后，该会话从列表消失。正式 8765 PID 14876 未受影响；隔离服务、浏览器与临时数据已清理。
+
+## 2026-12-15 · 重启恢复验证
+
+隔离 8767 创建只读会话“Restart smoke”，改名为“Restart smoke persisted”，真实模型回复 `restart ok`（messages=2）；停服后 checkpoint 全部库、清理侧文件，以同一数据重启；会话列表保留新标题、消息正文与游标保持，`running/queued/needs_check=0`。正式 8765 PID 14876 未受影响；临时服务与副本已清理。
+
+## 2026-12-15 · Chrome 交互复测：权限切档与成员屏蔽/恢复
+
+隔离 8767 浏览器操作：会话设置弹窗点击“切换到只读”，API 返回 `mode=read-only/valid=true`；点击“切换到完全访问”后恢复 `full-access`；Agent 卡片点击“暂时屏蔽”，状态接口显示 A blocked；点击“恢复接收”后 blocked 为空。正式 8765 PID 14876 保持不变，隔离服务与浏览器已清理。
+
+## 2026-12-15 · Chrome 浏览器交互复测（设置/权限/成员/上下文）
+
+在隔离 8767（从正式备份复制）用 Chrome 实测：设置页点击“保存为新版本”成功创建 A v2；会话设置弹窗显示完整权限档位与并发上限 3；成员配置弹窗保存思考强度“中”后 API 显示 `reasoning_effort=medium/revision=1`；上下文查看器打开并显示 A 视角聊天记录。正式 8765 保持运行（PID 14876）。未在正式库发消息或改配置；浏览器与临时服务已关闭清理。
+
+## 2026-12-15 · 接口复测修复：会话改名/归档回执、Agent 库 tools 草稿
+
+隔离复测发现并修复三处 Rust 迁移缺陷：
+1. 会话改名/归档的宿主回执缺少校验，导致 r5 判 `invalid host reply` 并禁用写者；补齐 `rename_conversation`/`archive_conversation` 回执校验。复测改名 200、切档 workspace-write 200、归档 200 且从目录消失、删除 200 且从目录消失。
+2. Agent 库草稿 `{id, profile, prompt, tools}`（设置页“保存为新版本”实际请求）被旧 schema 拒绝；`parse_legacy` 支持可选 `tools`（校验为 read/write/edit/exec 的无重复列表），`legacy_record` 持久化 tools；复测创建 A v2 返回 `tools=read,write`，canonical 读取一致。
+3. `/new_task` preflight 因 `\\?\` verbatim 路径失败已修复（见前条）。
+
+为更新二进制短暂停正式服务，重新备份 `tmp/prod-backup-2026-12-15T05-38-52-159Z/`、checkpoint 清侧文件后以新二进制重启；当前正式 8765 PID 14876。测试：agent-library-schema 0/0、r5 17/17、host 25/25。
+
+## 2026-12-15 · 收敛 Node worker 边界与删除候选清单
+
+`run-preflight.mjs` 去掉 `tests/accept.mjs` 依赖（夹具配置内联），并对 Node 收到的 `\\?\` verbatim 路径做归一；修复隔离环境 `/new_task` 报 `approved command preflight unavailable`（手工/宿主预检路径不一致），复测 `/new_task ... @A @B` 返回 `T-0001`、`run_status=ready`。静态 import 闭包：worker 从 67 个文件降至 43 个，且不再包含 Node HTTP server / tests；新增 `docs/node-deletion-candidates.md`，列出必须保留的 43 个 worker 文件、34 个 server-only 文件分类及第一批建议删除项，等待主人确认后才删除。正式 8765 Rust 服务继续运行（PID 19752）。
+
+## 2026-12-15 · 正式 8765 切回 Rust serving
+
+确认 8765 无监听、无 Node/Rust 占用后，备份正式库到 `tmp/prod-backup-2026-12-15T05-25-16-561Z/`；主库 + 7 个会话库 integrity_check 均 ok，逐库 checkpoint（busy=0/log=0）并清理侧文件。新增 `scripts/rust-service.mjs`（start/stop/status，加载本机模型密钥但不明文输出，detached 启动）并启动正式 Rust 服务：PID 19752，`--enable-full-access`，日志 `var/run/teamharness-rust.{out,err}.log`。实测 `/`、`/settings/`、`/api/v2/conversations`、`/api/v2/harness`、默认会话 `/state` 均 200（permission=full-access、valid=true、concurrency=3）；Chrome 只读核对正式首页与设置页正常。Node 重复业务线尚未删除，待列最终保留/删除清单确认。README 顶部与切流证据已更新。
+
+## 2026-12-15 · 修复 C 的 tool_error（可恢复工具错误语义）与并发队列复测
+
+浏览器验收中 C 的 `tool_error` 定位：C 调用了参数不合法的 `stop_working`，host 返回 `invalid_tool_arguments`；worker `chat-tools.mjs` 未把 `stop_working` 等 host 路由工具的错误按 Node guarded 的 recoverable 集合分类，导致可恢复前置错误被终止整轮。修复：host 路由集合纳入 stop_working/handoff/点对点工具，recoverable 判断改用 Node 的完整 guarded 码集合。真实模型复测：read-only、concurrency=1、A/B/C 三人，发送回复指令后 A/B/C 均回复 `queue ok`，`needs_check=0`，全部 idle。测试 r5 17/17、host 25/25。
+
+## 2026-12-15 · 补齐 state.context_usage
+
+状态接口通过受控 `context-worker` 计算 `state.context_usage`（成员 tokens/window/percent），spawn 超时 60s、回执校验已补；隔离实测默认会话状态请求约 369ms，返回 A tokens=7697/window=12000/64.1%、B=12104/12000/100%、C=7376/12000/61.5%。测试 r5 17/17、host 25/25。
+
+## 2026-12-15 · 状态接口补齐压缩/并发投影
+
+`state.agents[].compaction` 投影补齐（Agent 库 profile 的 compaction.enabled + 会话 context-log 检查点计数/时间），`state.concurrency` 与 `state.permission.concurrency` 同步；隔离实测 `concurrency=3`、A 的 `compaction={enabled:true, checkpoints:3, last_at:...}`。仍未迁移 `state.context_usage`（前端可选降级），已记录在边界文档。
+
+## 2026-12-15 · 真实浏览器基础验收（Chrome + Rust 隔离服务）
+
+通过 browser-use 驱动本机 Chrome 打开隔离 Rust 服务（8767）：首页会话、成员、任务面板与设置页（供应商、Agents 仓库、默认工具全选、思考强度中文档位、宏观提示词）正常渲染；在首页输入消息并点击发送，收到 Agent B 回复 `browser ok`。验收后关闭本次启动的 Chrome 与标签、停止桥接与 Rust 临时服务，并清理副本/临时脚本。同一次发送后页面显示 C 运行失败 `tool_error`（B 正常回复）；该运行行为未在本轮定位，留作后续排查。未做其余 UI 全量交互、多成员并发压测或正式 8765 切流。
+
+## 2026-12-15 · 凭据文件热注入与配置校验凭据回退
+
+新增宿主 `credentials.rs`：每次启动 Pi worker、`run-preflight`、`context-worker` 时从部署配置旁的 `teamharness.credentials.json` 注入环境变量；Rust `config_validate` 在进程环境缺失时回退读取该凭据文件判定 ready。隔离实测：父进程不设置 `DEEPSEEK_API_KEY`、仅副本凭据文件提供密钥时，Rust serving 启动成功；真实聊天回复 `credential ok`，默认会话 A 真实压缩仍 `compacted`（tokensBefore=7697）。`chat` 的 `request_id` 语义与 Node 现役一致（仅 `/new_task`），已从差异清单移除。测试：r5 17/17、host 25/25。
+
+## 2026-12-15 · 迁移上下文预览与手动压缩接口（受控 Pi 边界）
+
+Rust 新增 `GET /api/v2/conversations/:id/agents/:agent/context` 与 `POST .../compact`，经宿主 `preview_context`/`compact_agent` 控制面调用受控 Node `context-worker.mjs`（Pi 投影/摘要边界）。隔离实测：默认会话 A context 返回 200（messages=8、tools=14）；新空会话 compact 返回 `not_needed`；默认会话 A 真实压缩返回 `compacted`（tokensBefore=7697）并写入 `context_compacted` 流事件。补齐宿主控制等待：compact 900s、context 60s；r5 回执校验补齐。上下文历史/检查点底层仍按兼容边界保留 Node/Pi worker，不重复重写 Rust。测试：r5 16/16、host 24/24。
+
+## 2026-12-15 · 配置校验去 Node 子进程
+
+`r5-sealed-api` 新增 `config_validate.rs`，替换 `operations.rs` 中通过 Node `loadProfiles/runStatus` 校验 Pi 配置的子进程：纯 Rust 校验 profile 字段、HTTPS/凭据引用、数值/压缩/思考/权限字段、Agent 预设、工作区规范路径与 active ready 状态；`Approval::with_pi` 改用 Rust 校验结果。隔离启动实测成功，`run_status=ready`，`/api/v2/conversations` 与 `/state` 可读。r5 单测 16/16 通过。Node 仍由 Pi worker 的 `provider-settings.mjs` 等业务依赖需要。
+
+## 2026-12-15 · 迁移成员屏蔽/恢复（Node 新功能）
+
+补齐 `PATCH /api/v2/conversations/:id/agents/:agent/reception`：写 `agent-reception:<agent>`、推进 chat/inbox 游标与 broadcast-seen、丢弃该成员 pending/claimed 派发、清等待、写 `agent_reception_changed` 流/检索事件、屏蔽时取消活动 worker（会话记录标记 interrupted/hardStop）；`state.agents[].blocked`、recovery 认领、chat/命令/点对点入队接入屏蔽过滤。隔离副本实测 block/unblock 均返回正确 `blocked` 值、状态与流事件可见；被屏蔽成员收到聊天后 `queued=0/running=0`。运行中成员被屏蔽的即时取消真实模型路径未实测。
+
+## 2026-12-15 · 迁移成员并发上限（Node 新功能）
+
+补齐 Rust `conversation-concurrency`：权限接口返回 `concurrency`/`concurrency_range`（缺省 3、1–8），`PATCH /permission {concurrency}` 写记录并可触发补位，状态接口同步；`team-runtime-recovery` 新增带并发容量的 `recover_with_limit`，宿主恢复/补位按活跃 claimed 数限制新认领。隔离副本实测 GET/PATCH/state 与 `concurrency=9` 拒绝 400 均通过；多成员真实模型队列压测未做。另补 `team-runtime-recovery/build.rs` 以解决 Windows 下该 crate 测试链接 `sqlite3.lib` 失败。
+
+## 2026-12-15 · 迁移后删除标准确认
+
+主人确认：Node 业务线在迁移验收完成后，**功能与 Rust 重复的 Node 部分一律删除**；**无法迁移且兼容运行必需的部分保留**。删除前按文件/模块列保留与删除清单，逐项标注“重复功能/兼容必需”并再次确认。已写入 `docs/rust-node-boundary.md`；新 goal 已开启，继续完成剩余功能迁移、解耦、验收与正式切流。
+
+## 2026-12-15 · Rust 迁移边界清单与成员聊天记录接口
+
+新增 `docs/rust-node-boundary.md`：列出 Pi/Node 运行时必须保留的边界、当前 worker 仍 import 的 Node 业务模块、前端构建工具链、r5 中仍调用 Node 的配置校验、已迁移与未迁移功能矩阵，以及删除 Node 业务线前需主人确认的范围。该文件未执行任何删除或切流。
+
+补齐 `GET /api/v2/conversations/:id/agents/:agent/transcript`：共享流最近 200 条可见消息、最近一轮 assistant 过程与游标。隔离服务实测默认会话 A 返回 200（conversation=76、last_run=20）。仍是未完成迁移（context/compact、membership reception、并发上限、上下文压缩、worker Node 业务依赖、真实浏览器验收、正式切流与删除均未完成）。
+
+## 2026-12-15 · Rust serving 真实模型端到端聊天打通（Windows，隔离副本）
+
+在隔离副本上创建只读会话并通过 Rust serving 发送真实聊天（DeepSeek）：最终模型回复 `Rust smoke ok.`，`state.messages` 含用户与 A 回复，`A` 回到 idle，`dispatch_needs_check=0`，trace 为 `run_started,tool_started,tool_finished,tool_started,tool_finished,run_finished`。此前同一路径真实模型失败，定位到并修复：
+- Windows 新建会话失败：`File::open` 只读句柄 `sync_all` 触发 os error 5；改为写句柄同步，目录同步用 `platform::sync_directory`（Windows 无目录 fsync，暂为 no-op，需后续独立复核持久性口径）。
+- 宿主 `valid_workspace` 仅接受 `/` 开头，Windows 下拒绝新会话工作区；已改为平台绝对路径口径并补测试。
+- Pi worker 读取来自 Rust canonicalize 的 `\\?\D:\...` 时 Node `realpathSync` 报 EISDIR；`context.mjs` 统一归一去 verbatim 前缀。
+- Node `Ledger` 新增 `isAgentBlocked` 依赖 `this.store.get`，worker 只读 Ledger 模式补最小 `store` 桩（不改写库）。
+
+**仍未完成**：真实浏览器 UI 验收、成员屏蔽/transcript/context/compact/并发上限、上下文压缩、worker 对 Node 业务模块依赖、配置加载 Node 子进程、切流（WAL 侧文件 checkpoint + `--enable-full-access` 闸门）与删除 Node 线。
+
+## 2026-12-15 · Rust serving 隔离端到端冒烟与权限契约修复
+
+在隔离副本（端口 8767，携带 `--enable-full-access`，临时工作区）首次跑通 Windows Rust serving：首页、`/settings/`、Harness、会话目录、状态、成员设置 GET 均 200；Harness PATCH 与成员设置 PATCH（tools/personal_prompt/reasoning_effort）实测成功。冒烟发现并修复：`state` 缺少 `permission`（前端因 `valid !== true` 阻塞）；权限响应缺少 `valid` 且把无档位默认成 workspace-write；`available_modes` 仍按工具清单判可用（改为不受工具清单影响，仅 full-access 受操作员闸门约束）；`chat`/`run` 未拒绝无效权限；`sqlite-manual-dispatch` 缺少 Windows SQLite vendor `build.rs` 导致无法链接。构建顺序补齐 worker 后可用。
+
+**切流前实测门槛（未在正式库执行）**：根库与逐会话库必须在停机后 checkpoint 并清理 `-wal/-shm/-journal` 侧文件，否则 Rust `immutable` 打开会拒启；当前正式 `var/data/harness.sqlite` 仍带 4MB WAL，需按 runbook S3 在有权限的维护窗口处理。正式默认会话现存 `full-access` 档位，Rust 不带 `--enable-full-access` 时会判为 invalid 并拒绝聊天/运行。未做真实模型与浏览器回归，未切 8765。
+
+## 2026-12-15 · Rust serving 迁移：Windows 可构建化与工具策略起步
+
+Windows 上修复 `r5-sealed-api`、`team-runtime-host` 的 Unix 专属文件与信号依赖，新增 `platform.rs`/`windows_workspace.rs` 和 SQLite 3.55.0 Windows x64 vendor 库与 `build.rs`；`cargo check --tests` 通过，`r5-sealed-api` 10/10、`team-runtime-host` 24/24、`sqlite-manual-dispatch` 检查通过。Unix 原有 `openat`/根 fd 实现以 `cfg(unix)` 保留，Windows 走路径式检查（不是句柄固定等价实现，仍需独立复核）。
+
+工具策略开始向 Node 最新契约迁移：`permission-policy` 新增必需工具、默认可选工具、Agent 默认满工具与会话覆盖过滤函数，`team-runtime-host` 的授予工具集改为不再按权限档位删减（权限在工具调用时拒绝）。`r5-sealed-api` 的成员工具投影改为纯 Rust（不再调用 Node `memberToolProjection`），默认全部可选工具、必需工具始终存在，只读档不再阻止成员编辑设置（权限无效才阻止）；成员写入校验同步改为可选工具子集（含 read/write/edit/exec），只拒绝 bash、必需工具和未知项。`pi-worker.mjs` 去掉对 `tests/accept.mjs` 的导入，夹具配置与 callReply 内联；`r5-sealed-api` 新建会话接受并保存显式 `permission_mode`（缺省只读，非法/未知权限拒绝），新会话库写入 `conversation-permission`；新增 `PATCH /api/v2/conversations/:id` 会话改名（经宿主 `rename_conversation` 事务写根目录记录，默认会话与已归档会话拒绝）；新增 `DELETE /api/v2/conversations/:id` 与 `POST .../archive` 归档（校验会话库无 pending/claimed/needs_check 派发、无等待且无运行/待核对会话后，由宿主写 `archived_at` 并从运行目录移除；启动加载和目录/单条投影过滤已归档会话，归档的 SQLite 文件保留）。新增 Rust `GET/PATCH /api/v2/harness`：读取配置版本、宏观提示词、供应商（不回传工具集）、工具目录；支持系统提示词与供应商配置保存，供应商 API Key 写独立凭据文件、变更端点强制重填 Key、删除 active/被 Agent 引用供应商拒绝、原子替换与失败恢复凭据，保存后更新进程环境（已运行宿主进程的旧环境刷新仍待处理）。成员设置扩展为支持 `personal_prompt`、`reasoning_effort` 与 `revision`（conflict 校验），成员投影/写入改为完整设置对象 CAS，并把这些覆盖带入受控 Pi worker 的模型作用域与 provider 设置（个人提示词进入模型前缀，思考强度按成员覆盖优先）。`permission-policy` 12/12、`r5-sealed-api` 14/14、`team-runtime-host` 24/24 通过；其余差异（成员屏蔽、transcript/context/compact、上下文压缩、worker Node 业务依赖剥离等）尚未完成。
+
 ## 2026-12-10 · 切流前置门一键自查（P0–P7，只读）
 
 新增 `scripts/cutover-preflight.mjs`：一条命令做 §1 P0–P10 的只读自查，输出 `PASS/FAIL/WARN/SKIP` + 证据 + 处置提示 + `go`；`--json` 供归档。只读打开用 `mode=ro&immutable=1`，不 checkpoint、不删侧文件、不起停服务、不读凭据内容。

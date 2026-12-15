@@ -2,7 +2,12 @@ import {ledgerTools} from '../../application/ledger-tools.mjs';
 import {redact, redactValue, ensure} from '../../infrastructure/config.mjs';
 
 const directTools = new Set(['send_message_to_team_member', 'reply_message']);
-const ledgerToolsViaHost = new Set(['team_event', 'team_task', 'satisfy_item', 'review_item']);
+const ledgerToolsViaHost = new Set(['team_event', 'team_task', 'satisfy_item', 'review_item',
+  'stop_working', 'handoff', ...directTools]);
+// 与 Node guarded 工具同一 recoverable 集合：这些前置校验失败不应终止整轮运行。
+const recoverableToolCodes = new Set(['grant', 'grant_used', 'grant_expired', 'grant_kind', 'grant_target',
+  'arguments', 'task', 'event', 'points', 'targets', 'message', 'review', 'self_review', 'review_pending',
+  'view', 'handoff', 'greeting_reply_required', 'agent_blocked']);
 const handoffErrors = new Map([
   ['arguments', 'handoff只支持handoff'],
   ['handoff', '交还控制权须说明Agent与原因'],
@@ -95,7 +100,7 @@ export function chatTools({actor, settings, memberSettings, grantedTools, view, 
           const code = error.code ?? 'tool_permission';
           const required = code === 'greeting_reply_required';
           const handoffError = tool.name === 'handoff' ? handoffErrors.get(code) : undefined;
-          const ledgerError = ledgerToolsViaHost.has(tool.name) && ['arguments', 'message', 'targets'].includes(code);
+          const ledgerError = ledgerToolsViaHost.has(tool.name) && recoverableToolCodes.has(code);
           const readError = ['read', 'write', 'edit', 'exec'].includes(tool.name);
           // 提示词工具的前置条件/授权/大小类拒绝是可解释、可恢复的：模型应能向用户说明后收尾，
           // 不能因为一次 self_review 被拒就让整轮运行失败。`audit` 失败不在此列（审计缺失须停）。

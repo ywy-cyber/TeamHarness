@@ -3,11 +3,17 @@ import {basename, dirname, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {ledgerTools} from '../../application/ledger-tools.mjs';
 import {Runtime} from '../../application/runtime.mjs';
-import {loadProfiles, redactValue, runStatus} from '../../infrastructure/config.mjs';
+import {config, loadProfiles, redactValue, runStatus} from '../../infrastructure/config.mjs';
 import {providerConfigEnv} from './provider-settings.mjs';
-import {settingsFor} from '../../../tests/accept.mjs';
 
-const [file, agent, clock, task, operationScope, approvedConfig] = process.argv.slice(2);
+const fixtureSettings = workspace => config({provider_id: 'fixture', base_url: 'https://example.invalid/v1',
+  api: 'openai-chat-completions', model: 'fixture-model', credential_ref: 'env:HARNESS_TEST_MISSING_KEY',
+  system_prompt: 'fixture system', workspace, network: false, tools: [], timeout_ms: 100, max_output: 100});
+
+const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
+const [fileRaw, agent, clock, task, operationScope, approvedConfigRaw] = process.argv.slice(2);
+const file = stripVerbose(fileRaw);
+const approvedConfig = stripVerbose(approvedConfigRaw);
 const filename = operationScope === undefined ? process.env[providerConfigEnv] : approvedConfig;
 const open = name => new DatabaseSync(name, {readOnly: true});
 const read = db => key => {
@@ -34,11 +40,12 @@ function roleModelSettings(base, role, profiles) {
 
 function withSettings(callback) {
   if (operationScope !== undefined && !filename) throw new Error('provider_config');
-  if (!filename) return callback(() => settingsFor(process.cwd()));
+  if (!filename) return callback(() => fixtureSettings(process.cwd()));
   const directory = dirname(file);
   const operation = operationScope === undefined ? undefined : JSON.parse(operationScope);
   const saved = operation ? operation.session !== 'default' : basename(directory).endsWith('.conversations');
-  const catalogFile = operation ? operation.root : saved ? directory.slice(0, -'.conversations'.length) : file;
+  const catalogFile = operation ? stripVerbose(operation.root)
+    : saved ? directory.slice(0, -'.conversations'.length) : file;
   if (operation) {
     const expected = saved ? join(`${catalogFile}.conversations`, `${operation.session}.sqlite`) : catalogFile;
     if (file !== expected || identity(file) !== operation.identity || identity(catalogFile) !== operation.rootIdentity ||

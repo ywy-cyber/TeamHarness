@@ -43,3 +43,27 @@
 **状态：已执行** —— 8765 现由 Rust `serve-operations` 承载（PID 64270），Node 进程已停；双 `entries` 保留用于回退期认领。详表见 `docs/rust-cutover-rulings.md` 第五节，过程记录见 `devlog.md` 2026-12-11 条。
 
 回退包与备份：`tmp/r6-release/backup/`（一致备份）、`tmp/r6-release/projects.json.before`（切前 launcher 配置）、Node 入口仍在 `src/interfaces/cli/main.mjs`（未删）。
+
+## 切流复核（2026-12-15）
+
+**状态：已执行** —— 正式 `http://127.0.0.1:8765/` 当前由 Rust `teamharness-r5-sealed-api serve-operations`（`release` 构建，PID `19664`，detached；2026-12-15 由 debug 切换为 release）承载。启动方式：`node scripts/rust-service.mjs start`（默认 `release`）；PID/日志：`var/run/teamharness-rust.*`；启动参数含 `--enable-full-access`。
+
+切流前检查与数据保护：
+
+- `8765` 无监听，无 Node/Rust 服务进程占用；
+- 正式库原始文件备份：`tmp/prod-backup-2026-12-15T05-25-16-561Z/`；更新二进制前再次备份：`tmp/prod-backup-2026-12-15T05-38-52-159Z/`；release 切换前备份：`tmp/prod-backup-2026-12-15T06-41-35-867Z/`；
+- 主库 + 7 个已登记会话库逐个 `PRAGMA integrity_check=ok`；
+- 逐库 `PRAGMA wal_checkpoint(TRUNCATE)` 均 `busy=0/log=0/checkpointed=0`（原始 4MB WAL 已在备份中保留），随后清理侧文件；`var/data` 无 `-wal/-shm/-journal` 后再启动；
+- 备份目录保留作回退依据（位于被 `.gitignore` 覆盖的 `tmp/`）。
+
+启动后验证：
+
+- `GET /`、`/settings/` → 200；
+- `GET /api/v2/conversations` → 200（sessions=1、presets=4）；
+- `GET /api/v2/harness` → 200（profiles=1、system_source=config）；
+- `GET /api/v2/conversations/default/state` → 200（permission=full-access、valid=true、concurrency=3、agents=3）；
+- 真实 Chrome 打开 8765 首页与 `/settings/` 均正常渲染（仅只读检查，不在正式库发消息）；
+- 临时验收 Chrome、标签与 bridge 已关闭；Rust 正式服务保持运行；
+- release 构建：宿主、serving、sqlite-manual-dispatch 三个 crate 以 `--release` 构建；隔离 release 服务实测 state 正常、真实模型回复 `release ok`、context 200、`new_task` 返回 `T-0001`；正式 8765 进程与宿主进程路径均已确认为 `target/release`。
+
+当前剩余（不阻塞已确认范围）：43 个 worker/Pi Node 依赖按兼容边界保留；`tests/` 目录按主人选择保留但已陈旧；Node 运维脚本保留；已启动的 worker 仍使用启动时环境变量；未提交、未推送。

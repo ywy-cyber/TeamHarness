@@ -21,7 +21,8 @@ pub const API: &str = "openai-chat-completions";
 pub const BAIZHI_ENDPOINT: &str = "https://ai-api-gateway.app.baizhi.cloud/api/openai";
 pub const BAIZHI_REFERENCE: &str = "auth_tokens:baizhi_api_key";
 
-const LEGACY_FIELDS: [&str; 3] = ["id", "profile", "prompt"];
+const LEGACY_ALLOWED: [&str; 4] = ["id", "profile", "prompt", "tools"];
+const OPTIONAL_TOOLS: [&str; 4] = ["read", "write", "edit", "exec"];
 const CANONICAL_FIELDS: [&str; 6] = ["id", "version", "personal_prompt", "model", "profile", "tools"];
 const MODEL_FIELDS: [&str; 6] = ["provider_id", "base_url", "api", "credential_ref", "network", "name"];
 
@@ -191,6 +192,7 @@ pub struct LegacyDraft {
     pub id: String,
     pub profile: String,
     pub prompt: String,
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,11 +231,11 @@ impl Draft {
 pub fn parse_draft(value: &Value) -> Result<Draft, SchemaError> {
     let fields = value.as_object().ok_or_else(|| invalid("请求须为对象"))?;
     let keys: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
-    if keys == BTreeSet::from(LEGACY_FIELDS) {
-        return parse_legacy(fields);
-    }
-    if keys.contains("prompt") && keys.contains("profile") {
-        return Err(invalid("需要合法 id 和不超过 10000 字符的非空 prompt"));
+    if keys.contains("prompt") {
+        if keys.iter().all(|key| LEGACY_ALLOWED.contains(key)) {
+            return parse_legacy(fields);
+        }
+        return Err(invalid("需要合法 id、非空 prompt 和可选的 tools"));
     }
     for key in &keys {
         if !CANONICAL_FIELDS.contains(key) {
@@ -255,7 +257,23 @@ fn parse_legacy(fields: &Map<String, Value>) -> Result<Draft, SchemaError> {
         Some(Value::String(profile)) => profile.clone(),
         _ => return Err(invalid("模型 profile 不存在")),
     };
-    Ok(Draft::Legacy(LegacyDraft { id: id.to_owned(), profile, prompt: prompt.to_owned() }))
+    let tools = match fields.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_optional_tools(value)?),
+    };
+    Ok(Draft::Legacy(LegacyDraft { id: id.to_owned(), profile, prompt: prompt.to_owned(), tools }))
+}
+
+fn parse_optional_tools(value: &Value) -> Result<Vec<String>, SchemaError> {
+    let message = "默认工具须为已注册可选工具的无重复列表";
+    let tools = value.as_array().ok_or_else(|| invalid(message))?;
+    let mut seen = BTreeSet::new();
+    for tool in tools {
+        let name = tool.as_str().filter(|name| OPTIONAL_TOOLS.contains(name))
+            .ok_or_else(|| invalid(message))?;
+        if !seen.insert(name) { return Err(invalid(message)); }
+    }
+    Ok(tools.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 fn parse_canonical(fields: &Map<String, Value>) -> Result<Draft, SchemaError> {
@@ -328,7 +346,11 @@ pub fn parse_model(value: &Value) -> Result<Model, SchemaError> {
 
 /// 旧格式记录：保持原来的四字段形状，旧读侧与既有测试无需改动。
 pub fn legacy_record(draft: &LegacyDraft, version: i64) -> Value {
-    json!({"id":draft.id, "version":version, "profile":draft.profile, "prompt":draft.prompt})
+    let mut record = json!({"id":draft.id, "version":version, "profile":draft.profile, "prompt":draft.prompt});
+    if let Some(tools) = &draft.tools {
+        record["tools"] = json!(tools);
+    }
+    record
 }
 
 /// 新格式记录：prompt + 自带模型配置 + 时间戳；`profile` 是工具策略的基座 lineage。

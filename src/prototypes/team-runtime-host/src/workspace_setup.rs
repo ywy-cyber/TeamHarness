@@ -9,11 +9,16 @@
 //! 不跟随符号链接，目录被换成符号链接时直接拒绝，不会把写入带到根外。
 
 use crate::workspace_read::WorkspaceRoot;
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
+#[cfg(unix)]
 const DIRECTORY: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
 const CREATE: libc::c_int =
     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
@@ -26,14 +31,17 @@ pub struct Setup {
     pub config_created: bool,
 }
 
+#[cfg(unix)]
 fn name(text: &str) -> Result<CString, String> {
     CString::new(text.as_bytes()).map_err(|_| "path".to_owned())
 }
 
+#[cfg(unix)]
 fn error_code() -> String {
     "path".to_owned()
 }
 
+#[cfg(unix)]
 fn open_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<OwnedFd, String> {
     let descriptor = unsafe { libc::openat(parent.as_raw_fd(), child.as_ptr(), DIRECTORY, 0) };
     if descriptor < 0 {
@@ -42,6 +50,7 @@ fn open_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<OwnedFd, String> 
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
 }
 
+#[cfg(unix)]
 fn make_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<bool, String> {
     if unsafe { libc::mkdirat(parent.as_raw_fd(), child.as_ptr(), 0o755) } == 0 {
         return Ok(true);
@@ -52,6 +61,7 @@ fn make_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<bool, String> {
     Err(error_code())
 }
 
+#[cfg(unix)]
 fn entry_at(parent: BorrowedFd<'_>, child: &CString) -> Result<Option<libc::stat>, String> {
     let mut entry = MaybeUninit::<libc::stat>::uninit();
     let exists = unsafe {
@@ -66,6 +76,7 @@ fn entry_at(parent: BorrowedFd<'_>, child: &CString) -> Result<Option<libc::stat
     Ok(Some(unsafe { entry.assume_init() }))
 }
 
+#[cfg(unix)]
 fn regular_single_link(entry: &libc::stat) -> Result<(), String> {
     if entry.st_mode & libc::S_IFMT != libc::S_IFREG || entry.st_nlink != 1 {
         return Err(error_code());
@@ -73,6 +84,7 @@ fn regular_single_link(entry: &libc::stat) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn write_all(descriptor: BorrowedFd<'_>, content: &[u8]) -> Result<(), String> {
     let mut written = 0;
     while written < content.len() {
@@ -88,6 +100,7 @@ fn write_all(descriptor: BorrowedFd<'_>, content: &[u8]) -> Result<(), String> {
 }
 
 /// `config.toml` 的最小内容。路径按 TOML basic string 转义（`\` 与 `"`）。
+#[cfg(unix)]
 fn config_text(workspace: &std::path::Path) -> String {
     let path = workspace.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
     format!("[workspace]\npath = \"{path}\"\n")
@@ -95,93 +108,121 @@ fn config_text(workspace: &std::path::Path) -> String {
 
 /// 确保 `.teamharness/`、`workspace-prompts/` 与 `config.toml` 存在。幂等；已存在的文件不覆盖。
 pub fn ensure(root: &WorkspaceRoot) -> Result<Setup, String> {
-    let team = name(TEAM_DIR)?;
-    let directory_created = make_dir(root.descriptor(), &team)?;
-    let team_dir = open_dir(root.descriptor(), &team)?;
-    let prompts = name("workspace-prompts")?;
-    make_dir(team_dir.as_fd(), &prompts)?;
-    // 立刻打开一次，确认它是真实目录而不是符号链接。
-    let _prompt_dir = open_dir(team_dir.as_fd(), &prompts)?;
-    let config = name(CONFIG_FILE)?;
-    let config_created = match entry_at(team_dir.as_fd(), &config)? {
-        Some(entry) => {
-            regular_single_link(&entry)?;
-            false
-        }
-        None => {
-            let descriptor = unsafe {
-                libc::openat(team_dir.as_raw_fd(), config.as_ptr(), CREATE, 0o644)
-            };
-            if descriptor < 0 {
-                // 并发下可能刚被别人创建：按“已存在”处理，绝不截断。
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
-                    if let Some(entry) = entry_at(team_dir.as_fd(), &config)? {
-                        regular_single_link(&entry)?;
-                    }
-                    false
-                } else {
-                    return Err(error_code());
-                }
-            } else {
-                let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
-                write_all(descriptor.as_fd(), config_text(root.path()).as_bytes())?;
-                true
+    #[cfg(unix)]
+    {
+        let team = name(TEAM_DIR)?;
+        let directory_created = make_dir(root.descriptor(), &team)?;
+        let team_dir = open_dir(root.descriptor(), &team)?;
+        let prompts = name("workspace-prompts")?;
+        make_dir(team_dir.as_fd(), &prompts)?;
+        // 立刻打开一次，确认它是真实目录而不是符号链接。
+        let _prompt_dir = open_dir(team_dir.as_fd(), &prompts)?;
+        let config = name(CONFIG_FILE)?;
+        let config_created = match entry_at(team_dir.as_fd(), &config)? {
+            Some(entry) => {
+                regular_single_link(&entry)?;
+                false
             }
+            None => {
+                let descriptor = unsafe {
+                    libc::openat(team_dir.as_raw_fd(), config.as_ptr(), CREATE, 0o644)
+                };
+                if descriptor < 0 {
+                    // 并发下可能刚被别人创建：按“已存在”处理，绝不截断。
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                        if let Some(entry) = entry_at(team_dir.as_fd(), &config)? {
+                            regular_single_link(&entry)?;
+                        }
+                        false
+                    } else {
+                        return Err(error_code());
+                    }
+                } else {
+                    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+                    write_all(descriptor.as_fd(), config_text(root.path()).as_bytes())?;
+                    true
+                }
+            }
+        };
+        if !root.still_pinned() {
+            return Err(error_code());
         }
-    };
-    if !root.still_pinned() {
-        return Err(error_code());
+        Ok(Setup { directory_created, config_created })
     }
-    Ok(Setup { directory_created, config_created })
+    #[cfg(windows)]
+    {
+        if !root.still_pinned() {
+            return Err("path".into());
+        }
+        let (directory_created, config_created) = crate::windows_workspace::ensure_setup(root.path())?;
+        if !root.still_pinned() {
+            return Err("path".into());
+        }
+        Ok(Setup { directory_created, config_created })
+    }
 }
 
 /// 在受管目录内确保一个空文件存在；已存在（含非空内容）时原样保留。
 /// 返回是否新建。只接受相对工作区根、无 `..` 的路径。
 pub fn ensure_empty_file(root: &WorkspaceRoot, relative: &str) -> Result<bool, String> {
-    if relative.is_empty() || relative.starts_with('/') || relative.contains('\0') {
-        return Err(error_code());
-    }
-    let parts: Vec<&str> = relative.split('/').collect();
-    if parts.iter().any(|part| part.is_empty() || *part == "." || *part == ".." || part.len() > 255) {
-        return Err(error_code());
-    }
-    let names: Vec<CString> = parts.iter().map(|part| name(part)).collect::<Result<_, _>>()?;
-    let (leaf, directories) = names.split_last().expect("validated nonempty relative path");
-    let mut directory = {
-        // dup 根 fd，后面的逐段 openat 不会改变原 fd 的偏移/状态。
-        let duplicate = unsafe { libc::dup(root.descriptor().as_raw_fd()) };
-        if duplicate < 0 {
+    #[cfg(unix)]
+    {
+        if relative.is_empty() || relative.starts_with('/') || relative.contains('\0') {
             return Err(error_code());
         }
-        unsafe { OwnedFd::from_raw_fd(duplicate) }
-    };
-    for child in directories {
-        let mut next = open_dir(directory.as_fd(), child);
-        if next.is_err() {
-            make_dir(directory.as_fd(), child)?;
-            next = open_dir(directory.as_fd(), child);
+        let parts: Vec<&str> = relative.split('/').collect();
+        if parts.iter().any(|part| part.is_empty() || *part == "." || *part == ".." || part.len() > 255) {
+            return Err(error_code());
         }
-        directory = next?;
-    }
-    if let Some(entry) = entry_at(directory.as_fd(), leaf)? {
-        regular_single_link(&entry)?;
+        let names: Vec<CString> = parts.iter().map(|part| name(part)).collect::<Result<_, _>>()?;
+        let (leaf, directories) = names.split_last().expect("validated nonempty relative path");
+        let mut directory = {
+            // dup 根 fd，后面的逐段 openat 不会改变原 fd 的偏移/状态。
+            let duplicate = unsafe { libc::dup(root.descriptor().as_raw_fd()) };
+            if duplicate < 0 {
+                return Err(error_code());
+            }
+            unsafe { OwnedFd::from_raw_fd(duplicate) }
+        };
+        for child in directories {
+            let mut next = open_dir(directory.as_fd(), child);
+            if next.is_err() {
+                make_dir(directory.as_fd(), child)?;
+                next = open_dir(directory.as_fd(), child);
+            }
+            directory = next?;
+        }
+        if let Some(entry) = entry_at(directory.as_fd(), leaf)? {
+            regular_single_link(&entry)?;
+            if !root.still_pinned() {
+                return Err(error_code());
+            }
+            return Ok(false);
+        }
+        let descriptor = unsafe { libc::openat(directory.as_raw_fd(), leaf.as_ptr(), CREATE, 0o644) };
+        if descriptor < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                return Ok(false);
+            }
+            return Err(error_code());
+        }
+        drop(unsafe { OwnedFd::from_raw_fd(descriptor) });
         if !root.still_pinned() {
             return Err(error_code());
         }
-        return Ok(false);
+        Ok(true)
     }
-    let descriptor = unsafe { libc::openat(directory.as_raw_fd(), leaf.as_ptr(), CREATE, 0o644) };
-    if descriptor < 0 {
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
-            return Ok(false);
+    #[cfg(windows)]
+    {
+        if !root.still_pinned() {
+            return Err("path".into());
         }
-        return Err(error_code());
+        let created = crate::windows_workspace::ensure_empty_file(root.path(), relative)?;
+        if !root.still_pinned() {
+            return Err("path".into());
+        }
+        Ok(created)
     }
-    drop(unsafe { OwnedFd::from_raw_fd(descriptor) });
-    if !root.still_pinned() {
-        return Err(error_code());
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -189,6 +230,7 @@ mod tests {
     use super::*;
     use crate::workspace_read::WorkspaceRoot;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -200,7 +242,7 @@ mod tests {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("teamharness-ws-setup-{}-{nonce}", std::process::id()));
             fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(crate::platform::normalize_canonical(&path.canonicalize().unwrap()))
         }
     }
 
@@ -221,7 +263,8 @@ mod tests {
         let setup = ensure(&root).unwrap();
         assert!(setup.directory_created && setup.config_created);
         let config = fixture.0.join(".teamharness/config.toml");
-        let expected = format!("[workspace]\npath = \"{}\"\n", fixture.0.display());
+        let expected_path = fixture.0.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        let expected = format!("[workspace]\npath = \"{expected_path}\"\n");
         assert_eq!(fs::read_to_string(&config).unwrap(), expected);
         assert!(fixture.0.join(".teamharness/workspace-prompts").is_dir());
 
@@ -231,6 +274,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&config).unwrap(), "sentinel\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_team_directory() {
         let fixture = Fixture::new();
@@ -257,6 +301,7 @@ mod tests {
         assert!(ensure_empty_file(&root, "/etc/passwd").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_prompt_leaf() {
         let fixture = Fixture::new();

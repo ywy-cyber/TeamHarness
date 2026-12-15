@@ -1,6 +1,6 @@
 use crate::sqlite::Database;
 use serde_json::{Value, json};
-use std::{fs::{self, File, OpenOptions}, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
+use std::{fs::{File, OpenOptions}, io, path::{Path, PathBuf}};
 
 pub const TEAM: &str = "default";
 
@@ -11,13 +11,14 @@ pub struct PiScope {
 }
 
 fn identity(path: &Path) -> Result<String, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.nlink() != 1
-        || path.canonicalize().map_err(|error| error.to_string())?.as_os_str() != path.as_os_str()
+    let info = crate::platform::file_info(path).map_err(|error| error.to_string())?;
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    if info.reparse || !info.is_file || info.links != 1
+        || !crate::platform::canonical_matches(path, &canonical)
     {
         return Err("approved Pi requires a canonical, singly linked path".into());
     }
-    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+    Ok(format!("{}:{}", info.identity.0, info.identity.1))
 }
 
 impl PiScope {
@@ -35,8 +36,11 @@ impl PiScope {
         if !matches || identity(file)? != expected || identity(root)? != root_expected {
             return Err("approved Pi session path or identity mismatch".into());
         }
-        if !fs::symlink_metadata(config).map_err(|error| error.to_string())?.is_file() ||
-            config.canonicalize().map_err(|error| error.to_string())?.as_os_str() != config.as_os_str() {
+        let config_info = crate::platform::file_info(config).map_err(|error| error.to_string())?;
+        let config_canonical = config.canonicalize().map_err(|error| error.to_string())?;
+        if config_info.reparse || !config_info.is_file || config_info.links != 1
+            || !crate::platform::canonical_matches(config, &config_canonical)
+        {
             return Err("approved Pi requires a canonical config file".into());
         }
         Ok(Self { config: config.into(), session: session.to_owned(),
@@ -46,10 +50,10 @@ impl PiScope {
 
 pub fn lease(path: &Path) -> Result<File, String> {
     let describe = |error: io::Error| error.to_string();
-    let file = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+    let file = match crate::platform::create_private(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(path).map_err(describe)?.is_file() {
+            if !crate::platform::file_info(path).map_err(describe)?.is_file {
                 return Err("approved host lock path is not a regular file".into());
             }
             OpenOptions::new().write(true).open(path).map_err(describe)?
@@ -57,8 +61,10 @@ pub fn lease(path: &Path) -> Result<File, String> {
         Err(error) => return Err(describe(error)),
     };
     let actual = file.metadata().map_err(describe)?;
-    let entry = fs::symlink_metadata(path).map_err(describe)?;
-    if !entry.is_file() || entry.nlink() != 1 || (entry.dev(), entry.ino()) != (actual.dev(), actual.ino()) {
+    let entry = crate::platform::file_info(path).map_err(describe)?;
+    if !actual.is_file() || !entry.is_file || entry.reparse || entry.links != 1
+        || entry.identity != crate::platform::file_identity(&file).map_err(describe)?
+    {
         return Err("approved host lock identity mismatch".into());
     }
     file.try_lock().map_err(|error| format!("approved database already has a host: {error}"))?;
@@ -66,10 +72,11 @@ pub fn lease(path: &Path) -> Result<File, String> {
 }
 
 pub fn verify(path: &Path, identity: &str, db: &Database) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.nlink() != 1
-        || path.canonicalize().map_err(|error| error.to_string())?.as_os_str() != path.as_os_str()
-        || format!("{}:{}", metadata.dev(), metadata.ino()) != identity
+    let info = crate::platform::file_info(path).map_err(|error| error.to_string())?;
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    if info.reparse || !info.is_file || info.links != 1
+        || !crate::platform::canonical_matches(path, &canonical)
+        || format!("{}:{}", info.identity.0, info.identity.1) != identity
     {
         return Err("approved writer physical identity mismatch".into());
     }

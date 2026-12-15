@@ -1,13 +1,19 @@
 mod audit;
+mod platform;
+#[cfg(windows)]
+mod windows_workspace;
 mod chat;
 mod chat_tools;
 mod control;
+mod context_ops;
+mod credentials;
 mod full_access;
 mod operations;
 mod manual_run;
 mod members;
 mod new_task;
 mod permission;
+mod reception;
 mod workspace_read;
 mod workspace_write;
 mod workspace_setup;
@@ -105,13 +111,36 @@ const PI_CANCELLED: i32 = 42;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const GENERATION: &std::ffi::CStr = c"SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'";
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
 }
 
+#[cfg(unix)]
 fn alive(pid: i64) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     pid > 0 && (unsafe { kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(3))
+}
+
+#[cfg(windows)]
+fn alive(pid: i64) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    let Ok(pid) = u32::try_from(pid) else { return false };
+    if pid == 0 { return false; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() { return false; }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE
 }
 
 /// SQLite 忙锁分类。错误文本由 `sqlite.rs::error` 生成（`SQLite status 5: database is locked`）。
@@ -251,6 +280,7 @@ impl Host<'_> {
         };
         command.env("TEAMHARNESS_WORKSPACE_READ", if self.workspace_read.is_some() { "1" } else { "0" });
         command.env("TEAMHARNESS_GRANTED_TOOLS", &granted);
+        credentials::apply(&mut command, self.operations_pi.as_ref().map(|scope| scope.config.as_path()));
         let mut child = command.stdin(Stdio::piped()).spawn()
             .map_err(|error| error.to_string())?;
         if let Some(stdout) = child.stdout.take() {
@@ -337,7 +367,9 @@ impl Host<'_> {
     }
 
     fn recover(&mut self) -> Result<(), String> {
-        let result = self.recovery.recover(self.generation, now(), self.owner, alive, |_| true)?;
+        let concurrency = permission::concurrency(&self.db)?;
+        let result = self.recovery.recover_with_limit(self.generation, now(), self.owner, alive,
+            |_| true, concurrency as usize)?;
         self.deadline = result.next_deadline;
         for id in result.claimed {
             self.start_worker(id)?;
@@ -382,6 +414,7 @@ impl Host<'_> {
         if let Some(scope) = &self.operations_pi {
             command.arg(scope.identity.to_string()).arg(&scope.config);
         }
+        credentials::apply(&mut command, self.operations_pi.as_ref().map(|scope| scope.config.as_path()));
         let result = command.output().map_err(|_| "manual run preflight unavailable")?;
         if !result.status.success() { return Err("manual run preflight unavailable".into()); }
         serde_json::from_slice(&result.stdout).map_err(|_| "invalid manual run preflight".into())

@@ -19,6 +19,36 @@ pub fn mode(db: &Database) -> Result<Mode, String> {
     Mode::from_record((!raw.is_empty()).then_some(raw.as_str()))
 }
 
+pub const DEFAULT_CONCURRENCY: i64 = 3;
+
+pub fn concurrency(db: &Database) -> Result<i64, String> {
+    let raw = db.text(c"SELECT coalesce((SELECT value FROM records WHERE key='conversation-concurrency'),'')", &[])?;
+    let value = serde_json::from_str::<Value>(&raw).ok().and_then(|value| value.as_i64())
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or(DEFAULT_CONCURRENCY);
+    Ok(value)
+}
+
+/// 并发上限修改：只接受 `{"concurrency": 1..8}`；不推进代次、不打断正在运行的成员。
+pub fn set_concurrency(db: &Database, expected: i64, patch: &Value) -> Result<i64, String> {
+    let fields = patch.as_object().filter(|fields| fields.len() == 1)
+        .ok_or("permission: 只接受 mode 或 concurrency")?;
+    let value = fields.get("concurrency").and_then(Value::as_i64)
+        .filter(|value| (1..=8).contains(value))
+        .ok_or("permission: 并发上限须为 1–8 的整数")?;
+    db.immediate(|| {
+        if db.integer(GENERATION, &[])?.unwrap_or(0) != expected {
+            return Err("control_stop".into());
+        }
+        db.run(c"INSERT INTO records(key,value) VALUES('conversation-concurrency',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value", &[Text(&value.to_string())])?;
+        if db.integer(c"SELECT changes()", &[])? != Some(1) {
+            return Err("conversation concurrency write affected zero rows".into());
+        }
+        Ok(value)
+    })
+}
+
 /// 当前档位对应的实际执行档：`full-access` 未过操作员闸门时回落到 `workspace-write`。
 pub fn effective(host: &Host<'_>) -> Result<Mode, String> {
     Ok(host.gate.effective(mode(&host.db)?))
@@ -84,6 +114,12 @@ fn stored_active(host: &Host<'_>) -> Result<Option<String>, String> {
 /// 成员的 profile 工具上限。配置缺失时读夹具策略。
 /// 会话层不再读取 `agent-role`：成员 profile 取 Agent 库里该 id 的最新版本（版本属于 harness 层）。
 pub fn profile_tools(host: &Host<'_>, agent: &str) -> Result<Vec<String>, String> {
+    if configured_document(host)?.is_some() {
+        if let Some(record) = crate::members::latest_library(host, agent)? {
+            // 模型供应商不绑定工具集；Agent 版本未指定可选工具时默认全部装载。
+            return Ok(policy::agent_default_tools(Some(&record)));
+        }
+    }
     if let Some(document) = configured_document(host)? {
         let role_profile = crate::members::latest_library(host, agent)?
             .and_then(|record| record["profile"].as_str().map(str::to_owned));
@@ -124,7 +160,8 @@ pub fn member_tools(db: &Database, agent: &str) -> Result<Option<Vec<String>>, S
 pub fn grants(host: &Host<'_>, agent: &str) -> Result<Vec<String>, String> {
     let profile = profile_tools(host, agent)?;
     let member = member_tools(&host.db, agent)?;
-    Ok(policy::granted_tools(effective(host)?, &profile, member.as_deref()))
+    // 会话权限只在工具调用时拦截，不在这里删减模型可见的工具清单。
+    Ok(policy::offered_tools(&profile, member.as_deref()))
 }
 
 pub fn roster(db: &Database, team: &str) -> Result<Vec<String>, String> {
@@ -154,6 +191,8 @@ pub fn conversation_state(host: &Host<'_>) -> Result<Value, String> {
     let mut payload = policy::modes_payload(active, host.gate, &profile, None);
     payload["stored_mode"] = json!(stored.as_str());
     payload["mode_clamped"] = json!(stored != active);
+    payload["concurrency"] = json!(concurrency(&host.db)?);
+    payload["concurrency_range"] = json!([1, 8]);
     Ok(payload)
 }
 
@@ -169,7 +208,7 @@ pub fn state(host: &Host<'_>) -> Result<Value, String> {
         agents.push(json!({
             "agent": agent,
             "profile_tools": tools,
-            "tools": policy::granted_tools(active, &tools, member.as_deref()),
+            "tools": policy::offered_tools(&tools, member.as_deref()),
             "denied_tools": policy::denials(active, &tools, member.as_deref()),
         }));
     }
@@ -178,5 +217,7 @@ pub fn state(host: &Host<'_>) -> Result<Value, String> {
     payload["mode_clamped"] = json!(stored != active);
     payload["agents"] = json!(agents);
     payload["exec_allowlist"] = json!(policy::exec_allowlist_for(active));
+    payload["concurrency"] = json!(concurrency(&host.db)?);
+    payload["concurrency_range"] = json!([1, 8]);
     Ok(payload)
 }

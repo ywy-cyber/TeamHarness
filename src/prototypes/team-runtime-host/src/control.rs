@@ -23,7 +23,8 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
         Err("invalid request_id".into())
     } else if host.approved_config.is_some() && !match parsed["op"].as_str() {
         Some("restrict_permission" | "permission_state" | "append_agent_version" | "bind_agent_role" | "patch_member_tools"
-            | "publish_conversation" | "conversation_config" | "set_conversation_config"
+            | "patch_reception" | "preview_context" | "compact_agent" | "context_usage"
+            | "publish_conversation" | "rename_conversation" | "archive_conversation" | "conversation_config" | "set_conversation_config"
             | "patch_conversation_config" | "migrate_conversation_config" | "stop"
             | "audit_log" | "workspace_prompt_versions" | "workspace_prompt_version"
             | "rollback_workspace_prompt") => true,
@@ -60,8 +61,28 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             Some("list_agent" | "help") => new_task::admit(host, &parsed),
             Some("permission_state") => permission::state(host),
             Some("restrict_permission") => {
+                let patch = &parsed["patch"];
+                if patch.as_object().is_some_and(|fields| fields.contains_key("concurrency")) {
+                    match permission::set_concurrency(&host.db, host.generation, patch) {
+                        Ok(concurrency) => {
+                            host.refresh()?;
+                            let mut payload = permission::conversation_state(host)?;
+                            if let Some(object) = payload.as_object_mut() {
+                                object.insert("event".into(), json!("permission_restricted"));
+                                object.insert("generation".into(), json!(host.generation));
+                                object.insert("changed".into(), json!(true));
+                                object.insert("concurrency".into(), json!(concurrency));
+                            }
+                            Ok(payload)
+                        }
+                        Err(error) => {
+                            audit_control_denied(host, "permission", &patch.to_string(), denial_code(&error));
+                            Err(error)
+                        }
+                    }
+                } else {
                 let previous = permission::mode(&host.db)?;
-                match permission::restrict(&host.db, host.team(), host.generation, now(), &parsed["patch"],
+                match permission::restrict(&host.db, host.team(), host.generation, now(), patch,
                     host.gate) {
                     Ok(changed) => {
                         if let Some(generation) = changed {
@@ -84,6 +105,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                         audit_control_denied(host, "permission", &target, denial_code(&error));
                         Err(error)
                     }
+                }
                 }
             }
             Some("append_agent_version") if host.approved_config.is_none() || host.approved_root =>
@@ -114,6 +136,61 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                 _ => Err("invalid member tool patch frame".into()),
             },
             Some("publish_conversation") => publish_conversation(host, &parsed["conversation"]),
+            Some("rename_conversation") => {
+                let id = parsed["id"].as_str().filter(|id| !id.is_empty()).ok_or("config: 缺少会话 id")?;
+                let body = parsed["body"].as_object().filter(|fields| fields.len() == 1)
+                    .ok_or("config: 仅接受 title")?;
+                let title = body.get("title").and_then(Value::as_str).map(str::trim)
+                    .filter(|title| !title.is_empty() && title.encode_utf16().count() <= 80)
+                    .ok_or("config: 名称须为1–80字符")?;
+                if id == "default" { return Err("permission: 默认会话名称固定".into()); }
+                let key = format!("conversation:{id}");
+                let raw = host.db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'')",
+                    &[Text(&key)])?;
+                if raw.is_empty() { return Err("not_found: 会话不存在".into()); }
+                let mut record: Value = serde_json::from_str(&raw).map_err(|error| format!("config: {error}"))?;
+                if record.get("archived_at").is_some_and(|value| !value.is_null()) {
+                    return Err("not_found: 会话不存在".into());
+                }
+                record["title"] = json!(title);
+                let db = &host.db;
+                let value = record.to_string();
+                db.immediate(|| {
+                    db.run(c"UPDATE records SET value=? WHERE key=?", &[Text(&value), Text(&key)])?;
+                    if db.integer(c"SELECT changes()", &[])? != Some(1) {
+                        return Err("config: 会话改名写入失败".to_string());
+                    }
+                    Ok(())
+                })?;
+                Ok(record)
+            }
+            Some("archive_conversation") => {
+                let id = parsed["id"].as_str().filter(|id| !id.is_empty()).ok_or("config: 缺少会话 id")?;
+                if id == "default" { return Err("permission: 默认会话不能清理".into()); }
+                let key = format!("conversation:{id}");
+                let raw = host.db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'')",
+                    &[Text(&key)])?;
+                if raw.is_empty() { return Err("not_found: 会话不存在".into()); }
+                let mut record: Value = serde_json::from_str(&raw).map_err(|error| format!("config: {error}"))?;
+                if record.get("archived_at").is_some_and(|value| !value.is_null()) {
+                    return Err("not_found: 会话不存在".into());
+                }
+                record["archived_at"] = json!(now());
+                let db = &host.db;
+                let value = record.to_string();
+                db.immediate(|| {
+                    db.run(c"UPDATE records SET value=? WHERE key=?", &[Text(&value), Text(&key)])?;
+                    if db.integer(c"SELECT changes()", &[])? != Some(1) {
+                        return Err("config: 会话归档写入失败".to_string());
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({"id": id, "archived": true}))
+            }
+            Some("patch_reception") => crate::reception::patch(host, &parsed),
+            Some("preview_context") => crate::context_ops::preview(host, &parsed),
+            Some("compact_agent") => crate::context_ops::compact(host, &parsed),
+            Some("context_usage") => crate::context_ops::usage(host, &parsed),
             Some("conversation_config") => session_config::view(host),
             Some("set_conversation_config") => session_config::set(host, &parsed["config"]),
             Some("patch_conversation_config") => session_config::patch(host, &parsed["patch"]),
@@ -290,7 +367,7 @@ fn transact_review(host: &Host<'_>, dispatch: i64, action: &str, args: &Value, f
         }
         let target = wake["targets"][0].as_str().ok_or("missing wake target")?;
         if host.db.integer(c"SELECT 1 FROM ledger_roster WHERE team_id=? AND agent=? AND active=1",
-            &[Text(host.team()), Text(target)])? == Some(1) {
+            &[Text(host.team()), Text(target)])? == Some(1) && !crate::reception::blocked(&host.db, target)? {
             let mut context = wake["context"].clone();
             if !fixture { context["replyMode"] = json!("peer_message"); }
             host.db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES(?,?,?,'pending')",

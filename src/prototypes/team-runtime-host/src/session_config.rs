@@ -106,11 +106,21 @@ pub fn valid_prompt_path(name: &str) -> bool {
 }
 
 fn valid_workspace(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 4096
-        && path.starts_with('/')
-        && !path.contains('\0')
-        && !path.chars().any(char::is_control)
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    { path.starts_with('/') }
+    #[cfg(windows)]
+    {
+        std::path::Path::new(path).is_absolute()
+            && path.as_bytes().get(1) == Some(&b':')
+            && !path.starts_with("\\\\") && !path.starts_with("//")
+    }
 }
 
 /// 显式白名单：只接受 `agents` 与 `workspace_prompt`；`agents` 必填、不重复。
@@ -527,10 +537,15 @@ mod tests {
 
     #[test]
     fn workspace_must_be_an_absolute_path_string() {
-        let config = validate(&json!({"agents":["A"],"workspace":"/tmp/ws"})).unwrap();
-        assert_eq!(config.workspace.as_deref(), Some("/tmp/ws"));
+        let (good, foreign) = if cfg!(windows) {
+            ("D:\\TeamHarness\\workspace", "/tmp/ws")
+        } else {
+            ("/tmp/ws", "D:\\TeamHarness\\workspace")
+        };
+        let config = validate(&json!({"agents":["A"],"workspace":good})).unwrap();
+        assert_eq!(config.workspace.as_deref(), Some(good));
         assert_eq!(validate(&json!({"agents":["A"]})).unwrap().workspace, None);
-        for bad in [json!("ws"), json!("./ws"), json!(""), json!(1), json!("/tmp/\u{0}")] {
+        for bad in [json!("ws"), json!("./ws"), json!(""), json!(1), json!("/tmp/\u{0}"), json!(foreign)] {
             assert!(validate(&json!({"agents":["A"],"workspace":bad})).is_err(), "{bad}");
         }
     }

@@ -102,6 +102,7 @@ pub(super) fn run(host: &Host<'_>, dispatch: i64, actor: &str, name: &str, call:
     let context = json!({"inboxSeq":seq,"replyMode":"peer_message",
         "taskId":(!task.is_empty()).then_some(&task),"eventId":(!event.is_empty()).then_some(&event)}).to_string();
     for target in &targets {
+        if crate::reception::blocked(db, target)? { continue; }
         db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES (?,?,?,'pending')",
             &[Integer(host.generation), Text(target), Text(&context)])?;
     }

@@ -7,24 +7,31 @@ use super::{BEARER, Failure, SECRET, storage};
 use crate::{config_presets, sqlite::Database};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet, ffi::CString, fs::{self, File, OpenOptions},
-    io::Read, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf},
+    collections::BTreeSet, ffi::CString, fs,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use writer::Value::{Integer, Text};
+use teamharness_permission_policy as policy;
 
 const TABLES: &str = "'records','ledger_counter','ledger_task','ledger_event','ledger_message',
     'ledger_review','ledger_grant','ledger_agent_state','ledger_agent_wait','ledger_roster',
     'stream','ledger_search','team_dispatch'";
 
 pub fn record(config: &Path, online_presets: Option<&Value>, library: &BTreeSet<String>,
-    body: &Value, default_workspace: Option<&Path>) -> Result<(Value, Option<PathBuf>), Failure> {
-    let bad_body = || ("conversation", "只接受会话名称、Agent 预设与 workspace".into());
+    body: &Value, default_workspace: Option<&Path>) -> Result<(Value, Option<PathBuf>, policy::Mode), Failure> {
+    let bad_body = || ("conversation", "只接受会话名称、Agent 预设、workspace 与 permission_mode".into());
     if !body.as_object().is_some_and(|fields| fields.keys()
-        .all(|key| matches!(key.as_str(), "title" | "agents" | "workspace")))
+        .all(|key| matches!(key.as_str(), "title" | "agents" | "workspace" | "permission_mode")))
     {
         return Err(bad_body());
     }
+    let permission_mode = match body.get("permission_mode") {
+        None => policy::Mode::ReadOnly,
+        Some(Value::String(mode)) if matches!(mode.as_str(), "read-only" | "workspace-write" | "full-access") =>
+            policy::Mode::parse(mode).expect("explicit mode validated"),
+        Some(_) => return Err(("invalid_config", "会话权限必须明确选择三档之一".into())),
+    };
     let title = body["title"].as_str().unwrap_or_default().trim_matches(super::js_space);
     let title = BEARER.replace_all(title, "Bearer [REDACTED]");
     let title = SECRET.replace_all(&title, "[REDACTED]");
@@ -45,7 +52,7 @@ pub fn record(config: &Path, online_presets: Option<&Value>, library: &BTreeSet<
     let workspace = crate::workspace_bind::resolve(body.get("workspace"), default_workspace)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(storage)?.as_millis();
     let mut bytes = [0u8; 16];
-    File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut bytes)).map_err(storage)?;
+    crate::platform::random_bytes(&mut bytes).map_err(storage)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     let number = u128::from_be_bytes(bytes);
@@ -56,7 +63,7 @@ pub fn record(config: &Path, online_presets: Option<&Value>, library: &BTreeSet<
         .map(|path| Value::String(path.display().to_string()))
         .unwrap_or(Value::Null);
     Ok((json!({"id": id, "title": title, "agents": agents, "created_at": time,
-        "workspace": workspace_value}), workspace))
+        "workspace": workspace_value}), workspace, permission_mode))
 }
 
 pub struct Staged {
@@ -83,10 +90,10 @@ impl Drop for Staged {
 }
 
 pub fn initialize(root: &Database, directory: &Path, record: &Value, workspace: Option<&Path>,
-    inject_failure: bool, operations: bool) -> Result<Staged, Failure> {
+    permission_mode: policy::Mode, inject_failure: bool, operations: bool) -> Result<Staged, Failure> {
     match fs::create_dir(directory) {
-        Ok(()) => File::open(directory.parent().expect("validated runtime root"))
-            .and_then(|parent| parent.sync_all()).map_err(storage)?,
+        Ok(()) => crate::platform::sync_directory(directory.parent().expect("validated runtime root"))
+            .map_err(storage)?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(storage(error)),
     }
@@ -96,7 +103,7 @@ pub fn initialize(root: &Database, directory: &Path, record: &Value, workspace: 
     }
     let id = record["id"].as_str().expect("generated id");
     let stage_path = directory.join(format!(".{id}.building"));
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage_path).map_err(storage)?;
+    crate::platform::create_private(&stage_path).map_err(storage)?;
     let mut stage = Staged::new(stage_path);
     let schema = root.read(&format!("SELECT name,sql FROM sqlite_schema
         WHERE type IN ('table','index') AND tbl_name IN ({TABLES}) AND sql IS NOT NULL
@@ -120,6 +127,7 @@ pub fn initialize(root: &Database, directory: &Path, record: &Value, workspace: 
             db.run(&sql, &[])?;
         }
         let insert = c"INSERT INTO records(key,value) VALUES (?,?)";
+        db.run(insert, &[Text("conversation-permission"), Text(&json!(permission_mode.as_str()).to_string())])?;
         if !operations {
             db.run(insert, &[Text("fixture:r5-runtime-writer"), Text("true")])?;
             db.run(insert, &[Text("fixture:r5-runtime-conversation"), Text(&json!(id).to_string())])?;
@@ -151,12 +159,43 @@ pub fn initialize(root: &Database, directory: &Path, record: &Value, workspace: 
         Ok(())
     }).map_err(storage)?;
     drop(db);
-    File::open(&stage.path).and_then(|file| file.sync_all()).map_err(storage)?;
+    fs::OpenOptions::new().write(true).open(&stage.path).and_then(|file| file.sync_all()).map_err(storage)?;
     let final_path = directory.join(format!("{id}.sqlite"));
     fs::hard_link(&stage.path, &final_path).map_err(storage)?;
     let staged = Staged::new(final_path);
     fs::remove_file(&stage.path).map_err(storage)?;
     stage.keep();
-    File::open(directory).and_then(|dir| dir.sync_all()).map_err(storage)?;
+    crate::platform::sync_directory(directory).map_err(storage)?;
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_create_accepts_explicit_permission_mode_and_defaults_to_read_only() {
+        let library: BTreeSet<String> = ["A".to_owned()].into_iter().collect();
+        let base = json!({"title":"新会话","agents":["A"]});
+        let (created, workspace, mode) = record(Path::new("unused.json"), Some(&json!([])), &library, &base, None)
+            .expect("default permission accepted");
+        assert_eq!(created["title"], "新会话");
+        assert!(workspace.is_none());
+        assert_eq!(mode, policy::Mode::ReadOnly);
+        let mut explicit = base.clone();
+        explicit["permission_mode"] = json!("full-access");
+        assert_eq!(record(Path::new("unused.json"), Some(&json!([])), &library, &explicit, None)
+            .expect("explicit permission accepted").2, policy::Mode::FullAccess);
+        for invalid in [json!("danger-full-access"), json!("legacy"), json!(1), json!(null)] {
+            let mut body = base.clone();
+            body["permission_mode"] = invalid;
+            let error = record(Path::new("unused.json"), Some(&json!([])), &library, &body, None)
+                .expect_err("invalid mode must be rejected");
+            assert_eq!(error.0, "invalid_config");
+        }
+        let mut unknown = base;
+        unknown["extra"] = json!(true);
+        assert_eq!(record(Path::new("unused.json"), Some(&json!([])), &library, &unknown, None)
+            .expect_err("unknown field rejected").0, "conversation");
+    }
 }

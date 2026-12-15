@@ -12,7 +12,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, LazyLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver}},
@@ -35,15 +34,12 @@ struct WriterFile {
     _lease: File,
 }
 
-fn identity(meta: &fs::Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
 impl WriterFile {
     fn check(&self) -> Result<(), Failure> {
-        let meta = fs::symlink_metadata(&self.path).map_err(storage)?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o200 == 0 || identity(&meta) != self.identity
-            || self.path.canonicalize().map_err(storage)? != self.path
+        let info = crate::platform::file_info(&self.path).map_err(storage)?;
+        let canonical = self.path.canonicalize().map_err(storage)?;
+        if !info.is_file || info.reparse || info.links != 1 || !info.writable || info.identity != self.identity
+            || !crate::platform::canonical_matches(&self.path, &canonical)
         {
             return Err(storage("runtime writer path or physical identity changed"));
         }
@@ -58,8 +54,8 @@ fn startup_reader(path: &Path) -> Result<Database, Failure> {
             for suffix in ["-wal", "-shm", "-journal"] {
                 let mut sidecar = path.as_os_str().to_owned();
                 sidecar.push(suffix);
-                match fs::symlink_metadata(sidecar) {
-                    Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+                match crate::platform::file_info(Path::new(&sidecar)) {
+                    Ok(info) if info.is_file && !info.reparse && info.links == 1 => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     _ => return Err(storage("runtime SQLite sidecar path mismatch")),
                 }
@@ -72,6 +68,10 @@ fn startup_reader(path: &Path) -> Result<Database, Failure> {
 
 fn writer_fixture(path: &Path, saved: Option<(&Path, &str)>, approval: Option<&Approval>) -> Result<WriterFile, Failure> {
     let original = fs::symlink_metadata(path).map_err(storage)?;
+    if !original.is_file() {
+        return Err(storage(if approval.is_some() { "approved writer requires a canonical, singly linked writable database" }
+            else { "expected an isolated writable runtime fixture, never a sealed database" }));
+    }
     let path = path.canonicalize().map_err(storage)?;
     let parent = path.parent().ok_or_else(|| storage("missing fixture directory"))?;
     let correct_path = match saved {
@@ -80,7 +80,8 @@ fn writer_fixture(path: &Path, saved: Option<(&Path, &str)>, approval: Option<&A
             && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".manual-dispatch-fixture.sqlite")),
         Some((directory, id)) => parent == directory && path == directory.join(format!("{id}.sqlite")),
     };
-    if !original.is_file() || original.nlink() != 1 || original.mode() & 0o200 == 0
+    let info = crate::platform::file_info(&path).map_err(storage)?;
+    if !info.is_file || info.reparse || info.links != 1 || !info.writable
         || !correct_path
         || path.ancestors().any(|part| part.extension().and_then(|value| value.to_str()) == Some("r5-sealed"))
     {
@@ -88,8 +89,8 @@ fn writer_fixture(path: &Path, saved: Option<(&Path, &str)>, approval: Option<&A
             else { "expected an isolated writable runtime fixture, never a sealed database" }));
     }
     let pinned = File::open(&path).map_err(storage)?;
-    let (device, inode) = identity(&original);
-    if identity(&pinned.metadata().map_err(storage)?) != (device, inode) {
+    let (device, inode) = info.identity;
+    if crate::platform::file_identity(&pinned).map_err(storage)? != (device, inode) {
         return Err(storage("runtime writer physical identity changed during validation"));
     }
     let runtime_directory = if saved.is_some() { parent.parent() } else { Some(parent) };
@@ -184,7 +185,11 @@ impl Host {
     }
 
     fn await_frame(&mut self, expected: &str, request: Option<&str>) -> Reply {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.await_frame_timeout(expected, request, Duration::from_secs(5))
+    }
+
+    fn await_frame_timeout(&mut self, expected: &str, request: Option<&str>, timeout: Duration) -> Reply {
+        let deadline = Instant::now() + timeout;
         loop {
             let frame = self.frames.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|error| ("runtime_outcome_unknown", error.to_string()))?
@@ -205,7 +210,10 @@ impl Host {
             frame["op"] = json!(operation);
             writeln!(input, "{frame}").and_then(|()| input.flush())
                 .map_err(|error| ("runtime_outcome_unknown", error.to_string()))?;
-            let reply = self.await_frame("control_result", Some(&id))?;
+            let reply = self.await_frame_timeout("control_result", Some(&id),
+                if operation == "compact_agent" { Duration::from_secs(900) }
+                else if matches!(operation, "preview_context" | "context_usage") { Duration::from_secs(60) }
+                else { Duration::from_secs(5) })?;
             match reply["ok"].as_bool() {
                 Some(false) => Err(("runtime_rejected", reply["error"].as_str().unwrap_or("host rejected request").into())),
                 Some(true) if match operation {
@@ -235,6 +243,19 @@ impl Host {
                     "bind_agent_role" => reply["result"]["workspace_prompt_available"] == false,
                     "patch_member_tools" => reply["result"]["event"] == "member_tools_patched"
                         && reply["result"]["changed"].is_boolean(),
+                    "patch_reception" => reply["result"]["agent"].is_string()
+                        && reply["result"]["blocked"].is_boolean(),
+                    "rename_conversation" => reply["result"]["id"].is_string()
+                        && reply["result"]["title"].is_string(),
+                    "archive_conversation" => reply["result"]["id"].is_string()
+                        && reply["result"]["archived"] == json!(true),
+                    "preview_context" => reply["result"]["agent"].is_string()
+                        && reply["result"]["messages"].is_array()
+                        && reply["result"]["tools"].is_array()
+                        && reply["result"]["system_prompt"].is_string(),
+                    "compact_agent" => reply["result"]["agent"].is_string()
+                        && reply["result"]["status"].is_string(),
+                    "context_usage" => reply["result"].is_object(),
                     "conversation_config" | "set_conversation_config" | "patch_conversation_config"
                     | "migrate_conversation_config" => reply["result"]["agents"].is_array()
                         && reply["result"]["roster"].is_array()
@@ -290,8 +311,8 @@ fn manual_run(file: &WriterFile, host: &mut Host, body: Value, wait: &mut Option
     let agent = receipt["agent"].clone();
     *wait = Some(Box::new(move || {
         let outcome = (|| {
-            let meta = fs::symlink_metadata(&path).map_err(storage)?;
-            if !meta.is_file() || meta.nlink() != 1 || identity(&meta) != expected_identity {
+            let info = crate::platform::file_info(&path).map_err(storage)?;
+            if !info.is_file || info.reparse || info.links != 1 || info.identity != expected_identity {
                 return Err(storage("runtime writer path or physical identity changed"));
             }
             let db = Database::open_live_reader(&path).map_err(storage)?;
@@ -364,6 +385,30 @@ fn host_failure(failure: Failure) -> Failure {
         },
         other => other,
     }
+}
+
+fn context_failure(failure: Failure) -> Failure {
+    if failure.0 == "runtime_rejected" {
+        if let Some((code, details)) = failure.1.split_once(": ") {
+            let mapped = match code {
+                "not_found" => "not_found",
+                "session_busy" => "session_busy",
+                "agent_blocked" => "agent_blocked",
+                "invalid_config" => "invalid_config",
+                "config" => "config",
+                "network" => "network",
+                "missing_key" => "missing_key",
+                "provider_config" => "provider_config",
+                "conflict" => "conflict",
+                "context_limit" => "context_limit",
+                "agent_library" => "agent_library",
+                "permission" => "permission",
+                _ => return storage(failure.1),
+            };
+            return (mapped, details.to_owned());
+        }
+    }
+    failure
 }
 
 fn js_space(character: char) -> bool {
@@ -498,9 +543,18 @@ struct Session {
     file: WriterFile,
 }
 
+fn session_permission_valid(file: &WriterFile, config: &Path, gate: policy::Gate) -> Result<(), Failure> {
+    let db = Database::open_live_reader(&file.path).map_err(storage)?;
+    let permission = web_reads::permission(&db, config, gate)?;
+    if permission["valid"] != json!(true) {
+        return Err(("invalid_config", "会话权限无效，请先配置权限".into()));
+    }
+    Ok(())
+}
+
 fn create_saved_session(sessions: &mut BTreeMap<String, Session>, binary: &Path, worker: &Path,
-    node: Option<&Path>, record: Value, workspace: Option<&Path>, inject_failure: bool,
-    approval: Option<&Approval>, gate: policy::Gate) -> Reply {
+    node: Option<&Path>, record: Value, workspace: Option<&Path>, permission_mode: policy::Mode,
+    inject_failure: bool, approval: Option<&Approval>, gate: policy::Gate) -> Reply {
     let id = record["id"].as_str().expect("generated conversation id");
     let root = &sessions["default"].file;
     root.check()?;
@@ -508,7 +562,8 @@ fn create_saved_session(sessions: &mut BTreeMap<String, Session>, binary: &Path,
     let path = directory.join(format!("{id}.sqlite"));
     let mut staged = {
         let db = Database::open_live_reader(&root.path).map_err(storage)?;
-        create_session::initialize(&db, &directory, &record, workspace, inject_failure, approval.is_some())?
+        create_session::initialize(&db, &directory, &record, workspace, permission_mode,
+            inject_failure, approval.is_some())?
     };
     let file = writer_fixture(&path, Some((&directory, id)), approval)?;
     let host = Host::start(&file, binary, worker, node, id, approval.map(|grant| (grant, root.identity)), gate)?;
@@ -542,11 +597,16 @@ fn writer_files(root: WriterFile, approval: Option<&Approval>) -> Result<BTreeMa
     }
     let mut identities = BTreeSet::from([root.identity]);
     let mut files = BTreeMap::from([("default".into(), root)]);
+    let mut archived = BTreeSet::new();
     for record in records {
         let id = record[1]["id"].as_str().filter(|id| uuid(id))
             .ok_or_else(|| storage("invalid saved conversation catalog identity"))?;
         if record[0] != format!("conversation:{id}") {
             return Err(storage("saved conversation catalog key mismatch"));
+        }
+        if record[1].get("archived_at").is_some_and(|value| !value.is_null()) {
+            archived.insert(id.to_owned());
+            continue;
         }
         let file = writer_fixture(&directory.join(format!("{id}.sqlite")), Some((&directory, id)), approval)?;
         if !identities.insert(file.identity) {
@@ -565,7 +625,8 @@ fn writer_files(root: WriterFile, approval: Option<&Approval>) -> Result<BTreeMa
             let name = entry.file_name();
             let name = name.to_str().ok_or_else(|| storage("invalid saved conversation file name"))?;
             let base = ["-wal", "-shm", "-journal"].iter().find_map(|suffix| name.strip_suffix(suffix)).unwrap_or(name);
-            let orphan = base.strip_suffix(".sqlite").is_some_and(|id| id == "default" || !files.contains_key(id));
+            let orphan = base.strip_suffix(".sqlite").is_some_and(|id| id == "default"
+                || (!files.contains_key(id) && !archived.contains(id)));
             if orphan || name.ends_with(".building") {
                 return Err(storage("operator must reconcile orphan or staged saved databases before startup"));
             }
@@ -591,6 +652,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
     let listener = http::bind_loopback(approval.map_or(0, |grant| grant.port))?;
     let root = writer_fixture(file, None, approval)?;
     let root_identity = root.identity;
+    let root_database_path = root.path.clone();
     let directory = root.path.parent().expect("validated fixture directory").to_owned();
     let fixture_config = directory.join("fixture-config.json");
     let config = approval.map_or(fixture_config.as_path(), |grant| grant.config.as_path());
@@ -622,6 +684,21 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
         let (path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
         let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
         let missing = || ("not_found", "会话中没有此记录".into());
+        if parts.as_slice() == ["api", "v2", "harness"] {
+            if method == "GET" { return crate::harness::view(config, approval.is_some()); }
+            if method == "PATCH" {
+                let referenced: BTreeSet<String> = {
+                    let root = sessions.get("default").ok_or_else(missing)?;
+                    root.file.check()?;
+                    let db = Database::open_live_reader(&root.file.path).map_err(storage)?;
+                    read_json(&db, "SELECT value FROM records WHERE substr(key,1,14)='agent-library:'")?
+                        .into_iter().filter_map(|record| record["profile"].as_str().map(str::to_owned))
+                        .collect()
+                };
+                return crate::harness::patch(config, &body, &referenced, approval.is_some());
+            }
+            return Err(("not_found", "接口不存在".into()));
+        }
         if method == "POST" && parts.as_slice() == ["api", "v2", "conversations"] {
             // 新建会话的成员校验：config 预设或根库 Agent 库里的 id。
             let library = {
@@ -636,10 +713,67 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             // 缺省工作区 = 当前工程根（运维配置里唯一的 workspace）；夹具模式没有该概念则为 None。
             let default_workspace = approval.and_then(|grant| grant.pi.as_ref())
                 .map(|pi| pi.workspace.as_path());
-            let (record, workspace) = create_session::record(config, online_presets, &library, &body,
+            let (record, workspace, permission_mode) = create_session::record(config, online_presets, &library, &body,
                 default_workspace)?;
             return create_saved_session(&mut sessions, binary, worker, node, record,
-                workspace.as_deref(), std::mem::take(&mut fail_initialization_once), approval, gate);
+                workspace.as_deref(), permission_mode, std::mem::take(&mut fail_initialization_once), approval, gate);
+        }
+        if ((method == "DELETE" && parts.len() == 4)
+            || (method == "POST" && parts.len() == 5 && parts[4] == "archive"))
+            && parts.get(..3) == Some(&["api", "v2", "conversations"][..])
+        {
+            let id = parts[3];
+            if id == "default" { return Err(("permission", "默认会话不能清理".into())); }
+            let busy = {
+                let session = sessions.get(id).ok_or_else(missing)?;
+                session.file.check()?;
+                let db = Database::open_live_reader(&session.file.path).map_err(storage)?;
+                db.read("BEGIN").map_err(storage)?;
+                read_json(&db, "SELECT json(EXISTS(SELECT 1 FROM team_dispatch
+                    WHERE status IN ('pending','claimed','needs_check'))
+                    OR EXISTS(SELECT 1 FROM ledger_agent_wait)
+                    OR EXISTS(SELECT 1 FROM records WHERE substr(key,1,8)='session:'
+                        AND (json_extract(value,'$.status') IN ('running','pause_requested','cancel_requested')
+                            OR (coalesce(json_type(value,'$.pendingTools'),'')='array'
+                                AND json_array_length(value,'$.pendingTools')>0))))")?
+            };
+            if busy.first() != Some(&json!(0)) {
+                return Err(("session_busy", "会话仍在执行或有未完成派发/等待，不能清理".into()));
+            }
+            {
+                let root = sessions.get_mut("default").ok_or_else(missing)?;
+                root.file.check()?;
+                let receipt = match root.host.control("archive_conversation", json!({"id":id})) {
+                    Ok(receipt) => receipt,
+                    Err(("runtime_rejected", message)) => return Err(match message.split_once(": ") {
+                        Some(("not_found", details)) => ("not_found", details.to_owned()),
+                        Some(("permission", details)) => ("permission", details.to_owned()),
+                        Some(("config", details)) => ("config", details.to_owned()),
+                        _ => storage(message),
+                    }),
+                    Err(error) => return Err(error),
+                };
+                if receipt["archived"] != json!(true) {
+                    return Err(storage("invalid archive receipt"));
+                }
+            }
+            sessions.remove(id);
+            return Ok(json!({"id":id, "archived":true}));
+        }
+        if method == "PATCH" && parts.len() == 4 && parts[..3] == ["api", "v2", "conversations"] {
+            let id = parts[3];
+            let root = sessions.get_mut("default").ok_or_else(missing)?;
+            root.file.check()?;
+            return match root.host.control("rename_conversation", json!({"id":id,"body":body})) {
+                Ok(record) => Ok(record),
+                Err(("runtime_rejected", message)) => match message.split_once(": ") {
+                    Some(("not_found", details)) => Err(("not_found", details.to_owned())),
+                    Some(("permission", details)) => Err(("permission", details.to_owned())),
+                    Some(("config", details)) => Err(("config", details.to_owned())),
+                    _ => Err(storage(message)),
+                },
+                Err(error) => Err(error),
+            };
         }
         if method == "POST" && parts.as_slice() == ["api", "v2", "agent-library"] {
             let root = sessions.get_mut("default").ok_or_else(missing)?;
@@ -662,6 +796,53 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             db.read("BEGIN").map_err(storage)?;
             Ok(db)
         };
+        if let ("GET", ["api", "v2", "conversations", id, "agents", agent, "transcript"]) =
+            (method, parts.as_slice())
+        {
+            let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
+                .map_err(|_| ("not_found", "Agent 不存在".into()))?;
+            let session = sessions.get(*id).ok_or_else(missing)?;
+            return web_reads::agent_transcript(&open_reader(session)?, &name);
+        }
+        if let ("PATCH", ["api", "v2", "conversations", id, "agents", agent, "reception"]) =
+            (method, parts.as_slice())
+        {
+            let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
+                .map_err(|_| ("not_found", "Agent 不存在".into()))?;
+            let session = sessions.get_mut(*id).ok_or_else(missing)?;
+            session.file.check()?;
+            return session.host.control("patch_reception", json!({"agent":name, "patch":body}))
+                .map_err(|error| match error {
+                    ("runtime_rejected", message) => match message.split_once(": ") {
+                        Some(("not_found", details)) => ("not_found", details.into()),
+                        Some(("config", details)) => ("config", details.into()),
+                        Some(("permission", details)) => ("permission", details.into()),
+                        _ => storage(message),
+                    },
+                    other => other,
+                });
+        }
+        if let ("GET", ["api", "v2", "conversations", id, "agents", agent, "context"]) =
+            (method, parts.as_slice())
+        {
+            let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
+                .map_err(|_| ("not_found", "Agent 不存在".into()))?;
+            let session = sessions.get_mut(*id).ok_or_else(missing)?;
+            session.file.check()?;
+            return session.host.control("preview_context", json!({"agent":name}))
+                .map_err(context_failure);
+        }
+        if let ("POST", ["api", "v2", "conversations", id, "agents", agent, "compact"]) =
+            (method, parts.as_slice())
+        {
+            let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
+                .map_err(|_| ("not_found", "Agent 不存在".into()))?;
+            let session = sessions.get_mut(*id).ok_or_else(missing)?;
+            session.file.check()?;
+            let instructions = body.get("instructions").cloned().unwrap_or(Value::Null);
+            return session.host.control("compact_agent", json!({"agent":name, "instructions":instructions}))
+                .map_err(context_failure);
+        }
         if let ("GET" | "PATCH", ["api", "v2", "conversations", id, "agents", agent, "settings"]) =
             (method, parts.as_slice())
         {
@@ -712,6 +893,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                             Some(("permission", details)) => ("permission", details.into()),
                             Some(("not_found", details)) => ("not_found", details.into()),
                             Some(("config", details)) => ("config", details.into()),
+                            Some(("conflict", details)) => ("conflict", details.into()),
                             _ => storage(message),
                         },
                         other => other,
@@ -847,7 +1029,16 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                 let db = Database::open_live_reader(&file.path).map_err(storage)?;
                 db.read("BEGIN").map_err(storage)?;
                 let owner = if host.child.try_wait().map_err(storage)?.is_none() { host.child.id() } else { 0 };
-                state::read(&db, Some((owner, owner != 0 && node.is_some())))
+                let mut state = state::read(&db, Some((owner, owner != 0 && node.is_some())))?;
+                let permission = web_reads::permission(&db, config, gate)?;
+                state["concurrency"] = permission["concurrency"].clone();
+                state["permission"] = permission;
+                let root_db = Database::open_live_reader(&root_database_path).map_err(storage)?;
+                web_reads::state_compaction(&mut state, &db, &root_db, config)?;
+                if let Ok(usage) = host.control("context_usage", json!({})) {
+                    state["context_usage"] = usage;
+                }
+                Ok(state)
             }
             ("GET", "trace") => {
                 let db = Database::open_live_reader(&file.path).map_err(storage)?;
@@ -864,16 +1055,25 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             }
             ("GET", "permission") =>
                 web_reads::permission(&Database::open_live_reader(&file.path).map_err(storage)?, config, gate),
-            ("PATCH", "permission") => host.control("restrict_permission", json!({"patch":body}))
-                .map(|receipt| json!({"mode":receipt["mode"],"available_modes":receipt["available_modes"]}))
-                .map_err(|error| match error {
-                    ("runtime_rejected", message) if message.starts_with("permission: ") =>
-                        ("permission", message["permission: ".len()..].into()),
-                    other => other,
-                }),
-            ("POST", "chat") => chat(host, &body, node.is_some()),
+            ("PATCH", "permission") => {
+                host.control("restrict_permission", json!({"patch":body}))
+                    .map_err(|error| match error {
+                        ("runtime_rejected", message) if message.starts_with("permission: ") =>
+                            ("permission", message["permission: ".len()..].into()),
+                        other => other,
+                    })?;
+                let db = Database::open_live_reader(&file.path).map_err(storage)?;
+                web_reads::permission(&db, config, gate)
+            }
+            ("POST", "chat") => {
+                session_permission_valid(file, config, gate)?;
+                chat(host, &body, node.is_some())
+            }
             ("POST", "run") if approval.is_some() && node.is_none() => Err(("network", "运维模式未启用 Agent 执行".into())),
-            ("POST", "run") => manual_run(file, host, body, wait),
+            ("POST", "run") => {
+                session_permission_valid(file, config, gate)?;
+                manual_run(file, host, body, wait)
+            }
             ("POST", "stop") => stop(host).map(|receipt| json!({"stopped":stopped_dispatches(&receipt)})),
             ("POST", "runtime-stop") => stop(host),
             _ => Err(missing()),

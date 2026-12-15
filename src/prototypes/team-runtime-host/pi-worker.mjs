@@ -1,12 +1,21 @@
 import {createInterface} from 'node:readline';
 import {piAgentKernel} from '../../application/agent.mjs';
-import {callReply, settingsFor} from '../../../tests/accept.mjs';
 import {createToolGate} from '../team-runtime-tool-gate/index.mjs';
 import {isBusyError, openContextReader} from './context.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
 import {chatTools, toolActorView} from './chat-tools.mjs';
 import {observeProviderRejection} from './provider-response-observer.mjs';
 import {composePromptPrefixes} from './prompt-prefixes.mjs';
+
+const fixtureSettings = () => ({
+  provider_id: 'fixture', base_url: 'https://example.invalid/v1', api: 'openai-chat-completions',
+  model: 'fixture-model', credential_ref: 'env:HARNESS_TEST_MISSING_KEY', system_prompt: 'fixture system',
+  workspace: process.cwd(), network: false, tools: [], timeout_ms: 30_000, max_output: 100,
+  max_turns: 8, max_context_chars: 60_000, retries: 0,
+});
+const callReply = (name, args, id = 'call-1') => ({ok: true, json: async () => ({
+  choices: [{message: {tool_calls: [{id, type: 'function', function: {name, arguments: JSON.stringify(args)}}]}}]
+})});
 
 const [dispatchId, epoch, fixture, operationScope, approvedConfig] = process.argv.slice(2);
 const id = Number(dispatchId);
@@ -131,8 +140,7 @@ try {
   const providerFile = operation ? approvedConfig : process.env[providerConfigEnv];
   const useProvider = providerFile !== undefined;
   const modelScope = useProvider ? reader.readModelScope() : undefined;
-  const settings = useProvider ? candidateProvider(providerFile, modelScope)
-    : {...settingsFor(process.cwd()), timeout_ms: 30_000};
+  const settings = useProvider ? candidateProvider(providerFile, modelScope) : fixtureSettings();
   const modelSnapshot = JSON.stringify(modelScope);
   const settingsSnapshot = useProvider ? JSON.stringify(settings) : undefined;
   const requireProviderCurrent = () => {

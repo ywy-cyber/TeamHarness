@@ -23,19 +23,25 @@ pub fn apply(db: &Database, team: &str, agent: &str, at: i64, authorized: Author
             return Err("not_found: 会话中没有该 Agent".into());
         }
         let key = format!("agent-settings:{agent}");
-        let current = stored(db, &key)?;
-        let override_tools = current.get("tools").map(|tools| json!({"tools":tools})).unwrap_or(Value::Null);
+        let stored_current = stored(db, &key)?;
+        let current = if stored_current.is_null() { json!({}) } else { stored_current };
         let scope = authorized.scope;
+        let scoped_settings = scope.get("memberSettings").cloned().unwrap_or(Value::Null);
+        let scoped_settings = if scoped_settings.is_null() { json!({}) } else { scoped_settings };
         // 会话层不再读取 `agent-role`：CAS 只核对成员设置、档位与代次。
         if scope["actor"] != agent || scope["activeProfile"] != stored(db, "active-profile")?
-            || scope["permission"] != stored(db, "conversation-permission")? || scope["memberSettings"] != override_tools
+            || scope["permission"] != stored(db, "conversation-permission")? || scoped_settings != current
             || db.integer(c"SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'", &[])?.unwrap_or(0)
                 != authorized.generation
         {
             return Err("permission: 成员工具设置已改变，请重新读取".into());
         }
-        let next = patch::next_override(Some(&current), authorized.projection, authorized.request)?;
-        if next == current || current.is_null() && next == json!({}) { return Ok(false); }
+        let mut next = patch::next_override(Some(&current), authorized.projection, authorized.request)?;
+        if next == current { return Ok(false); }
+        let revision = current.get("revision").and_then(Value::as_u64).unwrap_or(0) + 1;
+        if let Some(fields) = next.as_object_mut() {
+            fields.insert("revision".into(), json!(revision));
+        }
         db.run(c"INSERT INTO records(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             &[Text(&key), Text(&next.to_string())])?;
         if db.integer(c"SELECT changes()", &[])? != Some(1) { return Err("member tool write affected zero rows".into()); }
@@ -100,14 +106,14 @@ mod tests {
         let request = json!({"tools":[]});
         let change = |scope: &Value| apply(&db, "fixture", "A", 12, AuthorizedPatch {generation:7, scope, projection:&projection, request:&request});
         assert_eq!(change(&scope), Ok(true));
-        assert_eq!(stored(&db, "agent-settings:A").unwrap(), request);
+        assert_eq!(stored(&db, "agent-settings:A").unwrap(), json!({"tools":[],"revision":1}));
         assert_eq!(stored(&db, "session:a").unwrap()["status"], "interrupted");
         assert_eq!(stored(&db, "session:b").unwrap()["status"], "running");
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='A' AND status='discarded'", &[]), Ok(Some(2)));
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='B' AND status='claimed'", &[]), Ok(Some(1)));
         assert_eq!(db.integer(c"SELECT count(*) FROM ledger_agent_wait WHERE agent='A'", &[]), Ok(Some(0)));
         assert!(change(&scope).is_err());
-        scope["memberSettings"] = request.clone();
+        scope["memberSettings"] = json!({"tools":[],"revision":1});
         db.run(c"INSERT INTO team_dispatch VALUES ('A','claimed')", &[]).unwrap();
         assert_eq!(change(&scope), Ok(false));
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='A' AND status='claimed'", &[]), Ok(Some(1)));

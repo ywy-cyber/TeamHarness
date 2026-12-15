@@ -21,6 +21,9 @@ mod sqlite {
     }
 }
 mod http;
+mod platform;
+mod harness;
+mod config_validate;
 mod legacy_tasks;
 mod state;
 mod runtime;

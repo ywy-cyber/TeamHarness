@@ -4,6 +4,14 @@
 
 详细接口见 [docs/API.md](docs/API.md)，验收见 [docs/acceptance.md](docs/acceptance.md)，操作步骤见 [docs/workflow.md](docs/workflow.md)。正式服务使用 `var/data/harness.sqlite` 及其逐会话数据库（可用 `--db` 覆盖）。一次性报告在 `tmp/`。
 
+## 当前运行态（2026-12-15 Rust 切流）
+
+- 正式 `http://127.0.0.1:8765/` 已切到 Rust `teamharness-r5-sealed-api serve-operations`（`release` 构建）+ `teamharness-team-runtime-host` + 受控 Pi worker；启动参数含 `--enable-full-access`。
+- 起停/状态：`node scripts/rust-service.mjs start|stop|status`；PID 与日志在 `var/run/teamharness-rust.*`。
+- 正式配置：`configs/teamharness.json`；模型凭据不写入配置，由启动时的本机凭据（`tokens.json` / `teamharness.credentials.json`）注入。
+- 切流前已停服 checkpoint 并清理 SQLite `-wal/-shm/-journal` 侧文件；临时备份与切流证据见 `tmp/`/`docs/`。**Node 重复业务前两批已删除（HTTP server、会话应用层、atomic-file、13 个旧原型/验证文件与 interactive-demo；CLI `serve`/`agent`/本地 `api`/`accept` 已移除）；43 个 worker/Pi 依赖与陈旧的 tests 目录暂留，后续删除逐批确认。**
+- 当前迁移状态、保留边界与剩余差异见 [docs/rust-node-boundary.md](docs/rust-node-boundary.md)。
+
 ## 用户入口
 
 源码中的工作台支持本地 `/permissions` 和 `/help permissions`，用于当前会话的权限档位（不是成员设置），不发聊天消息；成员增删走 `/add_agent`、`/remove_agent`。可选工具不超出预设；新目录工具 `list_directory`、`disk_usage` 不可用。该入口已离线复验，正式 `8765` 未重启。
@@ -20,9 +28,9 @@ node src/interfaces/cli/main.mjs accept --stage V9
 node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.sqlite
 ```
 
-前端地址：`http://127.0.0.1:8765/`。启动配置与运行态都在工程内 `doc_project_startup/`，起停只经 `project-launcher --workspace ~/Documents/TeamHarness` 或唯一桌面按钮 `~/Desktop/start_projects/TeamHarness.command`；单实例、重复双击重启已实测。
+前端地址：`http://127.0.0.1:8765/`。当前正式起停只经 `node scripts/rust-service.mjs start|stop|status`（Rust serving）。历史 Node 启动器（macOS `project-launcher` / `doc_project_startup`）说明已不再适用于当前正式服务。
 
-### 目录迁移状态
+### 目录迁移状态（历史：Node 入口时期）
 
 正式启动已切至 `src/interfaces/cli/main.mjs` 和 `configs/teamharness.json`。切换时，旧 PID `82430` 的首页返回 `404`。经启动器停启后，新 PID `95371` 独占 `8765`，首页与状态接口均返回 `200`。通过 Chrome 只读核对默认会话和已保存会话历史。
 
@@ -32,7 +40,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/state --db tmp/cli-example.s
 - 默认会话和三个已保存会话的运行、排队均为零。停机后复查四个 SQLite 库，启动后再查无待派发、已认领或待核对记录。主库文件及路径原地保留，四个会话的消息数量在切换前后相同。
 - 启动映射暂留旧、新两条 `entries`。旧 CLI、配置和页面产物已迁走，故障恢复使用新运行包。
 
-### 正式启动切换
+### 正式启动切换（历史：Node 入口时期）
 
 1. 在获准的维护窗口暂停通过桌面按钮或 CLI 发起的其他起停，并暂停聊天写入。确认广播源码与离线测试已交接、新 CLI 及 `src/interfaces/web/out/index.html` 已验证。检查各会话状态接口的 `running` 和 `queued`，以只读 SQLite 检查主库及已登记逐会话数据库的 `team_dispatch`。新服务启动会恢复派发，残留待派发项可能触发模型。
 2. 在工程根的 `doc_project_startup/projects.json` 中将 `entries` 暂设为 `["frontend/cli.mjs", "src/interfaces/cli/main.mjs"]`。仅替换 `command` 中的入口为 `src/interfaces/cli/main.mjs`、`--file` 值为 `configs/teamharness.json`。保留 `--db var/data/harness.sqlite`、工程根工作目录、端口与现有环境参数。

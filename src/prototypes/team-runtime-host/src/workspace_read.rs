@@ -1,20 +1,30 @@
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../../root-markdown/src/workspace_read.rs"]
 mod root_read;
 
+#[cfg(unix)]
 #[allow(unused_imports)]
 pub use root_read::MAX_BYTES;
+#[cfg(windows)]
+pub const MAX_BYTES: usize = crate::windows_workspace::MAX_BYTES;
 
+#[cfg(unix)]
 const OPEN_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 pub struct WorkspaceRoot {
+    #[cfg(unix)]
     directory: File,
     path: PathBuf,
     device: u64,
@@ -33,16 +43,32 @@ impl WorkspaceRoot {
         if entry.file_type().is_symlink() || !entry.is_dir() {
             return Err("workspace root must be an absolute canonical directory".into());
         }
-        if path.canonicalize().map_err(|error| error.to_string())?.as_os_str() != path.as_os_str() {
-            return Err("workspace root must be an absolute canonical directory".into());
+        let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            if canonical.as_os_str() != path.as_os_str() {
+                return Err("workspace root must be an absolute canonical directory".into());
+            }
+            let directory = OpenOptions::new().read(true).custom_flags(OPEN_FLAGS)
+                .open(path).map_err(|error| error.to_string())?;
+            let actual = directory.metadata().map_err(|error| error.to_string())?;
+            if !actual.is_dir() || actual.dev() != entry.dev() || actual.ino() != entry.ino() {
+                return Err("workspace root physical identity mismatch".into());
+            }
+            Ok(Self { directory, path: path.to_path_buf(), device: actual.dev(), inode: actual.ino() })
         }
-        let directory = OpenOptions::new().read(true).custom_flags(OPEN_FLAGS)
-            .open(path).map_err(|error| error.to_string())?;
-        let actual = directory.metadata().map_err(|error| error.to_string())?;
-        if !actual.is_dir() || actual.dev() != entry.dev() || actual.ino() != entry.ino() {
-            return Err("workspace root physical identity mismatch".into());
+        #[cfg(windows)]
+        {
+            if !crate::platform::canonical_matches(path, &canonical) {
+                return Err("workspace root must be an absolute canonical directory".into());
+            }
+            let normalized = crate::platform::normalize_canonical(&canonical);
+            let info = crate::platform::file_info(&normalized).map_err(|error| error.to_string())?;
+            if info.reparse || !info.is_dir {
+                return Err("workspace root must be an absolute canonical directory".into());
+            }
+            Ok(Self { path: normalized, device: info.identity.0, inode: info.identity.1 })
         }
-        Ok(Self { directory, path: path.to_path_buf(), device: actual.dev(), inode: actual.ino() })
     }
 
     pub fn open(path: &Path, identity: &str) -> Result<Self, String> {
@@ -62,7 +88,18 @@ impl WorkspaceRoot {
         if entry.file_type().is_symlink() || !entry.is_dir() {
             return Err("workspace root must be a directory".into());
         }
-        Ok(format!("{}:{}", entry.dev(), entry.ino()))
+        #[cfg(unix)]
+        {
+            Ok(format!("{}:{}", entry.dev(), entry.ino()))
+        }
+        #[cfg(windows)]
+        {
+            let info = crate::platform::file_info(path).map_err(|error| error.to_string())?;
+            if info.reparse || !info.is_dir {
+                return Err("workspace root must be a directory".into());
+            }
+            Ok(format!("{}:{}", info.identity.0, info.identity.1))
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -70,58 +107,105 @@ impl WorkspaceRoot {
     }
 
     pub fn still_pinned(&self) -> bool {
-        self.directory.metadata().map(|metadata| {
-            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode
-        }).unwrap_or(false)
+        #[cfg(unix)]
+        {
+            self.directory.metadata().map(|metadata| {
+                metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode
+            }).unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            crate::platform::file_info(&self.path).map(|info| {
+                info.is_dir && !info.reparse && info.identity == (self.device, self.inode)
+            }).unwrap_or(false)
+        }
     }
 
+    #[cfg(unix)]
     pub(crate) fn descriptor(&self) -> BorrowedFd<'_> {
+        use std::os::fd::AsFd;
         self.directory.as_fd()
     }
 
     /// workspace-write：仍从同一个固定根 fd 出发，逐段 `openat`，不跟随符号链接。
     pub fn write(&self, relative: &str, content: &[u8]) -> Result<usize, String> {
-        let written = crate::workspace_write::write_workspace(self.descriptor(), relative, content)
-            .map_err(|error| error.code().to_owned())?;
-        if !self.still_pinned() {
-            return Err("tool_permission".into());
+        #[cfg(unix)]
+        {
+            let written = crate::workspace_write::write_workspace(self.descriptor(), relative, content)
+                .map_err(|error| error.code().to_owned())?;
+            if !self.still_pinned() {
+                return Err("tool_permission".into());
+            }
+            Ok(written)
         }
-        Ok(written)
+        #[cfg(windows)]
+        {
+            if !self.still_pinned() {
+                return Err("tool_permission".into());
+            }
+            let written = crate::windows_workspace::write_workspace(&self.path, relative, content)?;
+            if !self.still_pinned() {
+                return Err("tool_permission".into());
+            }
+            Ok(written)
+        }
     }
 
     pub fn read(&self, relative: &str, timeout: Duration) -> Result<String, String> {
-        let directory = self.directory.try_clone().map_err(|_| "tool_failed")?;
-        let relative = relative.to_owned();
         let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = send.send(root_read::read_workspace(directory.as_fd(), &relative));
-        });
-        match receive.recv_timeout(timeout) {
-            Ok(Ok(content)) => Ok(content),
-            Ok(Err(error)) => Err(match error {
-                root_read::ReadError::InvalidPath => "path",
-                root_read::ReadError::TooLarge => "output_limit",
-                root_read::ReadError::InvalidUtf8 => "not_text",
-                root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission",
-            }.into()),
-            Err(_) => Err("tool_failed".into()),
+        let relative = relative.to_owned();
+        #[cfg(unix)]
+        {
+            let directory = self.directory.try_clone().map_err(|_| "tool_failed")?;
+            std::thread::spawn(move || {
+                let _ = send.send(root_read::read_workspace(directory.as_fd(), &relative));
+            });
+            match receive.recv_timeout(timeout) {
+                Ok(Ok(content)) => Ok(content),
+                Ok(Err(error)) => Err(match error {
+                    root_read::ReadError::InvalidPath => "path",
+                    root_read::ReadError::TooLarge => "output_limit",
+                    root_read::ReadError::InvalidUtf8 => "not_text",
+                    root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission",
+                }.into()),
+                Err(_) => Err("tool_failed".into()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let root = self.path.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(crate::windows_workspace::read_text(&root, &relative));
+            });
+            match receive.recv_timeout(timeout) {
+                Ok(result) => result,
+                Err(_) => Err("tool_failed".into()),
+            }
         }
     }
 
     #[allow(dead_code)]
     pub fn read_direct(&self, relative: &str) -> Result<String, String> {
-        root_read::read_workspace(self.descriptor(), relative).map_err(|error| match error {
-            root_read::ReadError::InvalidPath => "path".to_owned(),
-            root_read::ReadError::TooLarge => "output_limit".to_owned(),
-            root_read::ReadError::InvalidUtf8 => "not_text".to_owned(),
-            root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission".to_owned(),
-        })
+        #[cfg(unix)]
+        {
+            root_read::read_workspace(self.descriptor(), relative).map_err(|error| match error {
+                root_read::ReadError::InvalidPath => "path".to_owned(),
+                root_read::ReadError::TooLarge => "output_limit".to_owned(),
+                root_read::ReadError::InvalidUtf8 => "not_text".to_owned(),
+                root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission".to_owned(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            crate::windows_workspace::read_text(&self.path, relative)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -143,6 +227,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn pinned_directory_keeps_reading_the_original_root() {
         let fixture = Fixture::new();
@@ -165,9 +250,11 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(fixture.0.join("outside.txt"), "outside").unwrap();
         fs::write(root.join("large.txt"), vec![b'x'; MAX_BYTES + 1]).unwrap();
+        #[cfg(unix)]
         symlink(fixture.0.join("outside.txt"), root.join("link.txt")).unwrap();
         let identity = WorkspaceRoot::identity(&root).unwrap();
         let workspace = WorkspaceRoot::open(&root, &identity).unwrap();
+        #[cfg(unix)]
         assert_eq!(workspace.read("link.txt", Duration::from_millis(500)), Err("tool_permission".into()));
         assert_eq!(workspace.read("large.txt", Duration::from_millis(500)), Err("output_limit".into()));
         assert_eq!(workspace.read("../outside.txt", Duration::from_millis(500)), Err("path".into()));

@@ -1,11 +1,14 @@
 use crate::{Reply, config_presets, read_json, sqlite::Database, storage};
 use serde_json::{Value, json};
-use std::{fmt::Write, fs, path::Path};
+use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
 use teamharness_agent_library as schema;
 use teamharness_permission_policy as policy;
 
+type Failure = (&'static str, String);
+
 pub fn session_catalog(config: &Path, online_presets: Option<&Value>, root: &Database) -> Reply {
     let mut sessions = read_json(root, "SELECT value FROM records WHERE substr(key,1,13)='conversation:' ORDER BY key")?;
+    sessions.retain(|record| record.get("archived_at").is_none_or(Value::is_null));
     sessions.sort_by_key(|record| std::cmp::Reverse(record["created_at"].as_i64().unwrap_or(0)));
     sessions.insert(0, default_session());
     let presets = online_presets.map_or_else(|| config_presets(config), |value| Ok(value.clone()))?;
@@ -18,7 +21,10 @@ pub fn session_catalog(config: &Path, online_presets: Option<&Value>, root: &Dat
 
 pub fn session_record(root: &Database, id: &str) -> Reply {
     if id == "default" { return Ok(default_session()); }
-    record(root, &format!("conversation:{id}"))?.ok_or(("not_found", "会话不存在".into()))
+    let record = record(root, &format!("conversation:{id}"))?
+        .filter(|record| record.get("archived_at").is_none_or(Value::is_null))
+        .ok_or(("not_found", "会话不存在".into()))?;
+    Ok(record)
 }
 
 fn default_session() -> Value {
@@ -57,19 +63,131 @@ pub fn canonical_library(config: &Path, root: &Database) -> Reply {
     Ok(json!({"versions":versions,"profiles":names}))
 }
 
-pub fn permission(db: &Database, config: &Path, gate: policy::Gate) -> Reply {
-    let stored = record(db, "conversation-permission")?;
-    let stored = policy::Mode::from_record(stored.as_ref().and_then(Value::as_str)).map_err(storage)?;
-    let mode = gate.effective(stored);
-    // 配置缺失/损坏时仍返回档位与三档枚举（受限于空 profile，只读档可用），不让读投影 500。
-    let document: Value = fs::read(config).ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_else(|| json!({}));
-    let tools = policy::conversation_tools_from_config(&document);
-    let mut payload = policy::modes_payload(mode, gate, &tools, None);
-    // 与宿主 `permission_state` 同口径：两个字段恒存在，便于前端区分"库里的档"与"实际生效档"。
-    payload["stored_mode"] = json!(stored.as_str());
-    payload["mode_clamped"] = json!(stored != mode);
+pub fn permission(db: &Database, _config: &Path, gate: policy::Gate) -> Reply {
+    let raw = record(db, "conversation-permission")?;
+    let stored_text = raw.as_ref().and_then(Value::as_str);
+    // 与 Node 现役一致：缺省/非法档位返回 mode=invalid、valid=false，而不是默认放行。
+    let stored_mode = stored_text.and_then(|raw| match raw.trim() {
+        "read-only" | "workspace-write" | "full-access" => policy::Mode::parse(raw),
+        _ => None,
+    });
+    let mode = gate.effective(stored_mode.unwrap_or(policy::DEFAULT_MODE));
+    let mut payload = policy::modes_payload(mode, gate, &[], None);
+    let valid = stored_mode.is_some_and(|saved| payload["available_modes"].as_array()
+        .is_some_and(|modes| modes.iter().any(|option| {
+            option["mode"].as_str() == Some(saved.as_str()) && option["available"] == json!(true)
+        })));
+    payload["mode"] = json!(if valid { stored_mode.map(policy::Mode::as_str).unwrap_or("invalid") } else { "invalid" });
+    payload["valid"] = json!(valid);
+    payload["stored_mode"] = json!(stored_text);
+    payload["mode_clamped"] = json!(stored_mode.is_some_and(|saved| gate.effective(saved) != saved));
+    let concurrency = record(db, "conversation-concurrency")?.and_then(|value| value.as_i64())
+        .filter(|value| (1..=8).contains(value)).unwrap_or(3);
+    payload["concurrency"] = json!(concurrency);
+    payload["concurrency_range"] = json!([1, 8]);
+    // Node 现役的会话权限响应不再带工具清单；工具始终装载，权限在调用时拒绝。
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("granted_tools");
+        object.remove("denied_tools");
+    }
     Ok(payload)
+}
+
+fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value), Failure> {
+    let key = format!("context-history:agent:{agent}");
+    let has_table = !read_json(db, "SELECT json(1) FROM sqlite_master
+        WHERE type='table' AND name='context_log_meta'")?.is_empty();
+    if has_table {
+        let rows = read_json(db, &format!("SELECT json_object('checkpoints',coalesce(checkpoint_count,0),
+            'last_at',checkpoint_at) FROM context_log_meta WHERE history_key={}", text_literal(&key)))?;
+        if let Some(row) = rows.first() {
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone()));
+        }
+    } else {
+        let rows = read_json(db, &format!("SELECT json_object(
+            'checkpoints',(SELECT count(*) FROM json_each(records.value,'$.entries') AS item
+                WHERE json_extract(item.value,'$.type')='compaction'),
+            'last_at',(SELECT json_extract(value,'$.timestamp') FROM json_each(records.value,'$.entries')
+                WHERE json_extract(value,'$.type')='compaction' ORDER BY CAST(key AS INTEGER) DESC LIMIT 1))
+            FROM records WHERE key={}", text_literal(&key)))?;
+        if let Some(row) = rows.first() {
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone()));
+        }
+    }
+    Ok((0, Value::Null))
+}
+
+/// 给 state.agents 补上 Node 现役的 compaction 状态投影（开关与检查点计数）。
+pub fn state_compaction(state: &mut Value, session_db: &Database, root_db: &Database,
+    config: &Path) -> Result<(), Failure> {
+    let document: Value = fs::read(config).ok().and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let records = read_json(root_db, "SELECT value FROM records WHERE substr(key,1,14)='agent-library:'")?;
+    let mut libraries: BTreeMap<String, Value> = BTreeMap::new();
+    for record in records {
+        let Some(id) = record["id"].as_str() else { continue; };
+        let newer = record["version"].as_i64().unwrap_or(0) > libraries.get(id)
+            .and_then(|old| old["version"].as_i64()).unwrap_or(-1);
+        if newer { libraries.insert(id.to_owned(), record); }
+    }
+    let Some(agents) = state.get_mut("agents").and_then(Value::as_array_mut) else { return Ok(()); };
+    for agent in agents {
+        let Some(name) = agent["agent"].as_str() else { continue; };
+        let profile = libraries.get(name).and_then(|record| record["profile"].as_str())
+            .and_then(|profile| document["profiles"][profile].as_object());
+        let enabled = profile.and_then(|settings| settings.get("compaction"))
+            .and_then(|compaction| compaction.as_object())
+            .is_some_and(|compaction| compaction.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+        let (checkpoints, last_at) = context_checkpoints(session_db, name)?;
+        agent["compaction"] = json!({"enabled":enabled, "checkpoints":checkpoints, "last_at":last_at});
+    }
+    Ok(())
+}
+
+/// 某成员在当前会话下的聊天记录投影：共享流中它可见的 200 条消息 + 最近一轮运行过程。
+pub fn agent_transcript(db: &Database, agent: &str) -> Reply {
+    require_member(db, agent)?;
+    let visible = read_json(db, "SELECT json_object('kind',kind,'seq',seq,'source',source,
+        'targets',json(targets),'body',body) FROM (SELECT kind,seq,source,targets,body
+        FROM ledger_message ORDER BY seq DESC LIMIT 200) ORDER BY seq ASC")?;
+    let conversation: Vec<Value> = visible.into_iter().filter(|message| {
+        message["source"].as_str() == Some(agent) || message["kind"].as_str() == Some("user")
+            || message["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|target| target.as_str() == Some(agent))
+            })
+    }).map(|message| json!({
+        "kind": message["kind"], "seq": message["seq"],
+        "from": if message["source"].as_str() == Some("user") { Value::Null } else { message["source"].clone() },
+        "to": message["targets"], "text": message["body"],
+    })).collect();
+    let team = crate::state::roster_team(db, true)?;
+    let state = read_json(db, &format!("SELECT json_object('chat_cursor',coalesce(chat_cursor,0),
+        'inbox_cursor',coalesce(inbox_cursor,0)) FROM ledger_agent_state
+        WHERE team_id={} AND agent={}", text_literal(team), text_literal(agent)))?
+        .pop().unwrap_or_else(|| json!({"chat_cursor":0, "inbox_cursor":0}));
+    let broadcast = record(db, &format!("team-broadcast-seen:{agent}"))?.and_then(|value| value.as_i64()).unwrap_or(0);
+    let mut sessions = read_json(db, "SELECT value FROM records WHERE substr(key,1,8)='session:'")?;
+    sessions.sort_by_key(|session| std::cmp::Reverse(session["created_at"].as_i64().unwrap_or(0)));
+    let session = sessions.into_iter().find(|session| session["actor"].as_str() == Some(agent));
+    let session_id = session.as_ref().and_then(|session| session["id"].as_str()).map(str::to_owned);
+    let mut last_run = Vec::new();
+    if let Some(messages) = session.as_ref().and_then(|session| session["messages"].as_array()) {
+        for message in messages {
+            if message["role"].as_str() != Some("assistant") { continue; }
+            for block in message["content"].as_array().into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("thinking") => last_run.push(json!({"kind":"thinking", "text":block["thinking"]})),
+                    Some("toolCall") => last_run.push(json!({"kind":"tool", "name":block["name"],
+                        "text":block["arguments"].to_string()})),
+                    Some("text") => last_run.push(json!({"kind":"text", "text":block["text"]})),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(json!({"agent":agent, "session":session_id,
+        "cursors":{"chat":state["chat_cursor"], "inbox":state["inbox_cursor"], "broadcast":broadcast},
+        "conversation":conversation, "last_run":last_run}))
 }
 
 pub fn role(db: &Database, agent: &str) -> Reply {
@@ -115,8 +233,8 @@ pub fn settings_capability(scope: &Value, projection: &Value, service_writable: 
     if projection["availability"].as_str() != Some("configured") {
         return (false, Some("offline"));
     }
-    if scope["permissionMode"].as_str() == Some(policy::Mode::ReadOnly.as_str()) {
-        return (false, Some("permission_read_only"));
+    if !scope["permissionValid"].as_bool().unwrap_or(true) {
+        return (false, Some("permission_invalid"));
     }
     (true, None)
 }
@@ -126,7 +244,7 @@ pub fn capability_reason(code: &str) -> &'static str {
         "not_in_config" => "该 Agent 不在当前会话配置的成员表内",
         "read_only_service" => "当前服务以只读方式运行，成员设置不可写",
         "offline" => "该 Agent 没有可用 profile（离线或凭据缺失）",
-        "permission_read_only" => "会话处于只读档位，成员设置不可写",
+        "permission_invalid" => "会话权限未明确配置或无效，成员设置不可写",
         _ => "成员设置不可写",
     }
 }
@@ -174,15 +292,16 @@ pub fn member_tool_scope(db: &Database, catalog: &Database, session: &str, agent
     let role_profile = agent_version.as_ref()
         .and_then(|version| version["profile"].as_str().map(str::to_owned));
     let member_settings = record(db, &format!("agent-settings:{agent}"))?;
-    let override_tools = member_settings.as_ref().and_then(|settings| settings.get("tools"));
     let generation = read_json(db, "SELECT json(coalesce(json_extract(value,'$'),0)) FROM records
         WHERE key='control:run-generation'")?.pop().and_then(|value| value.as_i64()).unwrap_or(0);
     let stored = record(db, "conversation-permission")?;
     let mode = policy::Mode::from_record(stored.as_ref().and_then(Value::as_str)).map_err(storage)?;
+    let permission_valid = stored.as_ref().and_then(Value::as_str)
+        .and_then(policy::Mode::parse).is_some();
     Ok(json!({"actor":agent, "saved":saved, "activeProfile":record(db, "active-profile")?,
         "roleProfile":role_profile, "permission":stored, "permissionMode":mode.as_str(),
-        "membership":membership(db, session, agent)?,
-        "memberSettings":override_tools.map(|tools| json!({"tools":tools})),
+        "permissionValid":permission_valid, "membership":membership(db, session, agent)?,
+        "memberSettings":member_settings.unwrap_or(Value::Null),
         "agentVersion":agent_version, "generation":generation}))
 }
 
@@ -212,7 +331,7 @@ mod tests {
     use super::*;
 
     fn scope(in_config: bool, mode: &str) -> Value {
-        json!({"actor":"A","membership":{"in_config":in_config},"permissionMode":mode})
+        json!({"actor":"A","membership":{"in_config":in_config},"permissionMode":mode,"permissionValid":true})
     }
 
     #[test]
@@ -223,12 +342,16 @@ mod tests {
         assert_eq!(settings_capability(&scope(false, policy::Mode::WorkspaceWrite.as_str()), &configured, true),
             (false, Some("not_in_config")));
         assert_eq!(settings_capability(&scope(true, policy::Mode::ReadOnly.as_str()), &configured, true),
-            (false, Some("permission_read_only")));
+            (true, None));
+        let mut invalid = scope(true, policy::Mode::ReadOnly.as_str());
+        invalid["permissionValid"] = json!(false);
+        assert_eq!(settings_capability(&invalid, &configured, true),
+            (false, Some("permission_invalid")));
         assert_eq!(settings_capability(&scope(true, policy::Mode::WorkspaceWrite.as_str()), &offline, true),
             (false, Some("offline")));
         assert_eq!(settings_capability(&scope(true, policy::Mode::WorkspaceWrite.as_str()), &configured, false),
             (false, Some("read_only_service")));
-        for code in ["not_in_config", "read_only_service", "offline", "permission_read_only"] {
+        for code in ["not_in_config", "read_only_service", "offline", "permission_invalid"] {
             assert!(!capability_reason(code).is_empty(), "{code}");
         }
     }
