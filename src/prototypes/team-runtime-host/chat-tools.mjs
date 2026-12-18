@@ -38,7 +38,7 @@ function bashError(code) {
 
 const bashTool = {
   name: 'bash', label: 'bash',
-  description: '在绑定工作区运行非交互式 Bash 命令，用于列目录、搜索、构建和测试。工作区档的临时文件请写到 "$TMPDIR"（工作区内），不要硬编码宿主 /tmp；要保留的文件请使用工作区相对路径。工作区档不能访问宿主网络（含宿主的 localhost / 127.0.0.1）；macOS 沙箱也禁止本地监听。优先使用离线测试，若必须在宿主浏览器中经 HTTP 验证，请交由用户验收。默认超时 120 秒。',
+  description: '从工作区启动非交互式 Bash，默认超时 120 秒。仅工作区档：临时文件写入 "$TMPDIR"，不能访问宿主网络或 localhost，macOS 沙箱还禁止监听端口。',
   parameters: {type: 'object', properties: {command: {type: 'string',
     description: '非空 Bash 命令，UTF-8 最多 32 KiB。不含 NUL；较长脚本先用 write 保存到工作区。'},
     timeout: {type: 'integer', minimum: 1, maximum: 600}}, required: ['command'], additionalProperties: false},
@@ -102,7 +102,8 @@ export function chatTools({grantedTools, view, request, observed,
         } catch (error) {
           const code = error.code ?? 'tool_permission';
           const required = code === 'greeting_reply_required';
-          const toolError = tool.name === 'stop_working' && code === 'arguments' ? '只需填写非空的 reason。' :
+          const toolError = code === 'goal_report_required' ? '尚未停止。先用 broadcast（audience=user，type=update，subject 写标题，text 写进展）成功报告当前目标。全目标已达成才在 text 开头写 [GOAL_DONE] 加证据；停工理由和私信不计确认。再同步调用 stop_working。' :
+            tool.name === 'stop_working' && code === 'arguments' ? '只需填写非空的 reason。' :
             tool.name === 'bash' ? bashError(code) :
               code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? workspacePath.description :
               tool.name === 'read' && code === 'not_found' ? '工作区路径不存在，请核对相对路径。' :

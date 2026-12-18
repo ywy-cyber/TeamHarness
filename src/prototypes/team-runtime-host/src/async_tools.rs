@@ -122,9 +122,13 @@ pub fn acknowledge(host: &Host<'_>, dispatch: i64, jobs: &Value) -> Result<(), S
 
 pub fn interrupt(db: &Database, generation: i64, restart: bool) -> Result<(), String> {
     db.immediate(|| {
-        let jobs = db.text(c"SELECT json_group_array(json_extract(value,'$.job')) FROM records
-        WHERE key GLOB 'async-tool:*' AND json_type(value,'$.result') IS NULL AND
-        (json_extract(value,'$.generation')<? OR ?=1)",
+        let jobs = db.text(c"SELECT json_group_array(json_extract(job.value,'$.job')) FROM records job
+        WHERE job.key GLOB 'async-tool:*' AND json_type(job.value,'$.result') IS NULL AND
+        (json_extract(job.value,'$.generation')<? OR (?=1 AND NOT EXISTS (
+            SELECT 1 FROM records question WHERE question.key GLOB 'question:Q-*'
+            AND json_extract(job.value,'$.name')='ask_for_confirmation'
+            AND json_extract(question.value,'$.job')=json_extract(job.value,'$.job')
+            AND json_type(question.value,'$.answer') IS NULL)))",
         &[Integer(generation), Integer(i64::from(restart))])?;
         db.run(c"UPDATE records SET value=json_set(value,'$.generation',?,'$.wake',0)
         WHERE key GLOB 'async-tool:*' AND (json_extract(value,'$.job') IN (SELECT value FROM json_each(?))
@@ -219,6 +223,21 @@ mod tests {
         db.run(c"UPDATE team_dispatch SET status='discarded' WHERE status='pending'", &[]).unwrap();
         tick(&db, "team", 7, 103).unwrap();
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE status='pending'", &[]).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn restart_keeps_an_unanswered_question_deliverable() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = Fixture(std::env::temp_dir().join(format!("teamharness-async-question-{stamp}.sqlite")));
+        fs::OpenOptions::new().write(true).create_new(true).open(&fixture.0).unwrap();
+        let db = Database::open_existing(&fixture.0).unwrap();
+        db.run(c"CREATE TABLE records(key TEXT PRIMARY KEY,value TEXT NOT NULL)", &[]).unwrap();
+        trace::ensure_schema(&db).unwrap();
+        db.run(c"INSERT INTO records VALUES ('async-tool:7-1','{\"job\":\"7-1\",\"generation\":7,\"name\":\"ask_for_confirmation\"}'),
+            ('question:Q-0001','{\"job\":\"7-1\"}')", &[]).unwrap();
+        interrupt(&db,7,true).unwrap();
+        save_result(&db,"7-1",&json!({"ok":true,"text":"user answer"})).unwrap();
+        assert_eq!(db.text(c"SELECT json_extract(value,'$.result.text') FROM records WHERE key='async-tool:7-1'", &[]).unwrap(),"user answer");
     }
 
     #[test]

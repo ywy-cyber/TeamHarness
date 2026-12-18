@@ -240,6 +240,23 @@ test('structured reports render only on agent messages and preserve unknown JSON
   assert.match(row('speech', {...report, evidence:[null]}), /&quot;evidence&quot;/);
 });
 
+test('event filters distinguish user decisions, peer questions, private messages and stop updates', () => {
+  const state = {participants:['A','B'], goals:[{id:'G-0001',agents:['A']}],
+    questions:[{id:'Q-1',agent:'A',goal:'G-0001',question:'继续？',background:'背景',created_at:2,answer:'继续',answered_at:5}],
+    messages:[
+      {kind:'direct',source:'A',targets:['B'],created_at:1,body:'{"type":"question","text":"结果？"}'},
+      {kind:'private_user',source:'B',targets:[],created_at:3,body:'私信'},
+      {kind:'speech',source:'A',targets:['B'],created_at:4,external_id:'stop:1:c',body:'{"type":"update","text":"暂停"}'},
+    ]};
+  const kinds = (selected, input = '') => filterEvents(state, selected, input).messages.map(message => message.kind);
+  assert.deepEqual(kinds([]), ['answer','speech','private_user','confirmation','direct']);
+  assert.deepEqual(kinds(['confirmation','answer'], '@A\n/goal G-0001'), ['answer','confirmation']);
+  assert.deepEqual(kinds(['question']), ['direct']);
+  assert.deepEqual(kinds(['private_user']), ['private_user']);
+  assert.deepEqual(kinds(['stop']), ['speech']);
+  assert.deepEqual(kinds(['update']), ['speech']);
+});
+
 test('event filters combine categories, participants and dispatch goals, one selector per line', () => {
   const state = {participants: ['A', 'B', 'C'], goals: [{id:'G-0001', agents:['A','B']}, {id:'G-0002', agents:['C']}],
     messages: [

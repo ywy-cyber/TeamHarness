@@ -11,7 +11,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { MessageContent } from "./message-content";
-import { categories, channels, filterEvents } from "./event-filter";
+import { categories, channels, filterEvents, isPlainEvent } from "./event-filter";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -164,7 +164,7 @@ function MessageCard({ message }: { message: DirectMessage }) {
         </span>
       </div>
       <div className="flex flex-wrap gap-2 text-[11px] text-muted-foreground">
-        <span>{message.kind === "private_user" ? "私信用户" : channels[message.kind] ?? message.kind}</span>
+        <span>{channels[message.kind] ?? message.kind}</span>
         {message.goal_ids?.map(id => <span key={id} className="font-mono">{id}</span>)}
         {message.reply_to && <span>回复 {message.reply_to}</span>}
       </div>
@@ -180,7 +180,7 @@ function MessageCard({ message }: { message: DirectMessage }) {
           ))}
         </ol>
       )}
-      {message.kind === "user" ? <p className="whitespace-pre-wrap text-sm">{message.body}</p> :
+      {isPlainEvent(message.kind) ? <p className="whitespace-pre-wrap text-sm">{message.body}</p> :
         <MessageContent body={message.body} stoppedBy={message.external_id?.startsWith('stop:') ? message.source : undefined} className="whitespace-pre-wrap text-[11.5px] leading-relaxed text-muted-foreground" />}
     </article>
   );
@@ -189,7 +189,7 @@ function MessageCard({ message }: { message: DirectMessage }) {
 function EventsPanel({ state }: { state: HarnessState }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [input, setInput] = useState("");
-  const { messages, invalid } = useMemo(() => filterEvents(state, selected, input), [state, selected, input]);
+  const { messages, invalid, total } = useMemo(() => filterEvents(state, selected, input), [state, selected, input]);
 
   return (
     <div className="space-y-2 p-3">
@@ -215,7 +215,7 @@ function EventsPanel({ state }: { state: HarnessState }) {
           placeholder={`@${state.participants[0] ?? "Agent"}\n/goal ${state.goals?.[0]?.id ?? "G-0001"}`} />
       </label>
       {invalid.length ? <p role="alert" className="text-xs text-amber-400">第 {invalid.join("、")} 行格式有误或对象不存在</p> :
-        <p className="text-xs text-muted-foreground">最近 {state.messages.length} 条 · 匹配 {messages.length} 条</p>}
+        <p className="text-xs text-muted-foreground">已加载 {total} 条 · 匹配 {messages.length} 条</p>}
       {!invalid.length && !messages.length && (
         <EmptyHint icon={Inbox} title="暂无匹配事件" hint="可调整类别或对象筛选" />
       )}

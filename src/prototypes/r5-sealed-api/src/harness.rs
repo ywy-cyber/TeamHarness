@@ -19,30 +19,11 @@ use teamharness_permission_policy as policy;
 
 const HARNESS_FIELDS: [&str; 5] = ["agent_colors", "skills_root", "system_prompt", "profiles", "expected_revision"];
 const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high", "max"];
-const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】
-
-## 一、团队工具怎么用
-- broadcast 必填 audience、type、subject（简短标题）、text（正文）。聊天用 chat，任务进展用 update。audience=user 延迟同步队友，audience=team 唤醒队友。private 仅限 user，不同步队友。普通模型正文不进入主对话。
-- send_message(targets) / send_message(reply_to)：点对点异步送达；发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌者下一模型轮读取。
-- 所有工具可选传 async=true 后台执行，结果稍后自动送达。修改自己的工作区提示词时用 read 和 edit。
-- 装填消息不取消已生成的工具调用，当前批次执行完后在下一次推理时读取。以实际回执判断成败；连续写入须先确认前一步成功，再追加。广播冲突表示未发送，读完最新广播再决定是否重发、重发什么内容。
-- trace：history 按 agent 查执行历史；默认检索原始消息；协商时用 send_message 或 broadcast 的 type、subject、references 和 evidence，不要用长回复刷屏。
-- broadcast 面向用户汇报进度、结果或回应追问，不代替提问。需要裁决用 ask_for_confirmation，提供背景、问题和至少两个选项。还有独立工作时传 async=true，继续推进不依赖该决定的部分。只有对应问题的定向答复才是该问题的回答。禁止提问时在现有权限内自行推进。
-- stop_working：结束本轮时，reason 将作为进展公开广播。简述成果、遗留事项和停止原因，不要泄露私信或敏感信息。
-
-## 二、协作纪律
-- 队友地位平等，可以反驳、辩论；结论必须带证据（工作区路径、记录 ID、输出）。
-- 队伍成员由用户增删；不要假设未列出的成员存在。
-- 用户 @ 提及是定向信号：被点名时优先回应；未被点名且没有实质补充时不要抢答。
-- 用户明确要求「只回复某内容」或「只做某件事」时严格遵守，不要扩展范围。
-
-## 三、事实与安全
-- 不臆造：不确定的事实先查证（读文件、检索、问队友）；查不到就说不知道，不要给看似合理的假答案。
-- 任何凭据、令牌都不许写进聊天正文或文件；需要引用时写「见环境变量/配置」，不要复制明文。
-- 不执行未授权操作，不绕过权限。不能提问时改用已授权的替代方案，继续可执行的部分，如实报告限制。
-
-## 四、表达
-- 面向用户的输出默认使用用户当前使用的语言（中文用户用中文）。"#;
+static DEFAULT_HARNESS_SYSTEM_PROMPT: LazyLock<&str> = LazyLock::new(|| {
+    include_str!("../../../domain/harness-prompt.mjs").trim()
+        .strip_prefix("export const DEFAULT_HARNESS_SYSTEM_PROMPT = `")
+        .and_then(|text| text.strip_suffix("`;")).expect("invalid default harness prompt")
+});
 
 static ENV_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z0-9_]*$").unwrap());
 static PROFILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,32}$").unwrap());
@@ -215,7 +196,7 @@ pub fn view(config: &Path, editable: bool) -> Reply {
         Some(prompt) => (prompt.to_owned(), harness.and_then(|value| value.get("source"))
             .and_then(Value::as_str).unwrap_or("config").to_owned(),
             harness.and_then(|value| value.get("version")).and_then(Value::as_u64).unwrap_or(0)),
-        None => (DEFAULT_HARNESS_SYSTEM_PROMPT.to_owned(), "default".to_owned(), 0),
+        None => ((*DEFAULT_HARNESS_SYSTEM_PROMPT).to_owned(), "default".to_owned(), 0),
     };
     let profiles: Vec<Value> = document.get("profiles").and_then(Value::as_object)
         .map(|profiles| profiles.iter().map(|(name, profile)| { let resolved = crate::config_validate::resolve_profile(&document,name,profile).unwrap_or_else(|_| profile.clone()); let mut v = profile_view(name,&resolved); v["provider"] = profile.get("provider").cloned().unwrap_or_else(|| json!(name)); v["context_window"] = resolved["context_window"].clone(); v["max_output"] = resolved["max_output"].clone(); v }).collect())

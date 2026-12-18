@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import {TEAM_INSTRUCTION} from '../../domain/harness-prompt.mjs';
+import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../../domain/harness-prompt.mjs';
 import {ensure, HarnessError} from '../../infrastructure/config.mjs';
 
 // Harness 级 system 提示词：位于 profile/system_prompt（Agent 个人层）与工作区指令（项目层）之下，
@@ -24,7 +24,7 @@ function readHarnessSystemPrompt(document) {
   }
   const value = document[HARNESS_SYSTEM_PROMPT_FIELD];
   if (value === undefined) {
-    return {prompt: TEAM_INSTRUCTION, source: 'harness-default', default: true};
+    return {prompt: DEFAULT_HARNESS_SYSTEM_PROMPT, source: 'harness-default', default: true};
   }
   ensure(value && typeof value === 'object' && !Array.isArray(value), 'config',
     `${HARNESS_SYSTEM_PROMPT_FIELD} 须为对象`);

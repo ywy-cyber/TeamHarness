@@ -230,7 +230,7 @@ export const goalLabels: Record<Goal["status"], string> = {
 export interface HarnessState {
   questions_disabled?: boolean;
   questions?: Array<{id: string; agent: string; goal: string; background: string; question: string;
-    options: string[]; answer?: string; automatic?: boolean; created_at: number}>;
+    options: string[]; answer?: string; answered_at?: number; automatic?: boolean; created_at: number}>;
   goals?: Goal[];
   permission?: {valid: boolean; mode: string};
   concurrency?: number;

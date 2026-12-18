@@ -128,7 +128,7 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 24] = ["arguments", "message", "targets", "tool_permission",
+    const KNOWN: [&str; 25] = ["arguments", "message", "targets", "tool_permission", "goal_report_required",
         "prompt_target_missing", "audit", "greeting_reply_required", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
@@ -523,15 +523,15 @@ impl Host<'_> {
     }
 
     fn recover(&mut self) -> Result<(), String> {
-        goals::tick(&self.db, self.team(), self.generation)?;
         async_tools::tick(&self.db, self.team(), self.generation, now())?;
+        let mut assistance = goals::tick(&self.db, self.team(), self.generation)?;
         let concurrency = permission::concurrency(&self.db)?;
         let result = self.recovery.recover_with_limit(self.generation, now(), self.owner, alive,
             |_| true, concurrency as usize)?;
         if !result.claimed.is_empty() {
-            goals::tick(&self.db, self.team(), self.generation)?;
+            assistance = goals::tick(&self.db, self.team(), self.generation)?;
         }
-        self.deadline = result.next_deadline;
+        self.deadline = result.next_deadline.into_iter().chain(assistance).min();
         for id in result.claimed {
             self.start_worker(id)?;
         }
@@ -1041,6 +1041,9 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         emit(json!({"event":"session_config_invalid","session":host.session(),"error":error}));
     }
     async_tools::interrupt(&host.db, host.generation, true)?;
+    if host.operations_pi.is_some() {
+        host.db.immediate(|| goals::reconcile_reports(&host.db, host.team(), host.generation, None))?;
+    }
     if approval.is_none() { host.recover()?; }
     emit(json!({"event":"ready","generation":host.generation,"nextDeadline":host.deadline}));
     loop {

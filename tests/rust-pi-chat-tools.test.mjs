@@ -85,6 +85,7 @@ async function chat(context, allowView, mode, compact = false) {
     ...(background ? [['broadcast', {audience: 'user', type: 'update', subject: '独立部分', text: '已推进独立部分'}], ['trace', {query: '选乙并继续'}]] : []),
     ...(acceptance ? [['broadcast', {audience: 'user', type: 'update', subject: '授权', text: '[GOAL_BLOCKED] 需要授权'}]] : []),
     ...(!mode ? [['broadcast', {type: 'private', subject: '私密说明', text: '仅用户可见标记', audience: 'user'}]] : []),
+    ...(mode === 'interactive' ? [['stop_working', {reason: '[GOAL_DONE] 仅写在停工理由中'}]] : []),
     ['broadcast', {text: report, type: 'update', subject: '团队任务', audience: 'user'}],
     ['stop_working', {reason: '已回复'}],
   ];
@@ -146,6 +147,8 @@ async function chat(context, allowView, mode, compact = false) {
         assert(result?.content.includes('当前目标被用户设置为非阻塞目标，请在尽可能推进目标的前提下自行判断'));
       } else if (mode === 'interactive' && index === 1) {
         assert(body.messages.some(message => message.content?.includes('选乙并继续')));
+      } else if (mode === 'interactive' && index === 2) {
+        assert.match(body.messages.at(-1).content, /goal_report_required.*broadcast/);
       } else if (allowView && index === 1) {
         const result = body.messages.find(message => message.tool_call_id === 'call-0');
         assert(result?.content.includes('当前团队在做什么'));

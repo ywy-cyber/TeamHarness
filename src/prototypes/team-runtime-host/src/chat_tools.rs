@@ -446,6 +446,7 @@ fn static_code(error: &str) -> &'static str {
         "tool_permission" => "tool_permission",
         "prompt_target_missing" => "prompt_target_missing",
         "greeting_reply_required" => "greeting_reply_required",
+        "goal_report_required" => "goal_report_required",
         "control_stop" => "control_stop",
         "permission" => "permission",
         "evidence" => "evidence",
@@ -606,6 +607,7 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
     if background {
         return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
     }
+    crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
     let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
     let publication = broadcast(host, dispatch, actor, call_id,
         &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;

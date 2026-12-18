@@ -28,13 +28,12 @@ pub fn read(db: &Database, runtime: Option<(u32, bool)>) -> Reply {
     // 注意：本投影面向人看的 Web 层，不是 Agent 上下文。私信可见性（收件人边界、发送者
     // 排除、正文不写入共享 FTS 检索）由 team-runtime-host 的 `direct_tools.rs`/`chat_tools.rs`
     // 与 `appendMessage` 的 indexText 规则原样负责，**不得**把本投影复用为 Agent 视野。
-    let messages = rows(db, "(SELECT m.*, CASE WHEN m.kind='user' THEN
-        (SELECT value FROM records WHERE key='message-goals:'||m.id)
+    let messages = rows(db, "(SELECT m.*, coalesce((SELECT value FROM records WHERE key='message-goals:'||m.id), CASE
         WHEN m.external_id GLOB 'r4:[0-9]*:*' OR m.external_id GLOB 'stop:[0-9]*:*' THEN
         (SELECT json_array(coalesce(json_extract(d.context,'$.goalId'),json_extract(d.context,'$.policyGoal')))
          FROM team_dispatch d WHERE d.id=CAST(substr(m.external_id,instr(m.external_id,':')+1) AS INTEGER) AND d.agent=m.source
          AND coalesce(json_extract(d.context,'$.goalId'),json_extract(d.context,'$.policyGoal')) GLOB 'G-[0-9]*')
-        END AS goal_ids FROM ledger_message m ORDER BY m.seq DESC LIMIT 200)",
+        END) AS goal_ids FROM ledger_message m ORDER BY m.seq DESC LIMIT 200)",
         "seq id team_id kind source targets reply_to points body created_at external_id goal_ids",
         &["targets", "points", "goal_ids"], "ORDER BY seq")?;
     let stream = rows(db, "(SELECT * FROM stream ORDER BY seq DESC LIMIT 200)",
