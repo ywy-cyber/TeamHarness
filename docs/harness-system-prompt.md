@@ -58,15 +58,11 @@ profile.system_prompt   ← Agent 个人层（每个 profile 自己的 system_pr
 
 ## 三、项目层覆盖的显式拒绝
 
-拒绝发生在 `src/prototypes/team-runtime-host/harness-system-prompt.mjs` 的 `assertNoHarnessOverride`，由 `readHarnessSystemPrompt` 调用：
-
-1. **项目配置 profile 覆盖**：`profiles.<name>.harness_system_prompt` 存在 → `HarnessError('permission', '项目配置 profile <name> 不得覆盖 harness_system_prompt；该字段属于 harness 层，只读')`。这是生产路径：`candidateProvider`（`provider-settings.mjs:10`）先调用 `loadHarnessSystemPrompt`，在 `loadProfiles` 之前就以 `permission` 拒绝。
-2. **项目层对象覆盖**：`readHarnessSystemPrompt(document, {projectLayer})` 的 `projectLayer` 携带该字段 → 同样 `permission` 拒绝。为将来项目层合并预留同一拒绝点。
-3. 冻结的 `src/infrastructure/config.mjs:53` 对 profile 内未知字段本来也会报 `config`，但那是泛化校验；本次在候选层给出更具体的 `permission` 拒绝。
+`profiles.<name>.harness_system_prompt` 不允许覆盖顶层配置。Node worker 在加载模型配置前以 `permission` 拒绝该字段；Rust 宿主另外禁止会话工作区提示词将 Harness 保留名称用作文件目标。
 
 ## 四、默认值选择与理由
 
-默认取 **7 句团队约定**（`src/application/team-runtime.mjs:4-12` 的 `TEAM_INSTRUCTION` 同文冻结快照），见 `harness-system-prompt.mjs` 的 `DEFAULT_HARNESS_SYSTEM_PROMPT`。
+工作器默认使用 `src/domain/harness-prompt.mjs` 的 `TEAM_INSTRUCTION`，与会话上下文共用同一份团队约定。
 
 理由：
 
@@ -77,20 +73,7 @@ profile.system_prompt   ← Agent 个人层（每个 profile 自己的 system_pr
 
 ## 五、验证
 
-```sh
-cd /Users/ychyang/Documents/TeamHarness
-node tests/rust-harness-system-prompt.mjs
-```
-
-该测试在 `tmp/` 下建临时配置与工作区、结束即删，不读正式库、不起服务、不发真实网络请求。5 项断言：
-
-1. 默认 7 句打底，且 harness 段在前、个人段在后；
-2. 顶层 `harness_system_prompt` 生效并取代默认文本；
-3. `profiles.<name>.harness_system_prompt` 覆盖被 `permission` 拒绝；
-4. `projectLayer` 覆盖被 `permission` 拒绝；
-5. 用注入 transport 走真实 `runAgent`，线上请求首条消息 `role=system` 且同时含 harness 文本与个人文本（原有内容不丢），且 harness 在前。
-
-实际运行结果：5 项全部 PASS。Rust 侧未改，故未重跑 Cargo（本机 `cargo` 不在 PATH，二进制路径为 `~/.cargo/bin/cargo`）；如需回归宿主，请按 `docs/rust-baseline.md` 与 `docs/rust-candidate-launcher.md` 的隔离命令执行。
+旧离线测试曾验证候选的拼接顺序与覆盖限制。旧配置格式和注入路径已退役，现行宿主回归入口见 [README](../README.md#验收)。
 
 ## 六、边界与未做
 

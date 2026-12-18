@@ -31,6 +31,7 @@ pub fn patch(host: &mut Host<'_>, parsed: &Value) -> Result<Value, String> {
         let inbox = db.integer(c"SELECT coalesce(max(seq),0) FROM ledger_message", &[])?.unwrap_or(0);
         db.run(c"INSERT INTO records(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             &[Text(&key), Text(&json!({"blocked": blocked}).to_string())])?;
+        crate::async_tools::rearm_reception(db, host.generation, agent)?;
         db.run(c"UPDATE team_dispatch SET status='discarded' WHERE generation=? AND agent=?
             AND status IN ('pending','claimed')", &[Integer(host.generation), Text(agent)])?;
         db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=? AND agent=?",

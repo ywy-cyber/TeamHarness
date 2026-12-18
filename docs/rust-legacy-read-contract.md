@@ -1,14 +1,8 @@
 # G158：旧 HTTP / CLI 只读切流门
 
-继承 [G125 入口盘点](rust-cli-cutover.md)，用冻结 G146 二进制的真实 `serve-operations` 回环端口验证缺口，不把历史探针的离线 Rust `api` 命令当作运行服务。夹具经现役 Node CLI 生成：旧任务、团队交互、旧 Runtime 会话、默认/保存会话各自的 V2 聊天和任务，以及保存会话事项。不开 Pi，不访问正式配置和数据库。
+这是迁移记录；旧 Node 本地 API 及其实时对照脚本已退役。
 
-```sh
-bin="$PWD/tmp/g146-target/debug"
-node tests/r5-legacy-read-contract.mjs "$bin/teamharness-r5-sealed-api" \
-  "$bin/teamharness-team-runtime-host" "$bin/teamharness-sqlite-manual-dispatch" baseline
-node tests/r5-legacy-read-contract.mjs "$bin/teamharness-r5-sealed-api" \
-  "$bin/teamharness-team-runtime-host" "$bin/teamharness-sqlite-manual-dispatch" strict
-```
+继承 G125 历史入口盘点，用冻结 G146 二进制的真实 `serve-operations` 回环端口验证缺口，不把历史探针的离线 Rust `api` 命令当作运行服务。夹具由当时的 Node CLI 生成：旧任务、团队交互、旧 Runtime 会话、默认/保存会话各自的 V2 聊天和任务，以及保存会话事项。不开 Pi，不访问正式配置和数据库。
 
 每项比较现役 Node CLI 的退出码和响应、按现役 HTTP 映射的状态、Rust 实际 HTTP 状态和完整正文，并验证显式 Rust HTTP CLI 无回退地忠实呈现候选结果。`baseline` 用于记录差异，`strict` 存在任何差异就拒绝。候选退出后验证两库的 inode 与 SHA-256 不变，WAL 无帧；不要求 SQLite 删除空 WAL 或 SHM。日志不转储正文。
 

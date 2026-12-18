@@ -68,9 +68,13 @@ function seed(file) {
     put.run('fixture:rust-r4-recovery-team', JSON.stringify('default'));
     put.run('control:run-generation', '7');
     put.run('active-profile', JSON.stringify('local'));
+    put.run('conversation-permission', JSON.stringify('workspace-write'));
     put.run('conversation-config:default', JSON.stringify({
       agents: ['A'], workspace_prompt: {A: 'SCOPE.md'},
     }));
+    for (const id of ['A', 'B', 'C']) {
+      put.run(`agent-library:${id}:1`, JSON.stringify({id, version: 1, profile: 'local', personal_prompt: ''}));
+    }
     put.run('agent-library:p6-agent:1', JSON.stringify({
       id: 'p6-agent', version: 1, personal_prompt: 'P6_PERSONAL_PROMPT',
       model: {provider_id: 'loopback', base_url: 'https://127.0.0.1:1/v1', api: 'openai-chat-completions',
@@ -87,10 +91,13 @@ function providerConfig(workspace) {
   return {
     active: 'local',
     agent_presets: {A: 'local', B: 'local', C: 'local'},
-    profiles: {local: {
+    providers: {loopback: {
       provider_id: 'loopback', base_url: 'https://127.0.0.1:1/v1', api: 'openai-chat-completions',
-      model: 'p6-local', credential_ref: 'env:P6_TEST_KEY', system_prompt: 'P6_PROFILE_SYSTEM',
-      workspace, network: true, tools: ['read', 'team_task', 'write', 'edit'],
+      credential_ref: 'env:P6_TEST_KEY', network: true,
+    }},
+    profiles: {local: {
+      provider: 'loopback', model: 'p6-local', system_prompt: 'P6_PROFILE_SYSTEM',
+      workspace, tools: ['read', 'team_task', 'write', 'edit'],
       timeout_ms: 5000, max_output: 256, max_turns: 8,
     }},
   };
@@ -220,17 +227,17 @@ test('P6 config/settings/agent-library endpoints and 410 coexistence', {timeout:
     'active_tools =', JSON.stringify(aSettings.body.active_tools), 'granted_tools =',
     JSON.stringify(aSettings.body.granted_tools));
 
-  // ③ 只读档 -> writable=false + 原因，且 PATCH 被拒（与读侧同源）。
+  // ③ 只读档限制工具执行，不限制用户修改成员设置。
   const restricted = await call('/conversations/default/permission', 'PATCH', {mode: 'read-only'});
   assert.equal(restricted.status, 200, restricted.text);
   const readonlySettings = await call('/conversations/default/agents/A/settings');
-  assert.equal(readonlySettings.body.writable, false);
-  assert.equal(readonlySettings.body.writable_reason, 'permission_read_only');
-  const readonlyPatch = await call('/conversations/default/agents/A/settings', 'PATCH', {tools: []});
-  assert.equal(readonlyPatch.status, 400, readonlyPatch.text);
-  assert.equal(readonlyPatch.body.error, 'permission');
-  console.log('③ 只读档 -> writable =', readonlySettings.body.writable, readonlySettings.body.writable_reason,
-    '| PATCH settings', readonlyPatch.status, readonlyPatch.body.error);
+  assert.equal(readonlySettings.body.writable, true);
+  assert.equal(readonlySettings.body.permission_mode, 'read-only');
+  const readonlyPatch = await call('/conversations/default/agents/A/settings', 'PATCH', {tools: ['read']});
+  assert.equal(readonlyPatch.status, 200, readonlyPatch.text);
+  assert.deepEqual((await call('/conversations/default/agents/A/settings')).body.active_tools, ['read']);
+  const resetTools = await call('/conversations/default/agents/A/settings', 'PATCH', {tools: null});
+  assert.equal(resetTools.status, 200, resetTools.text);
   const restored = await call('/conversations/default/permission', 'PATCH', {mode: 'workspace-write'});
   assert.equal(restored.status, 200, restored.text);
   assert.equal((await call('/conversations/default/agents/A/settings')).body.writable, true);

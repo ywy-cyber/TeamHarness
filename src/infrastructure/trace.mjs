@@ -1,5 +1,4 @@
 import {randomUUID} from 'node:crypto';
-import {ensure} from './config.mjs';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const identifier = /^[a-zA-Z0-9_.-]{1,64}$/;
@@ -17,7 +16,12 @@ export function modelFailure(code, duringProvider, toolName) {
     case 'context_limit':
     case 'control_stop':
     case 'network_denied':
+    case 'provider_timeout':
+    case 'provider_transport_error':
+    case 'provider_in_band_error':
       return {code};
+    case 'response':
+      return {code: duringProvider ? 'provider_protocol_error' : 'runtime_error'};
     default:
       return {code: duringProvider ? 'provider_error' : 'runtime_error'};
   }
@@ -25,9 +29,10 @@ export function modelFailure(code, duringProvider, toolName) {
 
 export function toolFailure(event) {
   const details = event.result?.details;
-  const invalid = (details?.code ?? details?.error?.code) === 'arguments';
-  return details?.unknown ? 'unknown_outcome' :
-    invalid || event.invalidArguments ? 'invalid_tool_arguments' : 'tool_error';
+  const code = details?.code ?? details?.error?.code;
+  if (details?.unknown) return 'unknown_outcome';
+  if (code === 'arguments' || event.invalidArguments) return 'invalid_tool_arguments';
+  return ['tool_timeout', 'exec_failed', 'edit_mismatch'].includes(code) ? code : 'tool_error';
 }
 
 function terminal(status, pending, failure) {
@@ -53,12 +58,12 @@ function legacyFailure(session) {
     (session.settings?.tools || []).includes(toolName) ? toolName : undefined);
 }
 
-export function runEvent(runId, actor, kind, at = Date.now()) {
+function runEvent(runId, actor, kind, at = Date.now()) {
   return {run_id: runId, step_id: runId, parent_step_id: null,
     agent_id: identifier.test(actor ?? '') ? actor : null, kind, at};
 }
 
-export function terminalEvent(run, session, failure, at = Date.now()) {
+function terminalEvent(run, session, failure, at = Date.now()) {
   const end = terminal(session.status, session.pendingTools?.length, failure);
   if (end) return {...run, ...end, at};
 }
@@ -91,19 +96,9 @@ function historicalEvents(session) {
   return events;
 }
 
-export function toolEvent(run, stepId, kind, name, at = Date.now(), code) {
+function toolEvent(run, stepId, kind, name, at = Date.now(), code) {
   return {...run, step_id: stepId, parent_step_id: run.step_id, kind, at,
     ...(identifier.test(name ?? '') ? {tool_name: name} : {}), ...(code ? {code} : {})};
-}
-
-function numericQuery(query, name, fallback, min, max) {
-  const values = query.getAll(name);
-  if (!values.length) return fallback;
-  const value = Number(values[0]);
-  ensure(values.length === 1 && /^\d+$/.test(values[0]) &&
-    Number.isSafeInteger(value) && value >= min && value <= max,
-  'trace_query', `轨迹参数 ${name} 必须是 ${min}–${max} 的整数`);
-  return value;
 }
 
 export class Trace {
@@ -128,17 +123,5 @@ export class Trace {
     this.store.database.prepare('INSERT INTO runtime_trace(event) VALUES (?)')
       .run(JSON.stringify({agent_id, run_id, step_id, parent_step_id, kind, at, code,
         tool_name: identifier.test(tool_name ?? '') ? tool_name : undefined}));
-  }
-  read(query = new URLSearchParams()) {
-    const after = numericQuery(query, 'after', 0, 0, Number.MAX_SAFE_INTEGER);
-    const limit = numericQuery(query, 'limit', 100, 1, 200);
-    const recent = numericQuery(query, 'recent', 0, 1, 1) === 1 && !query.has('after');
-    this.initialize();
-    const database = this.store.database;
-    const rows = recent ?
-      database.prepare('SELECT seq, event FROM runtime_trace ORDER BY seq DESC LIMIT ?').all(limit).reverse() :
-      database.prepare('SELECT seq, event FROM runtime_trace WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit);
-    const events = rows.map(row => ({seq: row.seq, ...JSON.parse(row.event)}));
-    return {events, next_cursor: events.at(-1)?.seq ?? after};
   }
 }

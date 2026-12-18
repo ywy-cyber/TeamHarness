@@ -6,14 +6,10 @@
 //!
 //! 前置条件与错误码：会话必须显式配置（fallback 不算），且必须为本 Agent 声明一个
 //! 合法的单段 basename；这两条缺失返回 `prompt_target_missing`。成员、保留名、与他人
-//! 共用文件仍返回 `tool_permission`，路径非法返回 `path`。`self_review` 与
-//! `update_workspace_prompt` 共用这一条判定链，档位只决定工具是否被授予。
 //!
 //! 版本化：`workspace_prompt_version` 表 append-only，按 `(session, agent, filename)`
 //! 递增 `version`；回滚不删行，而是把旧版本的正文写成新版本（`kind='rollback'`）。
 //!
-//! 两个模型可见工具都走同一个 `commit`：`update_workspace_prompt`（整篇替换）与
-//! `self_review`（把结构化反省追加成新的小节）。审计行由 `chat_tools` 统一落，
 //! 控制面（版本读取/回滚）由 `control` 调用本模块。
 
 use crate::{Host, now, session_config, sqlite::Value::{Integer, Text}, store_failure};
@@ -23,10 +19,7 @@ use serde_json::{Value, json};
 pub const MAX_PROMPT_CHARS: usize = session_config::MAX_PROMPT_CHARS;
 /// harness 层文件名：任何会话都不许把提示词指向它们，更不许改写。
 pub const RESERVED: [&str; 3] = ["harness_system_prompt", "harness-system-prompt", "harness-system-prompt.mjs"];
-pub const MAX_OBSERVATIONS: usize = 32;
 pub const MAX_LINE_CHARS: usize = 2000;
-pub const UPDATE_TOOL: &str = "update_workspace_prompt";
-pub const SELF_REVIEW_TOOL: &str = "self_review";
 /// 前置条件缺失（会话未显式配置 / 未给本 Agent 声明文件）用独立错误码：
 /// 这不是"档位不允许写"，而是"还没声明可写的目标"，前端与模型都应能区分。
 pub const TARGET_MISSING: &str = "prompt_target_missing";
@@ -92,23 +85,6 @@ pub fn filename(host: &Host<'_>, agent: &str) -> Result<String, Failure> {
     Ok(filename)
 }
 
-/// 审计用：尽量取"本次尝试想改的那个文件名"，不做任何授权判定。
-///
-/// 正常配置走 `load`；配置整体非法（例如声明了 `../x`）时退回读原始记录，
-/// 保证越权尝试的审计行仍能记下目标文件，而不是一个空串。
-pub fn declared_filename(host: &Host<'_>, agent: &str) -> String {
-    if let Ok(Some(config)) = session_config::load(&host.db, host.session()) {
-        if let Some(filename) = config.workspace_prompt.get(agent) {
-            return filename.clone();
-        }
-    }
-    host.db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'')",
-        &[Text(&session_config::key(host.session()))]).ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value["workspace_prompt"][agent].as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 /// 解析本 Agent 被允许改写的唯一文件（正文一并读出）；任何越权都在这里被拒。
 pub fn target(host: &Host<'_>, agent: &str) -> Result<Target, Failure> {
     let filename = filename(host, agent)?;
@@ -160,28 +136,6 @@ fn next_version(db: &crate::sqlite::Database, session: &str, agent: &str, filena
     max.unwrap_or(0).checked_add(1).ok_or_else(|| "version overflow".to_owned())
 }
 
-/// 版本小节用的 UTC 时间戳（毫秒 → `YYYY-MM-DDTHH:MM:SSZ`，不引第三方 crate）。
-fn stamp(at: i64) -> String {
-    let seconds = at.div_euclid(1000);
-    let days = seconds.div_euclid(86_400);
-    let within = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", within / 3600, (within % 3600) / 60, within % 60)
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let mp = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
 /// 唯一落盘 + 记版本入口：写文件、追加版本行、返回回执。审计由调用方落。
 pub fn commit(host: &Host<'_>, agent: &str, target: &Target, content: &str, kind: &str, reason: &str)
     -> Result<Value, Failure>
@@ -190,7 +144,7 @@ pub fn commit(host: &Host<'_>, agent: &str, target: &Target, content: &str, kind
     let Some(workspace) = host.workspace_read.as_ref() else {
         return Err(("tool_permission", "宿主未持有工作区根目录".into()));
     };
-    let bytes = workspace.write(&target.filename, content.as_bytes())
+    let bytes = workspace.write(&target.filename, content.as_bytes(), crate::workspace_write::WriteMode::File)
         .map_err(|error| ("path", format!("workspace 提示词写入失败（{error}）")))?;
     let summary = diff(&target.content, content);
     let version = host.db.immediate(|| {
@@ -203,76 +157,6 @@ pub fn commit(host: &Host<'_>, agent: &str, target: &Target, content: &str, kind
     }).map_err(store_failure)?;
     Ok(json!({"applied":true, "version":version, "filename":target.filename, "kind":kind,
         "chars":chars, "bytes":bytes, "diff":summary}))
-}
-
-fn string_list(value: &Value, field: &str) -> Result<Vec<String>, Failure> {
-    let Some(items) = value.as_array() else {
-        return Err(("arguments", format!("{field} 必须是字符串数组")));
-    };
-    if items.len() > MAX_OBSERVATIONS {
-        return Err(("arguments", format!("{field} 最多 {MAX_OBSERVATIONS} 条")));
-    }
-    items.iter().map(|item| -> Result<String, Failure> {
-        let text = item.as_str().filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| ("arguments", format!("{field} 只能是非空字符串")))?;
-        if text.contains('\0') || text.encode_utf16().count() > MAX_LINE_CHARS {
-            return Err(("arguments", format!("{field} 单条不得超过 {MAX_LINE_CHARS} 字符")));
-        }
-        Ok(text.trim().to_owned())
-    }).collect()
-}
-
-/// `update_workspace_prompt`：整篇替换本 Agent 声明的那个文件。
-pub fn update(host: &Host<'_>, agent: &str, args: &Value) -> Result<Value, Failure> {
-    let object = args.as_object().ok_or(("arguments", "参数必须是对象".to_owned()))?;
-    if object.keys().any(|key| !matches!(key.as_str(), "content" | "reason")) {
-        return Err(("arguments", "只接受 content 与 reason".into()));
-    }
-    let content = object.get("content").and_then(Value::as_str)
-        .ok_or(("arguments", "content 必须是字符串".to_owned()))?;
-    let reason = object.get("reason").and_then(Value::as_str)
-        .map(str::trim).filter(|reason| !reason.is_empty() && reason.encode_utf16().count() <= MAX_LINE_CHARS)
-        .ok_or(("arguments", "reason 必须是 1..=2000 字符的原因说明".to_owned()))?;
-    let target = target(host, agent)?;
-    commit(host, agent, &target, content, "update", reason)
-}
-
-/// `self_review`：把结构化反省追加成新版本的一节；不改 harness 层，不越权，不超限。
-pub fn self_review(host: &Host<'_>, agent: &str, args: &Value) -> Result<Value, Failure> {
-    let object = args.as_object().ok_or(("arguments", "参数必须是对象".to_owned()))?;
-    if object.keys().any(|key| !matches!(key.as_str(), "observations" | "prompt_rules" | "reason")) {
-        return Err(("arguments", "只接受 observations、prompt_rules 与 reason".into()));
-    }
-    let observations = string_list(&object.get("observations").cloned().unwrap_or(Value::Null), "observations")?;
-    let rules = string_list(&object.get("prompt_rules").cloned().unwrap_or(Value::Null), "prompt_rules")?;
-    if observations.is_empty() && rules.is_empty() {
-        return Err(("arguments", "自我反省至少要有一条观察或一条规则".into()));
-    }
-    let reason = object.get("reason").and_then(Value::as_str)
-        .map(str::trim).filter(|reason| !reason.is_empty() && reason.encode_utf16().count() <= MAX_LINE_CHARS)
-        .ok_or(("arguments", "reason 必须是 1..=2000 字符的原因说明".to_owned()))?;
-    let target = target(host, agent)?;
-    let at = now();
-    let mut content = target.content.trim_end().to_owned();
-    if !content.is_empty() {
-        content.push_str("\n\n");
-    }
-    let stamp = stamp(at);
-    content.push_str(&format!("## 自我反省 · {agent} · {stamp}\n"));
-    if !observations.is_empty() {
-        content.push_str("\n### 观察\n");
-        for line in &observations {
-            content.push_str(&format!("- {line}\n"));
-        }
-    }
-    if !rules.is_empty() {
-        content.push_str("\n### 提示词规则\n");
-        for line in &rules {
-            content.push_str(&format!("- {line}\n"));
-        }
-    }
-    content.push_str(&format!("\n原因：{reason}\n"));
-    commit(host, agent, &target, &content, "self_review", reason)
 }
 
 /// 控制面：本 Agent 在该会话里的版本清单（不含正文，避免把整篇塞进列表）。
@@ -356,13 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn timestamps_are_utc_and_stable() {
-        assert_eq!(stamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(stamp(1_700_000_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(stamp(1_709_164_800_000), "2024-02-29T00:00:00Z");
-    }
-
-    #[test]
     fn reserved_names_and_bounds_are_explicit() {
         assert!(reserved("harness_system_prompt.md"));
         assert!(reserved("HARNESS-SYSTEM-PROMPT.mjs"));
@@ -373,14 +250,4 @@ mod tests {
         assert_eq!(bounded("a\0b").unwrap_err().0, "arguments");
     }
 
-    #[test]
-    fn string_lists_are_bounded_and_nonempty() {
-        assert_eq!(string_list(&json!(["观察"]), "observations"), Ok(vec!["观察".to_owned()]));
-        assert_eq!(string_list(&json!([""]), "observations").unwrap_err().0, "arguments");
-        assert_eq!(string_list(&json!([]), "observations"), Ok(Vec::new()));
-        assert_eq!(string_list(&json!("x"), "observations").unwrap_err().0, "arguments");
-        let too_many: Vec<String> = (0..MAX_OBSERVATIONS + 1).map(|index| index.to_string()).collect();
-        assert_eq!(string_list(&json!(too_many), "observations").unwrap_err().0, "arguments");
-        assert_eq!(string_list(&json!(["x".repeat(MAX_LINE_CHARS + 1)]), "observations").unwrap_err().0, "arguments");
-    }
 }

@@ -1,25 +1,4 @@
-#[allow(dead_code)]
-mod sqlite {
-    include!("../../sqlite-store-snapshot/src/sqlite.rs");
-
-    #[link(name = "sqlite3")]
-    unsafe extern "C" {
-        fn sqlite3_busy_timeout(db: *mut c_void, milliseconds: c_int) -> c_int;
-    }
-
-    impl Database {
-        pub fn open_live_reader(path: &Path) -> Result<Self, String> {
-            let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
-            let mut db = Self(ptr::null_mut());
-            let code = unsafe { sqlite3_open_v2(name.as_ptr(), &mut db.0, SQLITE_OPEN_READONLY, ptr::null()) };
-            if code != SQLITE_OK { return Err(db.error(code)); }
-            // 只读连接也会撞上会话宿主的瞬时写锁；与写层同一 5s 有界等待口径。
-            let code = unsafe { sqlite3_busy_timeout(db.0, 5_000) };
-            if code != SQLITE_OK { return Err(db.error(code)); }
-            Ok(db)
-        }
-    }
-}
+mod sqlite;
 mod http;
 mod platform;
 mod harness;

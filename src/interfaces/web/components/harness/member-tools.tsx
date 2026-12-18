@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { conversationApi, memberToolSaveRejected, type MemberTools } from "@/lib/harness-api";
 import { ToolRows } from "./tool-rows";
 import { Button } from "@/components/ui/button";
@@ -31,18 +32,18 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
     };
   }, [agent, sessionId, attempt]);
 
-  async function save(projection: MemberTools, tools: string[] | null, selectedSkills?: string[] | null) {
+  async function save(projection: MemberTools, patch: {tools: string[]} | {skills: string[] | null}) {
     const signal = active.current?.signal;
     if (projection.writable !== true || projection.availability !== "configured" || saving || !signal || signal.aborted) return;
     const api = conversationApi(sessionId);
     setSaving(true);
     setNotice(null);
     try {
-      const saved = tools ? await api.updateMemberTools(agent, tools, signal)
-        : await api.updateMemberSkills(agent, selectedSkills ?? null, projection.revision, signal);
+      const saved = "tools" in patch ? await api.updateMemberTools(agent, patch.tools, signal)
+        : await api.updateMemberSkills(agent, patch.skills, projection.revision, signal);
       if (signal.aborted) return;
       setResult({projection: saved});
-      setNotice({text: tools ? "成员工具选择已保存。" : "成员技能选择已保存。"});
+      setNotice({text: "tools" in patch ? "成员工具选择已保存。" : "当前会话的技能配置已保存。"});
     } catch (reason) {
       if (signal.aborted) return;
       if (memberToolSaveRejected(reason)) {
@@ -63,7 +64,7 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
       }
     } finally {
       if (!signal.aborted) {
-        if (tools) setDraft(null);
+        if ("tools" in patch) setDraft(null);
         else setSkills(null);
         setSaving(false);
       }
@@ -86,18 +87,23 @@ function MemberToolsEditor({agent, sessionId}: {agent: string; sessionId: string
             retry((previous) => previous + 1);
           }}>重试读取</Button>
         </> : <MemberToolProjectionView projection={result.projection} draft={draft} setDraft={setDraft}
-          saving={saving} onSave={save} />}
-      {projection && (choices.length > 0 || projection.skills_inherited === false) && <>
-        <h3 className="font-semibold">Skills · {projection.skills_inherited ? "继承 Agent" : "会话自定义"}</h3>
-        <ToolRows catalog={choices.map(name => ({name, required: false, description: ""}))}
-          selected={skills ?? projection.skills ?? []} allowed={choices} disabled={locked} onChange={setSkills} />
-        <div className="flex gap-2">
-          <Button type="button" size="sm" variant="outline" disabled={locked || !skills}
-            onClick={() => void save(projection, null, skills)}>保存技能选择</Button>
-          <Button type="button" size="sm" variant="ghost" disabled={locked || projection.skills_inherited}
-            onClick={() => void save(projection, null, null)}>恢复继承</Button>
+          saving={saving} onSave={(member, tools) => save(member, {tools})} />}
+      {projection?.skills && <div className="space-y-2 border-t border-border pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3>Skills <span className="text-xs font-normal text-muted-foreground">{projection.skills_inherited ? "继承默认值" : "会话自定义"}</span></h3>
+          <Link className="text-primary hover:underline" href={`/settings/?session=${encodeURIComponent(sessionId)}#agents`}>前往 Harness 管理 → Agents 仓库</Link>
         </div>
-      </>}
+        <p className="text-muted-foreground wrap-anywhere">当前生效：{projection.skills.join("、") || "无"}</p>
+        {choices.length ? <ToolRows catalog={choices.map(name => ({name, required: false, description: ""}))}
+          selected={skills ?? projection.skills} allowed={choices} disabled={locked} onChange={setSkills} />
+          : <p className="text-muted-foreground">请先在 Agents 仓库为该成员配置默认技能。</p>}
+        {(choices.length > 0 || projection.skills_inherited === false) && <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" disabled={locked || !skills}
+            onClick={() => void save(projection, {skills})}>保存本会话技能</Button>
+          <Button type="button" size="sm" variant="outline" disabled={locked || projection.skills_inherited}
+            onClick={() => void save(projection, {skills: null})}>恢复默认</Button>
+        </div>}
+      </div>}
     </section>
   );
 }
@@ -112,10 +118,10 @@ function MemberToolProjectionView({projection, draft, setDraft, saving, onSave}:
   if (projection.availability === "offline") {
     return <p role="status" className="text-muted-foreground">当前运行离线，无法提供成员可用工具清单。</p>;
   }
-  const {tools, available_tools, core_tools, unsupported_tools = []} = projection;
+  const {tools, available_tools, core_tools, unsupported_tools = [], restricted_tools = []} = projection;
   const fixed = new Set([...core_tools, ...(projection.required_tools ?? [])]);
   // 已关闭但仍在 available_tools 中的选项允许重新开启。
-  const excluded = new Set(["bash", ...fixed, ...unsupported_tools]);
+  const excluded = new Set([...fixed, ...unsupported_tools, ...restricted_tools]);
   const options = [...new Set(available_tools)].filter((name) => !excluded.has(name));
   const additional = tools.filter((name) => !options.includes(name) && !excluded.has(name));
   const writable = projection.writable === true && projection.availability === "configured";

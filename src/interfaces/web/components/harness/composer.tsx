@@ -5,18 +5,14 @@ import { ArrowUp, CornerDownLeft } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { goalTaskCompletion } from "@/lib/goal-completion";
-import { mergeAgentIds, type Task } from "@/lib/harness-api";
+import { mergeAgentIds } from "@/lib/harness-api";
 
 const QUICK_COMMANDS = [
-  { name: "/goal", arguments: "@A @B --T-0001 · 每行一个目标" },
+  { name: "/goal", arguments: "@A @B 目标文本 · 每行一个目标" },
   { name: "/goal list", arguments: "" },
   { name: "/goal pause", arguments: "G-0001" },
   { name: "/goal resume", arguments: "G-0001" },
   { name: "/goal cancel", arguments: "G-0001" },
-  { name: "/new_task", arguments: "目标 @A @B" },
-  { name: "/satisfy_task", arguments: "T-0001 证据" },
-  { name: "/event", arguments: "事项 | 说明 @A" },
   { name: "/add_agent", arguments: "@C" },
   { name: "/remove_agent", arguments: "@C" },
   { name: "/list_agent", arguments: "" },
@@ -30,12 +26,10 @@ export function Composer({
   disabled,
   participants,
   presets,
-  tasks = [],
   libraryAgents = [],
 }: {
   onSend: (text: string, requestId?: string) => Promise<boolean>;
   disabled?: boolean;
-  tasks?: Task[];
   participants: string[];
   presets: string[];
   /** Agent 版本库里的 agent id（`versions[].id` 去重）；读不到时留空即可。 */
@@ -50,7 +44,6 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const activeOption = useRef<HTMLButtonElement>(null);
-  const requestId = useRef<string | undefined>(undefined);
   const draftRevision = useRef(0);
   const submitting = useRef(false);
   const menuId = useId();
@@ -66,8 +59,7 @@ export function Composer({
   const lineStart = text.slice(0, caret).lastIndexOf("\n") + 1;
   const line = text.slice(lineStart, caret).trimStart().toLowerCase();
   const batch = lineStart > 0 && /^\/goal\s/i.test(prefix);
-  const task = goalTaskCompletion(text, caret, tasks);
-  const matches = task ? task.matches : mention
+  const matches = mention
     ? candidates
         .filter((agent) => agent.toLowerCase().startsWith(mention[1].toLowerCase()))
         .map((agent) => ({ name: `@${agent}`, arguments: agent === "all" && !prefix.startsWith("/") ? "全体 Agent" : "" }))
@@ -86,14 +78,12 @@ export function Composer({
     event?.preventDefault();
     const value = text.trim();
     if (!value || disabled || submitting.current) return;
-    if (/^\/new_task(?:\s|$)/i.test(value)) requestId.current ??= crypto.randomUUID();
     const revision = draftRevision.current;
     submitting.current = true;
     setSending(true);
     try {
-      const accepted = await onSend(value, requestId.current);
+      const accepted = await onSend(value);
       if (accepted && revision === draftRevision.current) {
-        requestId.current = undefined;
         setText("");
       }
     } finally {
@@ -105,18 +95,17 @@ export function Composer({
   function editDraft(next: string) {
     if (next !== text) {
       draftRevision.current += 1;
-      requestId.current = undefined;
       setText(next);
     }
   }
 
   function complete(command: (typeof QUICK_COMMANDS)[number]) {
     const tail = text.slice(mentionEnd);
-    const insertion = task ? text.slice(0, task.start) + command.name : mention
+    const insertion = mention
       ? `${text.slice(0, mentionStart)}${command.name}${/^\s/.test(tail) ? "" : " "}`
       : `${text.slice(0, lineStart)}${command.name}${command.arguments ? " " : ""}`;
     setDismissed(true);
-    editDraft(insertion + (task ? task.tail : mention ? tail : ""));
+    editDraft(insertion + (mention ? tail : ""));
     setCaret(insertion.length);
     requestAnimationFrame(() => {
       input.current?.focus();
@@ -161,7 +150,7 @@ export function Composer({
               <div id={`${menuId}-hint`} className="border-b border-border px-2.5 py-1.5 text-[11px] text-muted-foreground">
                 ↑↓ 导航 · Enter / Tab 补全 · Esc 关闭
               </div>
-              <div id={menuId} role="listbox" aria-label={task ? "可选任务" : mention ? "可选 Agent" : "斜杠命令"} className="max-h-[35dvh] overflow-y-auto p-1">
+              <div id={menuId} role="listbox" aria-label={mention ? "可选 Agent" : "斜杠命令"} className="max-h-[35dvh] overflow-y-auto p-1">
                 {matches.map((command, index) => (
                   <button
                     key={command.name}
@@ -235,7 +224,7 @@ export function Composer({
           </div>
         </div>
         <p className="mt-2 text-[10.5px] text-muted-foreground">
-          {/^\/goal(?:\s|$)/i.test(prefix) ? "/goal @成员 --任务号 · 可追加 --max-rounds=5 · 每行一个目标" : "输入 /help 查看所有命令"}
+          {/^\/goal(?:\s|$)/i.test(prefix) ? "/goal @成员 目标文本 [--max-rounds=5] [--non-blocking] · 每行一个目标" : "输入 /help 查看所有命令"}
         </p>
       </div>
     </form>

@@ -1,18 +1,23 @@
 import {createInterface} from 'node:readline';
+import {randomUUID} from 'node:crypto';
 import {piAgentKernel} from '../../application/agent.mjs';
 import {createToolGate} from '../team-runtime-tool-gate/index.mjs';
 import {isBusyError, openContextReader} from './context.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
 import {chatTools, toolActorView} from './chat-tools.mjs';
 import {observeProviderRejection} from './provider-response-observer.mjs';
-import {skillTool} from './skill-tool.mjs';
+import {skillPrefix, skillTool} from './skill-tool.mjs';
 import {composePromptPrefixes} from './prompt-prefixes.mjs';
+import {asyncTools} from './async-tools.mjs';
+import {boundedText} from '../../infrastructure/bounded-text.mjs';
+import {redact, redactValue} from '../../infrastructure/config.mjs';
+import {toolFailure} from '../../infrastructure/trace.mjs';
 
 const fixtureSettings = () => ({
   provider_id: 'fixture', base_url: 'https://example.invalid/v1', api: 'openai-chat-completions',
   model: 'fixture-model', credential_ref: 'env:HARNESS_TEST_MISSING_KEY', system_prompt: 'fixture system',
   workspace: process.cwd(), network: false, tools: [], timeout_ms: 30_000, max_output: 100,
-  max_turns: 8, max_context_chars: 60_000, retries: 0,
+  max_context_chars: 60_000, retries: 0,
 });
 const callReply = (name, args, id = 'call-1') => ({ok: true, json: async () => ({
   choices: [{message: {tool_calls: [{id, type: 'function', function: {name, arguments: JSON.stringify(args)}}]}}]
@@ -32,6 +37,7 @@ const release = Promise.withResolvers();
 const replies = new Map();
 const promptReplies = new Map();
 let shutdown;
+let background;
 const abort = reason => {
   if (shutdown) return;
   shutdown = reason;
@@ -69,7 +75,10 @@ try {
   const operation = operationScope === undefined ? undefined : JSON.parse(operationScope);
   if (operation && !approvedConfig) throw new Error('provider_config');
   reader = openContextReader(fixture, {id, generation, owner: process.ppid, operation});
-  const {prompt, cursors: initial, toolScope, replyMode} = reader.readRunContext();
+  const {prompt, cursors: initial, toolScope, replyMode, asyncOrigin, history} = reader.readRunContext();
+  const runPrompt = asyncOrigin
+      ? `${prompt}\n\n以下是发起该后台作业时已读过的用户消息，仅用于理解本次回执，不要重跑原始操作：\n${boundedText(redact(asyncOrigin), 20000)}`
+      : prompt;
   const {policy} = toolScope;
   if (policy !== undefined && (!policy || !Array.isArray(policy.tools) ||
     new Set(policy.tools).size !== policy.tools.length ||
@@ -92,9 +101,14 @@ try {
     if (current === undefined) throw currentUnknown();
     if (!current) throw new Error('tool_permission');
   };
+  let gateScopeFailure;
   const gateCurrent = () => {
     const current = isCurrent();
-    if (current === undefined) throw currentUnknown();
+    if (current === undefined) {
+      gateScopeFailure = 'runtime_busy';
+      throw currentUnknown();
+    }
+    if (!current) gateScopeFailure = 'tool_permission';
     return current;
   };
   gate = createToolGate({id, generation, allowed, isCurrent: gateCurrent, signal: controller.signal, async execute(name) {
@@ -133,7 +147,9 @@ try {
   async function promptPrefixRoles() {
     try {
       const workspace = await requestWorkspacePrompt();
-      return composePromptPrefixes({workspace, role: modelScope?.role, timestamp: Date.now()});
+      const prefixes = composePromptPrefixes({workspace, role: modelScope?.role, timestamp: Date.now()});
+      if (skillsPrompt) prefixes.push({role: 'user', content: [{type: 'text', text: skillsPrompt}], timestamp: Date.now()});
+      return prefixes;
     } catch (error) {
       promptFailure = typeof error.code === 'string' ? error.code : 'instructions';
       throw error;
@@ -157,8 +173,10 @@ try {
   let chatCursor = initial.chatCursor;
   let broadcastCursor = initial.broadcastCursor;
   let observedCancellation = false;
+  const forwardedTools = new Set();
   async function request(name, callId, args, observed) {
     requireProviderCurrent();
+    const job = background?.forward(callId);
     if (replies.has(callId)) throw Object.assign(new Error('重复的工具调用'), {code: 'tool_permission'});
     const pending = Promise.withResolvers();
     replies.set(callId, pending);
@@ -168,9 +186,16 @@ try {
     };
     controller.signal.addEventListener('abort', cancelled, {once: true});
     try {
-      emit('tool_request', {name, call_id: callId, args, observed_broadcast_seq: observed});
+      if (!job) forwardedTools.add(callId);
+      emit('tool_request', {name, call_id: callId, args, observed_broadcast_seq: observed,
+        ...(job ? {async_job: job.job} : {})});
       const frame = await pending.promise;
+      if (job && frame.ok) {
+        job.forwarded = true;
+        return frame.result;
+      }
       requireProviderCurrent();
+      if (frame.error === 'channel_conflict' && frame.conflict) return {channelConflict: frame.conflict};
       if (!frame.ok) throw Object.assign(new Error('宿主拒绝工具请求'), {code: frame.error});
       return frame.result;
     } finally {
@@ -181,12 +206,12 @@ try {
     ['greeting', 'user_chat', 'peer_message', 'manual_run'].includes(replyMode));
   const terminal = nativeChat ? 'stop_working' : 'fixture_stop';
   const providerFailure = observeProviderRejection();
-  const tools = nativeChat ? chatTools({actor: toolScope.agent, settings,
-    memberSettings: toolScope.memberSettings, grantedTools,
+  const tools = nativeChat ? chatTools({grantedTools,
     view: options => {
       requireProviderCurrent();
       return toolActorView(reader, options);
     }, request, observed: () => broadcastCursor, workspaceRead}) : gate.tools;
+  let skillsPrompt;
   if (nativeChat && modelScope.role?.skills?.length) {
     const fetchSkill = async name => {
       requireProviderCurrent();
@@ -194,37 +219,189 @@ try {
       requireProviderCurrent();
       return result;
     };
-    const skill = skillTool(await fetchSkill(null), fetchSkill);
+    const catalog = await fetchSkill(null);
+    skillsPrompt = skillPrefix(catalog);
+    const skill = skillTool(catalog, fetchSkill);
     if (skill) tools.push(skill);
   }
-  const preloadNext = () => {
+  async function jobFrame(event, info = {}, extra = {}) {
+    const callId = `${event}-${info.job}`;
+    const pending = Promise.withResolvers();
+    replies.set(callId, pending);
+    const cancelled = () => pending.reject(controller.signal.reason);
+    controller.signal.throwIfAborted();
+    controller.signal.addEventListener('abort', cancelled, {once: true});
+    try {
+      emit(event, {call_id: callId, job: info.job, name: info.name, ...extra});
+      return (await pending.promise).ok === true;
+    } finally {
+      replies.delete(callId);
+      controller.signal.removeEventListener('abort', cancelled);
+    }
+  }
+  if (nativeChat) background = asyncTools(tools, {prefix: id, settings,
+    admit: info => jobFrame('async_tool_begin', info),
+    publish: (info, result) => jobFrame('async_tool_local', info, {result: redactValue(result)}),
+  });
+  const loadedJobs = new Set(history.messages.map(message => message.teamAsyncResult).filter(Boolean));
+  const acknowledgedJobs = new Set(loadedJobs);
+  let outboundJobs = [];
+  function preloadToolResults() {
+    const jobs = reader.readAsyncResults().filter(job => !loadedJobs.has(job.job) &&
+      (!job.result.conflict || job.result.conflict.seq <= cursor.broadcastCursor)).slice(0, 4);
+    for (const job of jobs) loadedJobs.add(job.job);
+    return background.messages(jobs);
+  }
+  const preloadNext = (wake = false, conflictSeq) => {
     requireCurrent();
-    const batch = reader.readPreload(cursor);
+    const batch = reader.readPreload({...cursor, wake, conflictSeq});
     cursor = batch;
     return batch.messages;
   };
-  const result = await piAgentKernel.execute(settings, prompt, {
+  let transcriptSequence = 0;
+  let assistantSequence = 0;
+  let lastTranscriptAt = 0;
+  let nextCallRef = 0;
+  const frameTimes = new Map();
+  const turnCallRefs = new Map();
+  function callRef(id) {
+    if (typeof id !== 'string' || !id) return undefined;
+    if (!turnCallRefs.has(id)) turnCallRefs.set(id, ++nextCallRef);
+    return turnCallRefs.get(id);
+  }
+  const publishTranscript = (sequence, entries) => {
+    if (!operation || !entries.length) return;
+    if (!frameTimes.has(sequence)) frameTimes.set(sequence, Date.now());
+    emit('pi_transcript', {sequence, entries: entries.map(entry => ({...entry, at: frameTimes.get(sequence)}))});
+  };
+  function publishToolReceipt(name, status, content, code, call_ref, job) {
+    const raw = (content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
+    const text = boundedText(redact(raw), 32768);
+    let message_id;
+    if (status === 'ok' && ['broadcast', 'send_message', 'stop_working'].includes(name)) {
+      try { message_id = JSON.parse(job ? raw.slice(raw.indexOf('\n') + 1) : raw)?.id; }
+      catch { message_id = undefined; }
+    }
+    const safeCode = status === 'error' && typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code);
+    const job_id = typeof job === 'string' && /^\d{1,20}-\d{1,10}$/.test(job) ? job : undefined;
+    publishTranscript(++transcriptSequence, [{kind: 'tool_result', name, status, text, call_ref, job_id, message_id,
+      ...(safeCode ? {code} : {})}]);
+  }
+  function observeTranscript(event) {
+    if (!operation) return;
+    if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
+      emit('pi_transcript', {active_tool: event.type === 'tool_execution_start' ? event.toolName : null});
+    }
+    if (event.type === 'turn_start') {
+      assistantSequence = 0;
+      turnCallRefs.clear();
+    }
+    if ((event.type === 'message_update' || event.type === 'message_end') && event.message.role === 'assistant' &&
+      !event.message.teamAsyncEnvelope) {
+      const now = Date.now();
+      if (event.type === 'message_update' && now - lastTranscriptAt < 200) return;
+      const entries = event.message.content.flatMap(block => {
+        if (block.type === 'thinking' || block.type === 'text') {
+          const content = block.type === 'thinking' ? block.thinking : block.text;
+          return content ? [{kind: block.type, text: boundedText(redact(content), 262144)}] : [];
+        }
+        if (block.type !== 'toolCall') return [];
+        const call = block.async ? {async: true, arguments: block.arguments} : block.arguments;
+        return [{kind: 'tool', name: block.name, call_ref: callRef(block.id),
+          text: boundedText(JSON.stringify(redactValue(call)), 32768)}];
+      });
+      if (!entries.length) return;
+      assistantSequence ||= ++transcriptSequence;
+      lastTranscriptAt = now;
+      publishTranscript(assistantSequence, entries);
+    }
+    if (event.type === 'tool_execution_end') {
+      const queued = event.result?.details?.asyncQueued === true;
+      const status = event.skippedAfterStop || event.skippedAfterChannelConflict ? 'skipped'
+        : event.isError || event.result?.details?.ok === false ? 'error' : queued ? 'queued' : 'ok';
+      const code = event.invalidArguments ? toolFailure(event) : event.result?.details?.code;
+      publishToolReceipt(event.toolName, status, event.result?.content, code, callRef(event.toolCallId),
+        queued ? event.result.details.asyncJobId : undefined);
+    }
+  }
+  let classifiedFailure;
+  let acceptedInput;
+  let checkpoint;
+  function commitTurn(event) {
+    if (!nativeChat || !acceptedInput) return;
+    const {pending, cursors} = acceptedInput;
+    const entries = [];
+    const timestamp = new Date().toISOString();
+    const append = data => {
+      const entry = {...data, timestamp, id: randomUUID(), parentId: history.lastId};
+      history.lastId = entry.id;
+      entries.push(entry);
+      if (data.type === 'message') history.ids.push(entry.id);
+    };
+    for (const message of pending) append({type: 'message', message});
+    if (checkpoint) {
+      const firstKeptEntryId = history.ids[checkpoint.index];
+      if (!firstKeptEntryId) throw new Error('invalid compaction boundary');
+      append({type: 'compaction', firstKeptEntryId, summary: checkpoint.summary, automaticAt: Date.now()});
+      checkpoint = undefined;
+    }
+    for (const message of [event.message, ...event.toolResults]) append({type: 'message', message});
+    entries.at(-1).cursors = cursors;
+    emit('pi_history', {revision: history.revision++, entries: entries.map(entry => JSON.stringify(redactValue(entry))), jobs: outboundJobs});
+    acceptedInput = undefined;
+  }
+  const result = await piAgentKernel.execute(settings, runPrompt, {
     signal: controller.signal,
-    messages: [...preloadNext(), ...(replyMode === 'peer_message' ? [{
+    persistedCount: history.messages.length,
+    messages: [...history.messages, ...preloadNext(true), ...(replyMode === 'peer_message' ? [{
       role: 'user', content: [{type: 'text', text: '这是队友消息触发的轮次。无需向用户发言时，处理后调用 stop_working。'}],
       timestamp: Date.now(),
     }] : [])],
     preloadNext,
-    onProviderContext({messages}) {
-      for (const message of messages) {
+    onContextInput(messages) {
+      if (!operation) return;
+      for (const message of messages.filter(item => item.role !== 'system').slice(history.ids.length)) {
+        if (message.teamMessageId) {
+          publishTranscript(++transcriptSequence, [{kind: 'delivery', message_id: message.teamMessageId}]);
+        } else if (message.teamAsyncResult) {
+          publishToolReceipt(message.toolName, message.isError ? 'error' : 'ok',
+            message.content, message.teamAsyncError, undefined, message.teamAsyncResult);
+        }
+      }
+    },
+    onFailure(failure) { classifiedFailure = failure?.code; },
+    onProviderContext({messages}, result, canonical, raw) {
+      outboundJobs = messages.map(message => message.teamAsyncResult)
+        .filter(job => job && !acknowledgedJobs.has(job));
+      if (useProvider) emit('pi_usage', {tokens: result.usageKnown ? result.usage.input + result.usage.cacheRead
+        : Math.ceil(Buffer.byteLength(JSON.stringify(messages)) / 4)});
+      for (const message of canonical.messages) {
         chatCursor = Math.max(chatCursor, message.teamChatSeq ?? 0);
         broadcastCursor = Math.max(broadcastCursor, message.teamBroadcastSeq ?? 0);
       }
+      const input = raw.filter(message => message.role !== 'system');
+      acceptedInput = {pending: input.slice(history.ids.length),
+        cursors: {chatCursor, broadcastCursor, inboxCursor: cursor.inboxCursor}};
+      if (checkpoint) checkpoint.index = input.indexOf(checkpoint.firstKept);
     },
-    tools,
+    tools: background?.tools ?? tools,
+    ...(background ? {preloadToolResults} : {}),
     terminalTools: [terminal],
     ...(nativeChat ? {
-      recoverableTools: tools.map(tool => tool.name),
-      bareFinalReminder: '重要信息请显式调用 broadcast_to_team（audience=user）告知用户，否则调用 stop_working。',
+      bareFinalReminder: '重要信息请显式调用 broadcast（audience=user）告知用户，否则调用 stop_working。',
     } : {}),
     ...(useProvider ? {
       onProviderResponse: providerFailure.response,
+      onProviderError({code, detail, attempt, retries, wait}) {
+        assistantSequence = 0;
+        lastTranscriptAt = 0;
+        const action = wait ? `${wait / 1000} 秒后重试 ${attempt}/${retries}` : '不再重试';
+        const text = `第 ${attempt} 次请求失败 · ${code} · ${action}\n${detail}`;
+        publishTranscript(++transcriptSequence, [{kind: 'provider_error', code,
+          text: text.length > 32768 ? `${boundedText(text, 32768)}\n[错误信息已截断]` : text}]);
+      },
       streamProvider: true,
+      onCompacted: (_count, boundary) => { checkpoint = boundary; },
       beforeRequest: requireProviderCurrent,
       projectRoleMessages: promptPrefixRoles,
     } : {async transport(_url, request) {
@@ -234,7 +411,7 @@ try {
       emit('pi_context', {request: requests, messages: wire.messages.filter(message => message.role === 'user'),
         tools: wire.tools.map(entry => entry.function.name)});
       if (requests === 1) {
-        if (!wire.messages.some(message => message.role === 'user' && message.content === prompt)) {
+        if (!wire.messages.some(message => message.role === 'user' && message.content === runPrompt)) {
           throw new Error('Dispatch prompt missing from provider context');
         }
         return allowed.includes('fixture_probe') ? callReply('fixture_probe', {}, 'probe')
@@ -257,8 +434,21 @@ try {
       }
     }}),
     onEvent(event) {
+      observeTranscript(event);
       providerFailure.event(event);
+      if (event.type === 'turn_end' && !['error', 'aborted', 'length'].includes(event.message.stopReason)) {
+        commitTurn(event);
+        for (const job of outboundJobs) acknowledgedJobs.add(job);
+        outboundJobs = [];
+      }
       if (event.type === 'tool_execution_end') {
+        const forwarded = forwardedTools.delete(event.toolCallId);
+        const failed = event.isError || event.result?.details?.ok === false;
+        if (nativeChat && !forwarded && !event.result?.details?.asyncQueued &&
+            !event.skippedAfterStop && !event.skippedAfterChannelConflict &&
+            tools.some(tool => tool.name === event.toolName)) {
+          emit('pi_local_tool', {name: event.toolName, failure: failed ? toolFailure(event) : null});
+        }
         emit('pi_tool', {name: event.toolName, ok: !event.isError && event.result?.details?.ok === true});
       }
     },
@@ -267,10 +457,16 @@ try {
     status = 'cancelled';
   } else if (!shutdown && result.status === 'ended' &&
     (result.terminatedBy === terminal || nativeChat &&
-      (!result.terminatedBy || result.terminatedBy === 'satisfy_item'))) {
+      (!result.terminatedBy || result.terminatedBy === 'ask_for_confirmation'))) {
     if (useProvider) requireProviderCurrent();
     else requireCurrent();
-    emit('pi_cursors', {cursors: [chatCursor, cursor.inboxCursor, broadcastCursor]});
+    const cursors = [chatCursor, cursor.inboxCursor, broadcastCursor];
+    if (background?.pending()) {
+      if (await jobFrame('pi_detach', {}, {cursors})) await background.flush();
+      else throw new Error('control_stop');
+    } else {
+      emit('pi_cursors', {cursors});
+    }
     status = 'ended';
   } else if (!shutdown && useProvider && replyMode === 'manual_run' && providerFailure.isUnauthorized(result)) {
     requireProviderCurrent();
@@ -284,7 +480,11 @@ try {
     const code = result.error?.split(':')[0]?.trim();
     const current = isCurrent();
     const unknownTool = result.events?.some(event => event.type === 'tool_execution_end' && event.result?.details?.unknown === true);
-    reason = unknownTool ? 'unknown_outcome' : /^[a-z][a-z0-9_]{0,63}$/.test(code ?? '') ? code
+    reason = unknownTool ? 'unknown_outcome'
+      : gateScopeFailure ? gateScopeFailure
+      : classifiedFailure === 'provider_protocol_error' ? classifiedFailure
+      : classifiedFailure === 'provider_error' && !/^http_\d+$/.test(code ?? '') ? classifiedFailure
+      : /^[a-z][a-z0-9_]{0,63}$/.test(code ?? '') ? code
       : current === undefined ? 'runtime_busy' : current ? 'pi_failed' : 'tool_permission';
   }
 } catch (error) {

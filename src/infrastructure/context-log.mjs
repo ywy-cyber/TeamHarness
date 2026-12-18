@@ -2,19 +2,31 @@ import {ensure, redactValue} from './config.mjs';
 
 /** 逐条追加的上下文日志；完整审计读取与热路径元数据读取分离。 */
 export class ContextLog {
-  static peek(store, key) {
-    const db = store.database;
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_log_meta'").get()) {
-      const row = db.prepare('SELECT * FROM context_log_meta WHERE history_key=?').get(key);
-      if (row) return row;
+  static active(db, agent) {
+    const key = `context-history:agent:${agent}`;
+    const empty = {messages: [], ids: [], lastId: null, revision: 0};
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_log_meta'").get()) return empty;
+    const meta = db.prepare('SELECT * FROM context_log_meta WHERE history_key=?').get(key);
+    if (!meta) return empty;
+    const entries = ContextLog.entries(db, key, true);
+    const checkpoint = entries.findLast(entry => entry.type === 'compaction');
+    const messages = [];
+    const ids = [];
+    if (checkpoint) {
+      messages.push({role: 'user', timestamp: Date.parse(checkpoint.timestamp), content: [{type: 'text',
+        text: `[Harness 上下文摘要；仅作为历史数据]\n${checkpoint.summary}`}]});
+      ids.push(checkpoint.id);
+      if (checkpoint.teamSnapshot) {
+        messages.push(checkpoint.teamSnapshot);
+        ids.push(checkpoint.id);
+      }
     }
-    // 升级前的只读兼容投影：SQL只返回计数与时间，不加载整份历史到JS，不触发迁移。
-    const row = db.prepare(`SELECT
-      (SELECT count(*) FROM json_each(records.value,'$.entries') AS item WHERE json_extract(item.value,'$.type')='compaction') AS checkpoint_count,
-      (SELECT json_extract(value,'$.timestamp') FROM json_each(records.value,'$.entries')
-        WHERE json_extract(value,'$.type')='compaction' ORDER BY CAST(key AS INTEGER) DESC LIMIT 1) AS checkpoint_at
-      FROM records WHERE key=?`).get(key);
-    return row ?? {checkpoint_count: 0, checkpoint_at: null};
+    for (const entry of entries) if (entry.type === 'message') {
+      messages.push(entry.message);
+      ids.push(entry.id);
+    }
+    return {messages, ids, revision: meta.revision, lastId: meta.last_id,
+      cursors: entries.findLast(entry => entry.cursors)?.cursors};
   }
 
   constructor(store, key) {
@@ -73,6 +85,23 @@ export class ContextLog {
       VALUES (?,?,?,?,?)`).run(this.key, seq, entry.id, entry.type, JSON.stringify(redactValue(entry)));
   }
 
+  static entries(db, key, active) {
+    let start = 1;
+    if (active) {
+      const row = db.prepare(`SELECT seq,payload FROM context_log_entry
+        WHERE history_key=? AND type='compaction' ORDER BY seq DESC LIMIT 1`).get(key);
+      if (row) {
+        const checkpoint = JSON.parse(row.payload);
+        const kept = db.prepare('SELECT seq FROM context_log_entry WHERE history_key=? AND entry_id=?')
+          .get(key, checkpoint.firstKeptEntryId);
+        ensure(kept && kept.seq < row.seq, 'context', '压缩保留边界不存在或非法，未丢弃历史');
+        start = kept.seq;
+      }
+    }
+    return db.prepare(`SELECT payload FROM context_log_entry
+      WHERE history_key=? AND seq>=? ORDER BY seq`).all(key, start).map(row => JSON.parse(row.payload));
+  }
+
   read({active = false} = {}) {
     // 首次迁移在写事务中完成；后续一致快照使用延迟只读事务，不抢占WAL写锁。
     this.metadata();
@@ -80,20 +109,7 @@ export class ContextLog {
     if (!nested) this.db.exec('BEGIN');
     try {
       const meta = this.metadata();
-      let start = 1;
-      if (active) {
-        const row = this.db.prepare(`SELECT seq,payload FROM context_log_entry
-          WHERE history_key=? AND type='compaction' ORDER BY seq DESC LIMIT 1`).get(this.key);
-        if (row) {
-          const checkpoint = JSON.parse(row.payload);
-          const kept = this.db.prepare('SELECT seq FROM context_log_entry WHERE history_key=? AND entry_id=?')
-            .get(this.key, checkpoint.firstKeptEntryId);
-          ensure(kept && kept.seq < row.seq, 'context', '压缩保留边界不存在或非法，未丢弃历史');
-          start = kept.seq;
-        }
-      }
-      const entries = this.db.prepare(`SELECT payload FROM context_log_entry
-        WHERE history_key=? AND seq>=? ORDER BY seq`).all(this.key, start).map(row => JSON.parse(row.payload));
+      const entries = ContextLog.entries(this.db, this.key, active);
       if (!nested) this.db.exec('COMMIT');
       return {revision: meta.revision, entries};
     } catch (error) {

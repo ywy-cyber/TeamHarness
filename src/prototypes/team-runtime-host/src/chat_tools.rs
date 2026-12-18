@@ -2,32 +2,40 @@ use crate::{GENERATION, Host, audit, full_access, now, permission, sqlite::Value
     workspace_prompt};
 use serde_json::{Value, json};
 use std::{
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 use teamharness_permission_policy as policy;
 
 #[path = "direct_tools.rs"]
 mod direct_tools;
-#[path = "handoff.rs"]
-mod handoff;
-#[path = "ledger_tools.rs"]
-mod ledger_tools;
 
-/// 已启动但尚未收尾的 `exec`：宿主把它挂在主循环上轮询，等待期间仍能服务其他成员。
+/// 已启动但尚未收尾的 `bash`：宿主把它挂在主循环上轮询，等待期间仍能服务其他成员。
 pub struct PendingExec {
     pub dispatch: i64,
     pub actor: String,
-    target: String,
-    pub child: Child,
+    child: Child,
     pub deadline: Instant,
     #[cfg(unix)]
     output: [Vec<u8>; 2],
     #[cfg(unix)]
     output_error: Option<&'static str>,
+    truncated: bool,
+    sandboxed: bool,
 }
 
 impl PendingExec {
+    fn terminate_group(&self) {
+        #[cfg(unix)]
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
+    }
+
+    pub fn terminate(&mut self) {
+        self.terminate_group();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub fn ready(&mut self) -> bool {
         #[cfg(unix)]
         if let Err(error) = self.drain() {
@@ -46,18 +54,21 @@ impl PendingExec {
             self.child.stdout.as_mut().map(|pipe| pipe as &mut dyn Read),
             self.child.stderr.as_mut().map(|pipe| pipe as &mut dyn Read),
         ];
-        let mut total = self.output.iter().map(Vec::len).sum::<usize>();
         for (stream, output) in streams.into_iter().zip(&mut self.output) {
             let Some(stream) = stream else { continue };
-            loop {
+            for _ in 0..64 {
                 match stream.read(&mut buf) {
                     Ok(0) => break,
                     Ok(size) => {
-                        total += size;
-                        if total > 20_000 { return Err("output_limit"); }
+                        let excess = (output.len() + size).saturating_sub(16 * 1024);
+                        if excess > 0 {
+                            output.drain(..excess);
+                            self.truncated = true;
+                        }
                         output.extend_from_slice(&buf[..size]);
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => return Err("exec_failed"),
                 }
             }
@@ -71,23 +82,21 @@ pub enum Outcome {
     Pending(PendingExec),
 }
 
-/// `defer` 为真时 `exec` 只做授权与启动，由调用方轮询收尾，避免一条慢命令卡住整个宿主。
+/// `defer` 为真时 `bash` 只做授权与启动，由调用方轮询收尾，避免一条慢命令卡住整个宿主。
 pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Value, observed: i64,
-    defer: bool) -> Result<Outcome, String> {
+    defer: bool, job: Option<&str>) -> Result<Outcome, String> {
+    let background = job.is_some();
     if !host.children.contains_key(&dispatch) || observed < 0 ||
         !(1..=128).contains(&call_id.len()) ||
         !call_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)) {
         return Err("tool_permission".into());
-    }
-    if matches!(name, "satisfy_item" | "review_item") {
-        return crate::control::worker_review(host, dispatch, name, args).map(Outcome::Done);
     }
     if name == "read" {
         let actor = claimed_actor(host, dispatch)?;
         return read_tool(host, dispatch, &actor, args).map(Outcome::Done);
     }
     // 写工具（含提示词改写与自我反省）在 claim 失效时也要留一条 denied 审计。
-    if matches!(name, "write" | "edit" | "exec" | workspace_prompt::UPDATE_TOOL | workspace_prompt::SELF_REVIEW_TOOL) {
+    if matches!(name, "write" | "edit" | "bash") {
         let target = requested_target(name, args);
         let actor = match claimed_actor(host, dispatch) {
             Ok(actor) => actor,
@@ -97,29 +106,88 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
                 return Err(error);
             }
         };
-        if name == "exec" && defer {
+        if name == "bash" && defer {
             return exec_begin(host, dispatch, &actor, args).map(Outcome::Pending);
         }
         return match name {
             "write" => write_tool(host, dispatch, &actor, args),
             "edit" => edit_tool(host, dispatch, &actor, args),
-            "exec" => exec_tool(host, dispatch, &actor, args),
-            _ => prompt_tool(host, dispatch, &actor, name, args),
+            "bash" => exec_tool(host, dispatch, &actor, args),
+            _ => unreachable!(),
         }.map(Outcome::Done);
     }
+    let formatted;
+    let args = if matches!(name, "send_message" | "broadcast") {
+        if (name == "broadcast") != args.get("audience").is_some() { return Err("arguments".into()); }
+        formatted = format_message(args)?;
+        &formatted
+    } else { args };
     host.db.immediate(|| {
         let db = &host.db;
         let actor = claimed_actor(host, dispatch)?;
+        if name == "ask_for_confirmation" {
+            return crate::questions::ask(db,dispatch,&actor,args,job);
+        }
+        let blocked_report = name=="broadcast" && args["audience"]=="user" && args["text"].as_str().is_some_and(|body| {
+            let structured=serde_json::from_str::<Value>(body).ok();
+            structured.as_ref().and_then(|value|value["text"].as_str()).unwrap_or(body).trim_start().starts_with("[GOAL_BLOCKED]")
+        });
+        if blocked_report {
+            if let Some(message)=crate::questions::restriction(db,dispatch,false)? {
+                return Ok(json!({"decision":message,"rejected":true}));
+            }
+        }
         match name {
-            "broadcast_to_team" => broadcast(host, dispatch, &actor, call_id, args, observed),
-            "handoff" => handoff::run_in_transaction(db, host.team(), &actor, args, now()),
-            "stop_working" => stop(host, dispatch, &actor, args),
-            "send_message_to_team_member" | "reply_message" =>
-                direct_tools::run(host, dispatch, &actor, name, call_id, args),
-            "team_event" | "team_task" => ledger_tools::run(host, &actor, name, args),
+            "broadcast" => broadcast(host, dispatch, &actor, call_id, args, observed, background),
+            "stop_working" => stop(host, dispatch, &actor, call_id, args, background),
+            "send_message" =>
+                direct_tools::run(host, dispatch, &actor, call_id, args),
             _ => Err("tool_permission".into()),
         }
     }).map(Outcome::Done)
+}
+
+fn format_message(input: &Value) -> Result<Value, String> {
+    let mut args = input.clone();
+    let fields = args.as_object_mut().ok_or("arguments")?;
+    if fields.get("audience").is_some_and(|value| value != "user" && value != "team") {
+        return Err("arguments".into());
+    }
+    if ["audience", "targets", "reply_to"].iter().filter(|key| fields.contains_key(**key)).count() != 1 {
+        return Err("arguments".into());
+    }
+    if ["type", "subject", "references", "evidence"].iter().any(|key| fields.contains_key(*key)) {
+        let mut content = json!({});
+        for key in ["type", "subject", "text", "references", "evidence"] {
+            if let Some(value) = fields.remove(key) { content[key] = value; }
+        }
+        let broadcast = fields.contains_key("audience");
+        let valid_type = if broadcast {
+            matches!(content["type"].as_str(), Some("chat" | "update" | "private"))
+        } else {
+            matches!(content["type"].as_str(), Some("request" | "feedback" | "proposal" | "decision" | "update" | "question"))
+        };
+        if content["type"] == "private" {
+            if fields.get("audience") != Some(&json!("user")) { return Err("arguments".into()); }
+            fields.insert("audience".into(), json!("private"));
+        }
+        if !valid_type ||
+            content["text"].as_str().is_none_or(|text| text.trim().is_empty()) ||
+            (content.get("subject").is_some() || (!broadcast && !fields.contains_key("reply_to"))) &&
+            content["subject"].as_str().is_none_or(|text| text.trim().is_empty() || text.len()>512) {
+            return Err("arguments".into());
+        }
+        for key in ["references", "evidence"] {
+            if let Some(value) = content.get(key) {
+                let items = value.as_array().ok_or("arguments")?;
+                if items.len()>32 || items.iter().any(|item| item.as_str().is_none_or(|text| text.trim().is_empty() || text.len()>2048)) {
+                    return Err("arguments".into());
+                }
+            }
+        }
+        fields.insert("text".into(), Value::String(content.to_string()));
+    }
+    Ok(args)
 }
 
 fn claimed_actor(host: &Host<'_>, dispatch: i64) -> Result<String, String> {
@@ -160,7 +228,7 @@ fn write_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
         let bytes = if permission::effective(host)? == policy::Mode::FullAccess {
             full_access::write(root.path(), relative, content.as_bytes())?
         } else {
-            root.write(relative, content.as_bytes())?
+            root.write(relative, content.as_bytes(), crate::workspace_write::WriteMode::Parents)?
         };
         authorize_tool(host, dispatch, actor, "write")?;
         Ok(json!({"path":relative, "bytes":bytes}))
@@ -179,6 +247,17 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
     let replacement = args.get("replacement").and_then(Value::as_str).ok_or("arguments")?;
     let outcome = (|| {
         authorize_tool(host, dispatch, actor, "edit")?;
+        if crate::session_config::load(&host.db, host.session())
+            .map_err(|error| if error.starts_with("config:") { "path".to_owned() } else { error })?
+            .is_some_and(|config|
+            config.workspace_prompt.values().any(|path| path == relative)) {
+            let target = workspace_prompt::target(host, actor).map_err(|(code, _)| code.to_owned())?;
+            if target.filename != relative { return Err("tool_permission".into()); }
+            if target.content.matches(old).count() != 1 { return Err("edit_mismatch".into()); }
+            let content = target.content.replacen(old, replacement, 1);
+            return workspace_prompt::commit(host, actor, &target, &content, "update", "edit")
+                .map_err(|(code, _)| code.to_owned());
+        }
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let full = permission::effective(host)? == policy::Mode::FullAccess;
         let original = if full {
@@ -191,91 +270,105 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
         let bytes = if full {
             full_access::write(root.path(), relative, updated.as_bytes())?
         } else {
-            root.write(relative, updated.as_bytes())?
+            root.write(relative, updated.as_bytes(), crate::workspace_write::WriteMode::Existing)?
         };
         authorize_tool(host, dispatch, actor, "edit")?;
+        if crate::session_config::load(&host.db, host.session())
+            .map_err(|error| if error.starts_with("config:") { "path".to_owned() } else { error })?
+            .is_some_and(|config|
+            config.workspace_prompt.values().any(|path| path == relative)) {
+            let target = workspace_prompt::target(host, actor).map_err(|(code, _)| code.to_owned())?;
+            if target.filename != relative { return Err("tool_permission".into()); }
+            if target.content.matches(old).count() != 1 { return Err("edit_mismatch".into()); }
+            let content = target.content.replacen(old, replacement, 1);
+            return workspace_prompt::commit(host, actor, &target, &content, "update", "edit")
+                .map_err(|(code, _)| code.to_owned());
+        }
         Ok(json!({"path":relative, "changed":true, "bytes":bytes}))
     })();
     audited(host, actor, "edit", relative, outcome)
 }
 
-/// `exec`：档位 + 白名单 + 禁解释器；`full-access` 不再查白名单但仍是"非交互"执行
-/// （stdin 恒为 /dev/null、不开 pty、5 秒超时、输出 20KB 上限）。
 fn exec_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Value, String> {
     let mut pending = exec_begin(host, dispatch, actor, args)?;
     while !pending.ready() {
         std::thread::sleep(Duration::from_millis(10));
     }
-    exec_finish(host, pending)
+    exec_finish(host, pending, false)
 }
 
 fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<PendingExec, String> {
-    let target = exec_target_of(args)?;
     let started = (|| {
-        let (command, argv) = exec_arguments(args)?;
-        authorize_tool(host, dispatch, actor, "exec")?;
+        let (script, timeout) = bash_arguments(args)?;
+        authorize_tool(host, dispatch, actor, "bash")?;
         let mode = permission::effective(host)?;
-        policy::exec_allowed(mode, &command, &argv, &policy::exec_allowlist_for(mode))?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
-        let mut child = Command::new(&command).args(&argv).current_dir(root.path())
-            .env_clear().env("PATH", "/usr/bin:/bin").stdin(Stdio::null())
+        let sandboxed = mode == policy::Mode::WorkspaceWrite;
+        let mut child = crate::bash::command(mode, root, script)?.stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().map_err(|_| "exec_failed".to_owned())?;
+            .spawn().map_err(|_| if sandboxed { "sandbox_unavailable" } else { "exec_failed" }.to_owned())?;
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             let output = child.stdout.as_ref().unwrap().as_raw_fd();
             let error = child.stderr.as_ref().unwrap().as_raw_fd();
             if [output, error].into_iter().any(|fd| unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0) {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("exec_failed".to_owned());
             }
         }
-        Ok(child)
+        Ok((child, timeout, sandboxed))
     })();
     match started {
-        Ok(child) => Ok(PendingExec {dispatch, actor: actor.to_owned(), target,
-            child, deadline: Instant::now() + Duration::from_secs(5),
+        Ok((child, timeout, sandboxed)) => Ok(PendingExec {dispatch, actor: actor.to_owned(),
+            child, deadline: Instant::now() + timeout, truncated: false, sandboxed,
             #[cfg(unix)] output: Default::default(), #[cfg(unix)] output_error: None}),
-        Err(error) => audited(host, actor, "exec", &target, Err(error)).map(|_| unreachable!()),
+        Err(error) => audited(host, actor, "bash", "", Err(error)).map(|_| unreachable!()),
     }
 }
 
-fn exec_arguments(args: &Value) -> Result<(String, Vec<String>), String> {
+fn bash_arguments(args: &Value) -> Result<(&str, Duration), String> {
     let args = args.as_object().ok_or("arguments")?;
-    if args.len() != 2 { return Err("arguments".into()); }
-    let command = args.get("command").and_then(Value::as_str).ok_or("arguments")?.to_owned();
-    let argv: Vec<String> = args.get("args").and_then(Value::as_array).ok_or("arguments")?
-        .iter().map(|value| value.as_str().map(str::to_owned).ok_or("arguments".into()))
-        .collect::<Result<_, String>>()?;
-    Ok((command, argv))
+    if args.keys().any(|key| !matches!(key.as_str(), "command" | "timeout")) { return Err("arguments".into()); }
+    let command = args.get("command").and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= 32_768 && !text.contains('\0')).ok_or("arguments")?;
+    let timeout = match args.get("timeout") {
+        None => 120,
+        Some(value) => value.as_u64().filter(|seconds| (1..=600).contains(seconds)).ok_or("arguments")?,
+    };
+    Ok((command, Duration::from_secs(timeout)))
 }
 
-fn exec_target_of(args: &Value) -> Result<String, String> {
-    let (command, argv) = exec_arguments(args)?;
-    Ok(exec_target(&command, &argv))
-}
-
-/// 收尾一个已启动的 `exec`：退出即取输出，超过截止时间即杀进程并报 `tool_timeout`。
-pub fn exec_finish(host: &Host<'_>, mut pending: PendingExec) -> Result<Value, String> {
-    let target = pending.target.clone();
+/// 收尾一个已启动的 `bash`：退出即取输出，超过截止时间即杀进程并报 `tool_timeout`。
+pub fn exec_finish(host: &Host<'_>, mut pending: PendingExec, background: bool) -> Result<Value, String> {
     let actor = pending.actor.clone();
     #[cfg(unix)]
     if let Some(code) = pending.output_error {
-        let _ = pending.child.kill();
-        let _ = pending.child.wait();
-        return audited(host, &actor, "exec", &target, Err(code.into()));
+        pending.terminate();
+        return audited(host, &actor, "bash", "", Err(code.into()));
     }
     let finished = pending.child.try_wait().map_err(|_| "exec_failed".to_owned());
     let outcome = match finished {
         Ok(None) => {
-            let _ = pending.child.kill();
-            let _ = pending.child.wait();
+            pending.terminate();
             Err("tool_timeout".to_owned())
         }
         Ok(Some(status)) => (|| {
-            authorize_tool(host, pending.dispatch, &actor, "exec")?;
+            pending.terminate_group();
+            if background {
+                if host.db.integer(GENERATION, &[])?.unwrap_or(0) != host.generation ||
+                    host.db.integer(c"SELECT 1 FROM ledger_roster WHERE team_id=? AND agent=? AND active=1",
+                        &[Text(host.team()), Text(&actor)])? != Some(1) ||
+                    !host.workspace_read.as_ref().is_some_and(|root| root.still_pinned()) ||
+                    (!pending.sandboxed && permission::effective(host)? != policy::Mode::FullAccess) {
+                    return Err("tool_permission".into());
+                }
+                require_tool_grant(host, &actor, "bash")?;
+            } else {
+                authorize_tool(host, pending.dispatch, &actor, "bash")?;
+            }
             #[cfg(unix)]
             let (stdout, stderr, status) = {
                 pending.drain()?;
@@ -288,36 +381,27 @@ pub fn exec_finish(host: &Host<'_>, mut pending: PendingExec) -> Result<Value, S
                 let output = pending.child.wait_with_output().map_err(|_| "exec_failed".to_owned())?;
                 (output.stdout, output.stderr, output.status)
             };
-            if stdout.len() + stderr.len() > 20_000 { return Err("output_limit".to_owned()); }
-            if !status.success() { return Err("exec_failed".to_owned()); }
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            if pending.sandboxed && !status.success() && stderr_text.lines().any(|line|
+                line.starts_with("sandbox-exec:") || line.starts_with("bwrap:")) {
+                return Err("sandbox_unavailable".into());
+            }
             Ok(json!({"stdout":String::from_utf8_lossy(&stdout).to_string(),
-                "stderr":String::from_utf8_lossy(&stderr).to_string(),
+                "stderr":stderr_text,
                 "exit":status.code().unwrap_or(-1), "stopped":true,
-                "bytes":stdout.len() + stderr.len()}))
+                "truncated":pending.truncated,"bytes":stdout.len() + stderr.len()}))
         })(),
-        Err(error) => Err(error),
+        Err(error) => { pending.terminate(); Err(error) },
     };
-    audited(host, &actor, "exec", &target, outcome)
-}
-
-/// 提示词工具：`update_workspace_prompt` / `self_review` 与 write 同档位，归属与大小校验
-/// 都在 `workspace_prompt` 里，这里只负责授权、审计与错误码收敛。
-fn prompt_tool(host: &Host<'_>, dispatch: i64, actor: &str, name: &str, args: &Value) -> Result<Value, String> {
-    let target = workspace_prompt::declared_filename(host, actor);
-    let outcome = (|| -> Result<Value, (&'static str, String)> {
-        authorize_tool(host, dispatch, actor, name).map_err(|error| (static_code(&error), error))?;
-        if name == workspace_prompt::UPDATE_TOOL {
-            workspace_prompt::update(host, actor, args)
-        } else {
-            workspace_prompt::self_review(host, actor, args)
+    // Nonzero exit is a known command outcome, not a failed launch. Keep the
+    // bounded output for the caller (e.g. du emits partial sizes and exits 1).
+    if let Ok(value) = &outcome {
+        if value["exit"] != 0 {
+            audit_write(host, &actor, "bash", "", value["bytes"].as_i64().unwrap_or(0), "allowed", "exec_failed")?;
+            return outcome;
         }
-    })();
-    let (decision, bytes, reason) = match &outcome {
-        Ok(value) => ("allowed", value["bytes"].as_i64().unwrap_or(0), ""),
-        Err((code, _)) => ("denied", 0, *code),
-    };
-    audit_write(host, actor, name, &target, bytes, decision, reason)?;
-    outcome.map_err(|(code, _)| code.to_owned())
+    }
+    audited(host, &actor, "bash", "", outcome)
 }
 
 /// 审计落点：每次写类尝试都恰写一行；审计写不进去就整单失败（不静默丢审计）。
@@ -345,24 +429,12 @@ fn dispatched_agent(host: &Host<'_>, dispatch: i64) -> String {
         .unwrap_or_default()
 }
 
-/// 审计里的目标：写/编辑是路径，exec 是命令行（截断到 4096 字符），提示词工具按参数推断。
+/// 只从写入和编辑的参数中取审计目标，不把 Bash 命令文本写入审计。
 fn requested_target(tool: &str, args: &Value) -> String {
     match tool {
         "write" | "edit" => args["path"].as_str().unwrap_or_default().chars().take(4096).collect(),
-        "exec" => args["command"].as_str().map(|command| command.chars().take(4096).collect())
-            .unwrap_or_default(),
         _ => String::new(),
     }
-}
-
-fn exec_target(command: &str, args: &[String]) -> String {
-    let mut target = command.to_owned();
-    for argument in args {
-        if target.len() + argument.len() + 1 > 4096 { break; }
-        target.push(' ');
-        target.push_str(argument);
-    }
-    target
 }
 
 /// 把宿主内部的字符串错误收敛到固定错误码集合（与 `main::tool_error_code` 同源语义）。
@@ -370,7 +442,6 @@ fn static_code(error: &str) -> &'static str {
     match error {
         "arguments" => "arguments",
         "message" => "message",
-        "handoff" => "handoff",
         "targets" => "targets",
         "tool_permission" => "tool_permission",
         "prompt_target_missing" => "prompt_target_missing",
@@ -378,7 +449,6 @@ fn static_code(error: &str) -> &'static str {
         "control_stop" => "control_stop",
         "permission" => "permission",
         "evidence" => "evidence",
-        "self_review" => "self_review",
         "review_pending" => "review_pending",
         "review" => "review",
         "event" => "event",
@@ -388,6 +458,7 @@ fn static_code(error: &str) -> &'static str {
         "not_text" => "not_text",
         "exec_denied" => "exec_denied",
         "exec_failed" => "exec_failed",
+        "sandbox_unavailable" => "sandbox_unavailable",
         "tool_timeout" => "tool_timeout",
         "edit_mismatch" => "edit_mismatch",
         "runtime_busy" => "runtime_busy",
@@ -399,6 +470,10 @@ fn static_code(error: &str) -> &'static str {
 /// 唯一的工具授权闸门：当前 claim + 代次 + 共享过滤函数给出的授予集合。
 fn authorize_tool(host: &Host<'_>, dispatch: i64, agent: &str, tool: &str) -> Result<(), String> {
     claim_gate(&host.db, host.team(), dispatch, host.generation, host.owner, agent)?;
+    require_tool_grant(host, agent, tool)
+}
+
+fn require_tool_grant(host: &Host<'_>, agent: &str, tool: &str) -> Result<(), String> {
     if !permission::grants(host, agent)?.iter().any(|name| name == tool) {
         return Err("tool_permission".into());
     }
@@ -424,7 +499,7 @@ fn claim_gate(db: &crate::sqlite::Database, team: &str, dispatch: i64, generatio
     Ok(())
 }
 
-fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, observed: i64)
+fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, observed: i64, background: bool)
     -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments")?;
     if args.keys().any(|key| !matches!(key.as_str(), "text" | "audience")) {
@@ -434,13 +509,15 @@ fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &
         .filter(|text| !text.is_empty() && !text.contains('\0') && text.encode_utf16().count() <= 20_000)
         .ok_or("message")?;
     let kind = match args.get("audience") {
-        None => "team_broadcast",
         Some(value) if value == "team" => "team_broadcast",
         Some(value) if value == "user" => "speech",
+        Some(value) if value == "private" => "private_user",
+        Some(value) if value == "stop_update" => "speech",
         _ => return Err("arguments".into()),
     };
     let db = &host.db;
-    let prefix = format!("r4:{dispatch}:");
+    let stopping = args["audience"] == "stop_update";
+    let prefix = if stopping { format!("stop:{dispatch}:") } else { format!("r4:{dispatch}:") };
     let external = format!("{prefix}{call_id}");
     let previous = db.text(c"SELECT coalesce((SELECT s.payload FROM stream s
         JOIN ledger_message m ON m.id=s.ref_id AND m.team_id=s.team_id
@@ -453,74 +530,69 @@ fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &
         if message["body"] != body || message["kind"] != kind { return Err("tool_permission".into()); }
         return Ok(message.clone());
     }
-    if kind == "speech" {
-        let greeting = db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND json_extract(context,'$.replyMode')='greeting'",
-            &[Integer(dispatch)])? == Some(1);
-        let public_after = db.text(c"SELECT coalesce((SELECT json_object('seq',s.seq,'at',s.at,'source',m.source,'body',m.body)
+    if kind != "private_user" && !stopping {
+        let public_after = db.text(c"SELECT coalesce((SELECT json_object('seq',s.seq,'source',m.source,'kind',s.kind)
             FROM stream s JOIN ledger_message m ON m.id=s.ref_id AND m.team_id=s.team_id
-            WHERE s.team_id=? AND s.kind='speech' AND s.seq>? AND m.source<>?
+            WHERE s.team_id=? AND s.kind IN ('team_broadcast','speech') AND s.seq>? AND m.source<>?
+            AND coalesce(m.external_id,'') NOT GLOB 'stop:*'
             AND EXISTS(SELECT 1 FROM json_each(m.targets) WHERE value=?)
             ORDER BY s.seq LIMIT 1),'null')", &[Text(host.team()), Integer(observed), Text(actor), Text(actor)])?;
         let winner: Value = serde_json::from_str(&public_after).map_err(|error| error.to_string())?;
-        if !greeting && !winner.is_null() {
-            let source = winner["source"].as_str().ok_or("message")?;
-            let text = format!("[speech #{}] Agent {source} 向用户回复\n{}", winner["seq"],
-                winner["body"].as_str().ok_or("message")?);
-            return Ok(json!({"channelConflict":{"source":source,"message":{"role":"user",
-                "timestamp":winner["at"],"teamBroadcastSeq":winner["seq"],"content":[{"type":"text","text":text}]}}}));
+        if !winner.is_null() {
+            if !background {
+                db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.deferredConflict',json(?)) WHERE id=?",
+                    &[Text(&json!({"seq":winner["seq"],"call":call_id}).to_string()), Integer(dispatch)])?;
+            }
+            return Ok(json!({"channelConflict":winner}));
         }
     }
-    let targets = db.text(c"SELECT json_group_array(agent) FROM
+    let targets = if kind == "private_user" { "[]".to_owned() } else { db.text(c"SELECT json_group_array(agent) FROM
         (SELECT agent FROM ledger_roster WHERE team_id=? AND active=1 AND agent<>? ORDER BY agent)",
-        &[Text(host.team()), Text(actor)])?;
-    let (task, event) = if kind == "speech" && host.operations_pi.is_some() {
-        let context: Value = serde_json::from_str(&db.text(c"SELECT context FROM team_dispatch WHERE id=?",
-            &[Integer(dispatch)])?).map_err(|error| error.to_string())?;
-        let event = if let Some(id) = context["eventId"].as_str().filter(|id| !id.is_empty()) {
-            let event = ledger_tools::run(host, actor, "team_event", &json!({"action":"get","event_id":id}))?;
-            if event.is_null() { return Err("not_found".into()); }
-            event
-        } else { Value::Null };
-        let requested = context["taskId"].as_str().filter(|id| !id.is_empty());
-        let attached = event["task_id"].as_str();
-        if requested.zip(attached).is_some_and(|(task, attached)| task != attached) { return Err("message".into()); }
-        let task = if let Some(id) = requested.or(attached) {
-            let task = ledger_tools::run(host, actor, "team_task", &json!({"action":"get","task_id":id}))?;
-            if task.is_null() { return Err("not_found".into()); }
-            task
-        } else { Value::Null };
-        (task, event)
-    } else { (Value::Null, Value::Null) };
-    let task_id = task["id"].as_str().unwrap_or_default();
-    let event_id = event["id"].as_str().unwrap_or_default();
+        &[Text(host.team()), Text(actor)])? };
     let counter = db.integer(c"SELECT value FROM ledger_counter WHERE name='M'", &[])?.unwrap_or(0)
         .checked_add(1).filter(|value| (1..=9_007_199_254_740_991).contains(value)).ok_or("message_counter")?;
     let id = format!("M-{counter:04}");
     let at = now();
     db.run(c"INSERT INTO ledger_counter(name,value) VALUES('M',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
         &[Integer(counter)])?;
-    db.run(c"INSERT INTO ledger_message(id,team_id,kind,source,targets,task_id,event_id,points,body,created_at,external_id)
-        VALUES (?,?,?,?,?,nullif(?,''),nullif(?,''),'[]',?,?,?)", &[Text(&id), Text(host.team()), Text(kind), Text(actor),
-        Text(&targets), Text(task_id), Text(event_id), Text(body), Integer(at), Text(&external)])?;
+    db.run(c"INSERT INTO ledger_message(id,team_id,kind,source,targets,points,body,created_at,external_id)
+        VALUES (?,?,?,?,?,'[]',?,?,?)", &[Text(&id), Text(host.team()), Text(kind), Text(actor),
+        Text(&targets), Text(body), Integer(at), Text(&external)])?;
     let seq = db.integer(c"SELECT last_insert_rowid()", &[])?.ok_or("message_sequence")?;
     let targets: Vec<String> = serde_json::from_str(&targets).map_err(|error| error.to_string())?;
     let message = json!({"seq":seq,"id":id,"team_id":host.team(),"kind":kind,"source":actor,"targets":targets,
-        "task_id":task["id"],"event_id":event["id"],"reply_to":null,"points":[],"body":body,"created_at":at,"external_id":external});
-    let summary = if kind == "speech" { format!("{actor} 向用户回复") } else { format!("{actor} 在群聊发言") };
+        "reply_to":null,"points":[],"body":body,"created_at":at,"external_id":external});
+    let summary = match kind {
+        "private_user" => format!("{actor} 私信用户"),
+        "speech" => format!("{actor} 向用户回复"),
+        _ => format!("{actor} 在群聊发言"),
+    };
     let indexed = format!("{kind}\n{id}\n{actor}\n{}\n{body}\n{summary}", targets.join(" "));
-    let payload = json!({"message":message,"task":task,"event":event}).to_string();
-    db.run(c"INSERT INTO stream(team_id,kind,ref_id,task_id,event_id,source,summary,index_text,payload,at)
-        VALUES (?,?,?,nullif(?,''),nullif(?,''),?,?,?,?,?)", &[Text(host.team()), Text(kind), Text(&id),
-        Text(task_id), Text(event_id), Text(actor), Text(&summary), Text(&indexed), Text(&payload), Integer(at)])?;
+    let payload = json!({"message":message}).to_string();
+    db.run(c"INSERT INTO stream(team_id,kind,ref_id,source,summary,index_text,payload,at)
+        VALUES (?,?,?,?,?,?,?,?)", &[Text(host.team()), Text(kind), Text(&id),
+        Text(actor), Text(&summary), Text(&indexed), Text(&payload), Integer(at)])?;
     let stream = db.integer(c"SELECT last_insert_rowid()", &[])?.ok_or("message_sequence")?;
-    db.run(c"INSERT INTO ledger_search(rowid,index_text,kind,ref_id,task_id,event_id) VALUES (?,?,?,?,nullif(?,''),nullif(?,''))",
-        &[Integer(stream), Text(&indexed), Text(kind), Text(&id), Text(task_id), Text(event_id)])?;
+    if kind == "private_user" { return Ok(message); }
+    db.run(c"INSERT INTO ledger_search(rowid,index_text,kind,ref_id) VALUES (?,?,?,?)",
+        &[Integer(stream), Text(&indexed), Text(kind), Text(&id)])?;
+    let delivery = if kind == "team_broadcast" { crate::delivery::Delivery::Preload }
+        else { crate::delivery::Delivery::Deferred };
+    let policy = crate::questions::policy_goal(db,dispatch)?;
+    if kind == "speech" && !stopping {
+        crate::goals::resume_member(db, host.generation, &policy, actor, body)?;
+    }
+    for target in &targets {
+        crate::delivery::enqueue(db, host.generation, target, delivery,
+            json!({"replyMode":"peer_message","broadcastSeq":stream,"policyGoal":policy}))?;
+    }
     Ok(message)
 }
 
-fn stop(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Value, String> {
-    if args.as_object().is_none_or(|object| object.len() != 2) || args["action"] != "stop" ||
-        args["reason"].as_str().is_none_or(|reason| reason.trim().is_empty() || reason.len() > 20_000) {
+fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, background: bool) -> Result<Value, String> {
+    let fields = args.as_object().ok_or("arguments")?;
+    if fields.len() != 1 ||
+        args["reason"].as_str().is_none_or(|reason| reason.trim().is_empty() || reason.contains('\0') || reason.len() > 20_000) {
         return Err("arguments".into());
     }
     let db = &host.db;
@@ -531,6 +603,12 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Val
         Text(&prefix), Text(&prefix)])? == Some(1) {
         return Err("greeting_reply_required".into());
     }
+    if background {
+        return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
+    }
+    let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
+    let publication = broadcast(host, dispatch, actor, call_id,
+        &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;
     let at = now();
     db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at) VALUES(?,?,'idle',?)
@@ -539,7 +617,9 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Val
     let state = db.text(c"SELECT json_object('team_id',team_id,'agent',agent,'chat_cursor',chat_cursor,
         'inbox_cursor',inbox_cursor,'state',state,'updated_at',updated_at)
         FROM ledger_agent_state WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
-    serde_json::from_str(&state).map_err(|error| error.to_string())
+    let mut result: Value = serde_json::from_str(&state).map_err(|error| error.to_string())?;
+    result["id"] = publication["id"].clone();
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -593,7 +673,7 @@ mod tests {
         assert_eq!(policy::granted_tools(policy::Mode::ReadOnly, &profile, None), vec!["read"]);
         assert_eq!(policy::granted_tools(policy::Mode::WorkspaceWrite, &profile, None)[0], "read");
         assert!(policy::granted_tools(policy::Mode::WorkspaceWrite, &profile, None).contains(&"write".to_owned()));
-        assert!(!policy::granted_tools(policy::Mode::FullAccess, &profile, None).contains(&"bash".to_owned()));
+        assert!(policy::granted_tools(policy::Mode::FullAccess, &profile, None).contains(&"bash".to_owned()));
         assert_eq!(policy::granted_tools(policy::Mode::FullAccess, &profile, Some(&vec!["read".to_owned()])),
             vec!["read"]);
     }

@@ -1,14 +1,33 @@
 import {lstatSync, realpathSync} from 'node:fs';
 import {basename, dirname, extname, resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {TeamService} from '../../application/team-service.mjs';
 import {Ledger} from '../../infrastructure/ledger.mjs';
+import {ContextLog} from '../../infrastructure/context-log.mjs';
 
 const savedName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.sqlite$/;
 
+function defaultPrompt(agent, replyMode) {
+  if (replyMode === 'greeting') return `你是 Agent ${agent}。每位 Agent 都要单独回应用户刚发出的问候，队友的答复不能代替你的。调用 broadcast（audience=user），用用户的语言简短回应，成功后调用 stop_working。`;
+  return [
+    `你是Agent ${agent}。请根据当前上下文推进工作。`,
+    replyMode === 'user_chat' ? '用户直接向你提问时，用 broadcast（audience=user）显式作答，再结束本轮。' : '',
+    '需要队友核对或补充时，用 send_message(targets) 点对点发送；',
+    '需要用户裁决时调用 ask_for_confirmation，禁止提问时在现有权限内自行推进。无事可做时调用 stop_working。',
+    'broadcast（audience=user）：非任务交流用 chat，任务进展、决定、反馈和结论用 update，私信用户用 private。问题只用 ask_for_confirmation，问答延迟同步队友。还有独立工作时异步提问。需要唤醒团队时用 audience=team。'
+  ].join('');
+}
+
+export function goalPreload(message) {
+  const content = message.content?.[0]?.text;
+  if (message.streamKind !== 'user' || typeof content !== 'string' ||
+      !/^\[user #\d+\]\s*\/goal(?:\s|$)/i.test(content)) return message;
+  return {...message, content: [{type: 'text',
+    text: '[Harness] 用户更新了目标队列。此条仅供知悉，继续当前派发指定的目标。'}]};
+}
+
 // 与 Rust 访问层同一 5s 有界等待口径。worker 是同步 `node:sqlite`，读到瞬时写锁时
 // 在连接层等；等满仍忙则抛 `runtime_busy`（暂不可判定），绝不混成 `tool_permission`。
-export const BUSY_TIMEOUT_MS = 5_000;
+const BUSY_TIMEOUT_MS = 5_000;
 
 export function isBusyError(error) {
   if (error?.errcode === 5 || error?.code === 'SQLITE_BUSY' || error?.code === 'runtime_busy') return true;
@@ -118,6 +137,19 @@ export function openContextReader(file, {id, generation, owner, operation}) {
     };
   }
 
+  function asyncWakeOrigin(agent, dispatch, chatCursor) {
+    if (dispatch.asyncWake !== true || typeof dispatch.asyncJob !== 'string' ||
+        !/^async-tool:\d{1,20}-\d{1,10}$/.test(dispatch.asyncJob)) return undefined;
+    const job = get(dispatch.asyncJob);
+    if (!job || job.agent !== agent || job.generation !== generation ||
+        !Number.isSafeInteger(job.origin)) return undefined;
+    return db.prepare(`SELECT m.body FROM team_dispatch d
+      JOIN stream s ON s.seq=json_extract(d.context,'$.chatSeq') AND s.team_id=? AND s.kind='user'
+      JOIN ledger_message m ON m.team_id=s.team_id AND m.id=s.ref_id AND m.kind='user'
+      WHERE d.id=? AND d.agent=? AND d.generation=? AND s.seq<=?`)
+      .get(teamId, job.origin, agent, generation, chatCursor)?.body;
+  }
+
   // catalog 里每个 Agent id 的最新版本；未绑定的库内 Agent 用它解析模型。
   function latestLibrary(query) {
     const latest = new Map();
@@ -169,15 +201,77 @@ export function openContextReader(file, {id, generation, owner, operation}) {
   return {
     readRunContext: () => read((agent, dispatch) => {
       const state = ledger.agentState(agent);
+      const history = ContextLog.active(db, agent);
       const cursors = {chatCursor: state.chat_cursor, inboxCursor: state.inbox_cursor,
         broadcastCursor: get(`team-broadcast-seen:${agent}`) ?? 0};
-      return {prompt: dispatch.prompt || TeamService.prototype.defaultPrompt(agent, dispatch.replyMode), cursors,
-        toolScope: toolScope(agent), replyMode: dispatch.replyMode};
+      for (const field of Object.keys(cursors)) cursors[field] = Math.max(cursors[field], history.cursors?.[field] ?? 0);
+      return {prompt: dispatch.prompt || defaultPrompt(agent, dispatch.replyMode), cursors, history,
+        toolScope: toolScope(agent), replyMode: dispatch.replyMode,
+        asyncOrigin: history.messages.length ? undefined : asyncWakeOrigin(agent, dispatch, cursors.chatCursor)};
     }),
-    readAgentView: options => read(() => ledger.view(options)),
+    readAgentView: options => read(actor => {
+      const {agent = null, limit = 20, cursor = null, query = '', kinds = null} = options;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+          (cursor !== null && !Number.isSafeInteger(cursor)) || (agent && !activeMember.get(teamId, agent))) {
+        throw Object.assign(new Error('请指定当前成员、有效游标和 1–100 条上限'), {code: 'arguments'});
+      }
+      const page = rows => ({hits: rows.slice(0, limit), next_cursor: rows.length > limit ? rows[limit - 1].seq : null});
+      if (options.action !== 'history') {
+        return page(db.prepare(`SELECT seq,id,kind,source,json(targets) AS targets,reply_to,created_at,
+          substr(body,1,4096) AS body,points FROM ledger_message
+          WHERE team_id=? AND seq<? AND (? IS NULL OR source=?)
+            AND (? IS NULL OR kind IN (SELECT value FROM json_each(?)))
+            AND (kind IN ('user','team_broadcast','speech','chat') OR source=? OR
+              EXISTS(SELECT 1 FROM json_each(targets) WHERE value=?))
+            AND instr(lower(printf('%s %s %s %s %s',id,source,reply_to,body,points)),lower(?))>0
+          ORDER BY seq DESC LIMIT ?`).all(teamId, cursor ?? Number.MAX_SAFE_INTEGER, agent, agent,
+          kinds && 1, JSON.stringify(kinds), actor, actor, query, limit + 1)
+          .map(row => ({...row, targets: JSON.parse(row.targets), points: JSON.parse(row.points)})));
+      }
+      const rows = db.prepare(`WITH history AS (
+        SELECT record.rowid*256+entry.key AS seq, dispatch.id AS dispatch_id, dispatch.agent,
+          json_extract(dispatch.context,'$.goalId') AS goal_id,
+          json_extract(entry.value,'$.kind') AS kind, json_extract(entry.value,'$.name') AS tool,
+          json_extract(entry.value,'$.status') AS status, json_extract(entry.value,'$.call_ref') AS call_ref,
+          json_extract(entry.value,'$.job_id') AS job_id,
+          CASE WHEN dispatch.agent=? THEN substr(json_extract(entry.value,'$.text'),1,1024) END AS excerpt
+        FROM records record JOIN team_dispatch dispatch ON dispatch.id=json_extract(record.value,'$.dispatch')
+        JOIN json_each(record.value,'$.entries') entry
+        WHERE record.key GLOB 'agent-transcript:*' AND dispatch.agent=?
+          AND dispatch.session_id IS (SELECT session_id FROM team_dispatch WHERE id=?)
+          AND record.key='agent-transcript:'||dispatch.agent||':'||dispatch.id||':'||json_extract(record.value,'$.sequence')
+      ) SELECT * FROM history WHERE seq<? AND (? IS NULL OR kind IN (SELECT value FROM json_each(?)))
+        AND (agent=? OR kind IN ('tool','tool_result')) AND kind!='thinking'
+        AND coalesce(tool,'')!='ask_for_confirmation'
+        AND instr(lower(printf('%s %s %s %s %s',tool,status,call_ref,job_id,excerpt)),lower(?))>0
+        ORDER BY seq DESC LIMIT ?`).all(actor, agent ?? actor, id, cursor ?? Number.MAX_SAFE_INTEGER,
+        kinds && 1, JSON.stringify(kinds), actor, query, limit + 1);
+      return page(rows);
+    }),
     readToolScope: () => read(toolScope),
     readModelScope: () => read(modelScope),
-    readPreload: cursors => read(agent => ledger.preload(agent, cursors)),
+    readAsyncResults: () => read(agent => db.prepare(`SELECT value FROM records
+      WHERE key GLOB 'async-tool:*' AND json_extract(value,'$.agent')=?
+      AND json_extract(value,'$.generation')=? AND json_type(value,'$.result')='object'
+      ORDER BY json_extract(value,'$.completed_at'), key`).all(agent, generation)
+      .map(row => JSON.parse(row.value))),
+    readPreload: cursors => read((agent, dispatch) => {
+      const batch = ledger.preload(agent, cursors);
+      if (batch.broadcastCursor > cursors.broadcastCursor) {
+        const conflicts = db.prepare(`SELECT json_extract(context,'$.deferredConflict.seq') AS seq,
+            json_extract(context,'$.deferredConflict.call') AS call
+          FROM team_dispatch WHERE agent=? AND id<>?
+            AND json_extract(context,'$.deferredConflict.seq') BETWEEN ? AND ? ORDER BY id`)
+          .all(agent, id, cursors.broadcastCursor + 1, batch.broadcastCursor);
+        for (const {seq, call} of conflicts) {
+          const publication = batch.messages.find(message => message.teamBroadcastSeq === seq);
+          if (publication) publication.content.push({type: 'text',
+            text: `channel_conflict：此前 broadcast 调用 ${call} 未发送。请结合上述广播判断是否需要重发，以及重发时应发送什么内容。`});
+        }
+      }
+      if (!dispatch.goalId) return batch;
+      return {...batch, messages: batch.messages.map(goalPreload)};
+    }),
     close: () => db.close(),
   };
 }

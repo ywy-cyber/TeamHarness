@@ -15,4 +15,4 @@ node scripts/generate-trace-types.mjs
 node scripts/generate-trace-types.mjs --check
 ```
 
-正式服务起停使用工程登记的 `project-launcher`。使用说明见 [TeamHarness README](../../../README.md)。
+当前实战服务的启动、重启和监控见 [实战验收批次](../../../docs/acceptance-campaign.md)。

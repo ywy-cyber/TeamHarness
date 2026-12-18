@@ -15,7 +15,7 @@ export interface AgentVersion {
 export interface AgentModel {
   provider_id: string;
   base_url: string;
-  api: "openai-chat-completions";
+  api: "openai-responses" | "openai-chat-completions";
   credential_ref: string;
   network: boolean;
   name?: string;

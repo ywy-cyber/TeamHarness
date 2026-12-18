@@ -10,15 +10,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[cfg(unix)]
-#[allow(dead_code)]
 #[path = "../../root-markdown/src/workspace_read.rs"]
 mod root_read;
 
-#[cfg(unix)]
-#[allow(unused_imports)]
-pub use root_read::MAX_BYTES;
-#[cfg(windows)]
-pub const MAX_BYTES: usize = crate::windows_workspace::MAX_BYTES;
+use crate::workspace_write::{MAX_BYTES, WriteMode};
 
 #[cfg(unix)]
 const OPEN_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -82,8 +77,8 @@ impl WorkspaceRoot {
         Ok(workspace)
     }
 
-    #[allow(dead_code)]
-    pub fn identity(path: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    fn identity(path: &Path) -> Result<String, String> {
         let entry = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
         if entry.file_type().is_symlink() || !entry.is_dir() {
             return Err("workspace root must be a directory".into());
@@ -104,6 +99,10 @@ impl WorkspaceRoot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn matches_path(&self) -> bool {
+        Self::open_path(&self.path).is_ok_and(|root| root.device == self.device && root.inode == self.inode)
     }
 
     pub fn still_pinned(&self) -> bool {
@@ -128,10 +127,10 @@ impl WorkspaceRoot {
     }
 
     /// workspace-write：仍从同一个固定根 fd 出发，逐段 `openat`，不跟随符号链接。
-    pub fn write(&self, relative: &str, content: &[u8]) -> Result<usize, String> {
+    pub fn write(&self, relative: &str, content: &[u8], mode: WriteMode) -> Result<usize, String> {
         #[cfg(unix)]
         {
-            let written = crate::workspace_write::write_workspace(self.descriptor(), relative, content)
+            let written = crate::workspace_write::write_workspace(self.descriptor(), relative, content, mode)
                 .map_err(|error| error.code().to_owned())?;
             if !self.still_pinned() {
                 return Err("tool_permission".into());
@@ -143,7 +142,7 @@ impl WorkspaceRoot {
             if !self.still_pinned() {
                 return Err("tool_permission".into());
             }
-            let written = crate::windows_workspace::write_workspace(&self.path, relative, content)?;
+            let written = crate::windows_workspace::write_workspace(&self.path, (self.device, self.inode), relative, content, mode)?;
             if !self.still_pinned() {
                 return Err("tool_permission".into());
             }
@@ -158,12 +157,13 @@ impl WorkspaceRoot {
         {
             let directory = self.directory.try_clone().map_err(|_| "tool_failed")?;
             std::thread::spawn(move || {
-                let _ = send.send(root_read::read_workspace(directory.as_fd(), &relative));
+                let _ = send.send(root_read::read_workspace_bounded(directory.as_fd(), &relative, MAX_BYTES));
             });
             match receive.recv_timeout(timeout) {
                 Ok(Ok(content)) => Ok(content),
                 Ok(Err(error)) => Err(match error {
                     root_read::ReadError::InvalidPath => "path",
+                    root_read::ReadError::NotFound => "not_found",
                     root_read::ReadError::TooLarge => "output_limit",
                     root_read::ReadError::InvalidUtf8 => "not_text",
                     root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission",
@@ -175,7 +175,7 @@ impl WorkspaceRoot {
         {
             let root = self.path.clone();
             std::thread::spawn(move || {
-                let _ = send.send(crate::windows_workspace::read_text(&root, &relative));
+                let _ = send.send(crate::windows_workspace::read_text(&root, &relative, MAX_BYTES));
             });
             match receive.recv_timeout(timeout) {
                 Ok(result) => result,
@@ -184,7 +184,6 @@ impl WorkspaceRoot {
         }
     }
 
-    #[allow(dead_code)]
     pub fn read_direct(&self, relative: &str) -> Result<String, String> {
         #[cfg(unix)]
         {
@@ -192,12 +191,12 @@ impl WorkspaceRoot {
                 root_read::ReadError::InvalidPath => "path".to_owned(),
                 root_read::ReadError::TooLarge => "output_limit".to_owned(),
                 root_read::ReadError::InvalidUtf8 => "not_text".to_owned(),
-                root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission".to_owned(),
+                root_read::ReadError::NotFound | root_read::ReadError::Denied | root_read::ReadError::Changed => "tool_permission".to_owned(),
             })
         }
         #[cfg(windows)]
         {
-            crate::windows_workspace::read_text(&self.path, relative)
+            crate::windows_workspace::read_text(&self.path, relative, 20_000)
         }
     }
 }
@@ -258,5 +257,21 @@ mod tests {
         assert_eq!(workspace.read("link.txt", Duration::from_millis(500)), Err("tool_permission".into()));
         assert_eq!(workspace.read("large.txt", Duration::from_millis(500)), Err("output_limit".into()));
         assert_eq!(workspace.read("../outside.txt", Duration::from_millis(500)), Err("path".into()));
+    }
+
+    #[test]
+    fn nested_workspace_source_can_be_written_read_and_updated_above_the_old_limit() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("root");
+        fs::create_dir(&root).unwrap();
+        let workspace = WorkspaceRoot::open(&root, &WorkspaceRoot::identity(&root).unwrap()).unwrap();
+        let path = "js/core/chess.js";
+        let content = "a".repeat(MAX_BYTES);
+        assert!(workspace.write(path, b"no create during edit", WriteMode::Existing).is_err());
+        assert!(!root.join("js").exists());
+        assert_eq!(workspace.write(path, content.as_bytes(), WriteMode::Parents), Ok(MAX_BYTES));
+        assert_eq!(workspace.read(path, Duration::from_secs(2)).unwrap(), content);
+        assert_eq!(workspace.write(path, b"", WriteMode::Existing), Ok(0));
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"");
     }
 }

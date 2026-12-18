@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {request} from 'node:http';
 
-export const runtimeError = (code, message) => Object.assign(new Error(message), {code});
+const runtimeError = (code, message) => Object.assign(new Error(message), {code});
 const configError = message => runtimeError('rust_cli_config', message);
 
 function parse(args) {
@@ -18,7 +18,7 @@ function parse(args) {
   }
   const method = options.get('--method') ?? 'GET';
   if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) throw configError('不支持的 HTTP 方法');
-  const endpoint = options.get('--path') ?? '/api/tasks';
+  const endpoint = options.get('--path') ?? '/api/v2/state';
   if (!endpoint.startsWith('/api/') || /[\s\\#\p{Cc}]/u.test(endpoint)) throw configError('需要相对 /api/ 路径');
   if (options.has('--body') && options.has('--input')) throw configError('--body 与 --input 只能选其一');
   return {options, method, endpoint};

@@ -48,22 +48,6 @@ fn config_error(message: impl Into<String>) -> String {
     format!("config: {}", message.into())
 }
 
-/// 文件名必须是单段 basename：拒绝路径分隔符、绝对路径、`.`/`..` 与任何 `..` 片段。
-/// 仅旧配置兼容与单测使用；新声明走 `valid_prompt_path`。
-#[allow(dead_code)]
-pub fn valid_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name.len() <= 255
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-        && !name.chars().any(char::is_control)
-        && !name.starts_with('~')
-}
-
 fn valid_agent(agent: &str) -> bool {
     !agent.is_empty() && agent.len() <= 64 && !agent.chars().any(char::is_control) && !agent.contains(',')
 }
@@ -528,7 +512,7 @@ mod tests {
             assert!(validate(&json!({"agents":["A"],"workspace_prompt":{"A":bad}})).is_err(), "{bad}");
         }
         for good in ["AGENTS.md", "TEAM.override.md", "工作区.md"] {
-            assert!(valid_filename(good), "{good}");
+            assert!(validate(&json!({"agents":["A"],"workspace_prompt":{"A":good}})).is_ok(), "{good}");
         }
         let managed = ".teamharness/workspace-prompts/A.md";
         assert!(valid_prompt_path(managed));

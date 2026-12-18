@@ -16,7 +16,7 @@ fn run() -> Result<Value, String> {
     db.configure_busy(input["signal"] == true)?;
     transaction::transact(&db, "default", &input,
         || input["actor"].as_str().map(str::to_owned).ok_or_else(|| "invalid actor".into()),
-        |_| Ok(()))
+        |_, _| Ok(()))
 }
 
 fn main() -> ExitCode {

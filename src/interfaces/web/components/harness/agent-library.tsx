@@ -3,6 +3,7 @@
 import { AGENT_COLOR_PRESETS, agentHue, agentTheme } from "@/lib/agent-theme";
 
 import { useEffect, useState, type FormEvent } from "react";
+import { UsersRound } from "lucide-react";
 import { ToolRows } from "./tool-rows";
 
 import { Button } from "@/components/ui/button";
@@ -73,8 +74,8 @@ export function AgentRepository({config, saveColor, colorsBusy}: {
     setLibrary(current => current && {...current, versions: [version, ...current.versions.filter(
       entry => entry.id !== version.id || entry.version !== version.version)]});
   }
-  return <section id="agents" className="scroll-mt-24 space-y-3 rounded-xl border border-border bg-card p-4 sm:p-6">
-    <h2 className="font-semibold">02 · Agents 仓库</h2>
+  return <section id="agents" className="settings-section">
+    <h2 className="settings-heading"><UsersRound aria-hidden="true" />Agents 仓库</h2>
     <p className="text-muted-foreground">展开卡片配置默认工具：新建默认装载全部可选工具，取消勾选即可关闭。保存会创建新版本，使用该 Agent 的会话下次运行时采用最新版本；会话权限只在工具调用时生效。</p>
     {error && <div role="alert">{error} <Button onClick={() => { setError(""); setRetry(retry + 1); }}>重新加载</Button></div>}
     {!library && !error && <p role="status">正在读取版本库…</p>}
@@ -204,7 +205,7 @@ function AgentEditor({config, versions, update, ids = []}: {
           </select>
         </label>
         <label className="lg:col-span-2">个人提示词
-          <textarea className={fieldClass} rows={6} value={draft.prompt} required maxLength={10000}
+          <textarea className="prompt-editor mt-1.5" rows={3} value={draft.prompt} required maxLength={10000}
             onChange={event => setDraft({...draft, prompt: event.target.value})} />
         </label>
       </fieldset>

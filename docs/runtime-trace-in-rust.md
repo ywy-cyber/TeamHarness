@@ -55,7 +55,7 @@ Rust 宿主一次派发（dispatch）就是一次 run：
 | `tool_finished` | 工具成功返回后 | `main.rs::worker_tool` |
 | `tool_failed` | 工具返回错误后（携带分类码） | `main.rs::worker_tool` |
 | `run_finished` | 派发成功收尾（`finish_projected`、恢复收尾） | `main.rs::finish_projected` / `reap` |
-| `run_failed` | 已知失败收尾（`finish_failed`）或供应商 401（`finish_unauthorized`） | `main.rs::finish_failed` / `finish_unauthorized` |
+| `run_failed` | 已知失败收尾、供应商 401 或已确认的供应商失败回执；记录供应商错误码不解除派发的 `needs_check` | `main.rs::finish_failed` / `finish_unauthorized` / `reap` |
 | `run_cancelled` | `stop`/换档/代次推进取消 worker（`user_cancelled`）；进程非成功退出且无已知失败（`unknown_outcome`） | `main.rs::cancel_workers` / `reap` |
 
 终态行与派发状态变更写在同一个 `BEGIN IMMEDIATE` 事务里，避免“派发已 finished、轨迹没有收尾行”。
@@ -176,28 +176,8 @@ worker 上送的失败码 / 供应商 HTTP 状态 → 契约码（`trace::failur
 ## 8. 验收（自足，不拿 Node 当 oracle）
 
 ```bash
-# 构建（临时 target，跑完清理）
-CARGO_TARGET_DIR=$PWD/tmp/trace-target cargo build --offline --locked \
-  --manifest-path src/prototypes/r5-sealed-api/Cargo.toml
-CARGO_TARGET_DIR=$PWD/tmp/trace-target cargo build --offline --locked \
-  --manifest-path src/prototypes/team-runtime-host/Cargo.toml
-CARGO_TARGET_DIR=$PWD/tmp/trace-target cargo build --offline --locked \
-  --manifest-path src/prototypes/sqlite-manual-dispatch/Cargo.toml
-
-# 单测（含 trace 的映射与脱敏）
-CARGO_TARGET_DIR=$PWD/tmp/trace-target cargo test --offline --locked \
-  --manifest-path src/prototypes/team-runtime-host/Cargo.toml
-
-# 端到端：隔离宿主 + 回环 HTTPS 假 provider，随机高位端口自起自停
-TRACE_TARGET_DIR=$PWD/tmp/trace-target node --test tests/runtime-trace-rust.test.mjs
+cargo test --locked --manifest-path src/prototypes/team-runtime-host/Cargo.toml trace::
+node --test tests/rust-pi-direct-tools.test.mjs tests/pi-transcript-stream.test.mjs
 ```
 
-端到端用例覆盖：
-
-- 一轮成功运行：一次成功 `read`、一次参数非法 `read`（`tool_failed invalid_tool_arguments`）、
-  一次终态 `stop_working`，`run_finished`；
-- 第二轮供应商 401：`run_failed provider_error`；
-- 库内行的 kind/字段/seq/因果链/`at` 单调；
-- `GET /api/v2/trace` 与库内行逐字段一致，`next_cursor`、分页、字段白名单；
-- 合成密钥（prompt 与读入文件）不出现在任何 trace 行/投影里；
-- 重开宿主后历史行仍可读、总数不变（不重复写）。
+当前用例分别验证宿主的轨迹记录、经 HTTP 读取工具和运行终态，以及隔离会话中的 Pi 流式投影。历史验证结果见[验收记录](acceptance.md)。

@@ -1,26 +1,33 @@
 mod audit;
+mod async_tools;
 mod platform;
 #[cfg(windows)]
 mod windows_workspace;
 mod chat;
+mod delivery;
 mod chat_tools;
 mod control;
 mod context_ops;
+mod context_history;
 mod credentials;
 mod full_access;
 mod operations;
+mod manual_fixture;
 mod manual_run;
 mod members;
-mod new_task;
+mod commands;
 mod goals;
+mod questions;
 mod permission;
 mod reception;
 mod workspace_read;
+mod bash;
 mod workspace_write;
 mod workspace_setup;
 mod workspace_prompt;
 mod session_config;
 mod trace;
+mod worker_transcript;
 
 enum PiReceipt {
     Ended([i64; 3]),
@@ -32,66 +39,9 @@ enum PiReceipt {
 }
 #[path = "../../sqlite-manual-dispatch/src/claim.rs"]
 mod manual_claim;
-#[path = "../../sqlite-event-review/src/transaction.rs"]
-mod event_review;
 use teamharness_sqlite_new_task::sqlite;
 
-#[allow(dead_code)]
-mod manual {
-    include!("../../team-runtime-candidate/src/main.rs");
-
-    pub fn dispatch(file: &Path, worker: &Path, now: u64, prompt: &str) -> Result<(i64, i64), String> {
-        let claim = Candidate::reopen(file, worker, now)?.run(prompt)?;
-        Ok((claim.id, claim.generation))
-    }
-}
-
-#[allow(dead_code)]
-mod recovery {
-    include!("../../team-runtime-recovery/src/lib.rs");
-
-    pub(super) fn saved_id(file: &Path) -> Option<&str> {
-        let directory = file.parent()?;
-        if directory.extension()?.to_str()? != "conversations"
-            || directory.parent()?.extension()?.to_str()? != "r5-runtime"
-            || file.extension()?.to_str()? != "sqlite" {
-            return None;
-        }
-        let id = file.file_stem()?.to_str()?;
-        (id.len() == 36 && id.bytes().enumerate().all(|(index, byte)| {
-            if [8, 13, 18, 23].contains(&index) { byte == b'-' }
-            else { byte.is_ascii_hexdigit() }
-        })).then_some(id)
-    }
-
-    pub fn open_host_fixture(file: &Path, team: &str) -> Result<RecoveryStore, String> {
-        let saved = saved_id(file);
-        if !file.is_file() || (saved.is_none() && !file.file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".manual-dispatch-fixture.sqlite"))) {
-            return Err("expected synthetic manual-dispatch fixture".into());
-        }
-        let db = Database::open_existing(file)?;
-        if let Some(id) = saved {
-            let authorized = db.integer(c"SELECT 1 FROM records
-                WHERE key='fixture:r5-runtime-conversation' AND json_extract(value,'$')=?
-                AND EXISTS(SELECT 1 FROM records WHERE key='fixture:r5-runtime-writer' AND value='true')
-                AND NOT EXISTS(SELECT 1 FROM records WHERE key='fixture:r5-sealed')", &[Text(id)])?;
-            if authorized != Some(1) {
-                return Err("saved fixture writer or identity marker mismatch".into());
-            }
-        }
-        if db.integer(MARKER, &[Text(team)])? != Some(1) {
-            return Err("fixture team marker mismatch".into());
-        }
-        Ok(RecoveryStore { db, team: team.into(), require_fixture: true })
-    }
-
-    impl RecoveryStore {
-        pub fn idle_operations(file: &Path) -> Result<Self, String> {
-            Ok(Self { db: Database::open_existing(file)?, team: super::operations::TEAM.into(), require_fixture: false })
-        }
-    }
-}
+mod recovery;
 
 use serde_json::{Value, json};
 use sqlite::{Database, Value::{Integer, Text}};
@@ -102,6 +52,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Child, Command, ExitCode, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use recovery::RecoveryStore;
@@ -109,6 +60,23 @@ use teamharness_permission_policy as policy;
 
 const TEAM: &str = "fixture";
 const PI_CANCELLED: i32 = 42;
+
+fn node_worker(node: &Path, entry: &str) -> Result<Command, String> {
+    let mut command = Command::new(node);
+    if let Some(root) = env::var_os("TEAMHARNESS_FROZEN_RUNTIME") {
+        let root = PathBuf::from(root);
+        let directory = root.join("src/prototypes/team-runtime-host");
+        let loader = directory.join("frozen-loader.mjs");
+        let worker = directory.join(entry);
+        if !root.is_absolute() || !loader.is_file() || !worker.is_file() {
+            return Err("frozen Pi runtime is incomplete".into());
+        }
+        command.arg("--import").arg(loader).arg(worker);
+    } else {
+        command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(entry));
+    }
+    Ok(command)
+}
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const GENERATION: &std::ffi::CStr = c"SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'";
 
@@ -160,19 +128,31 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 24] = ["arguments", "message", "handoff", "targets", "tool_permission",
+    const KNOWN: [&str; 24] = ["arguments", "message", "targets", "tool_permission",
         "prompt_target_missing", "audit", "greeting_reply_required", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
-        "exec_denied", "exec_failed", "tool_timeout", "edit_mismatch"];
+        "sandbox_unavailable", "exec_denied", "exec_failed", "tool_timeout", "edit_mismatch"];
     KNOWN.iter().copied().find(|code| *code == error).unwrap_or("tool_failed")
 }
 
 /// 宿主可见的副作用工具：成功调用后，本次派发不再是"未产生任何状态"的纯尝试。
 fn side_effect_tool(name: &str) -> bool {
-    matches!(name, "write" | "edit" | "exec" | "update_workspace_prompt" | "self_review" |
-        "broadcast_to_team" | "handoff" | "send_message_to_team_member" | "reply_message" |
-        "team_task" | "team_event" | "satisfy_item" | "review_item")
+    matches!(name, "write" | "edit" | "bash" |
+        "broadcast" | "send_message" | "stop_working" | "ask_for_confirmation")
+}
+
+fn needs_check_reason(reason: Option<&str>) -> &str {
+    reason.filter(|reason| !reason.is_empty() && reason.len() <= 64 &&
+        reason.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+        .unwrap_or("missing_or_invalid_receipt")
+}
+
+#[test]
+fn needs_check_distinguishes_receipt_failure_without_leaking_details() {
+    assert_eq!(needs_check_reason(Some("http_503")), "http_503");
+    assert_eq!(needs_check_reason(None), "missing_or_invalid_receipt");
+    assert_eq!(needs_check_reason(Some("error: private response")), "missing_or_invalid_receipt");
 }
 
 fn now() -> i64 {
@@ -183,12 +163,28 @@ fn emit(message: Value) {
     println!("{message}");
 }
 
-/// 已启动、等待收尾的 `exec`：连同轨迹步骤一起挂起，退出或超时后统一回执。
+/// 已启动、等待收尾的 `bash`：连同轨迹步骤一起挂起，退出或超时后统一回执。
 struct PendingTool {
     exec: chat_tools::PendingExec,
     run: Option<trace::Run>,
     step: Option<String>,
-    call_id: String,
+    job: Option<String>,
+}
+
+struct WorkerReader {
+    handle: std::thread::JoinHandle<Option<PiReceipt>>,
+    pending: Arc<AtomicUsize>,
+    transcript: worker_transcript::Buffer,
+}
+
+impl WorkerReader {
+    fn drained(&self) -> bool {
+        self.handle.is_finished() && self.pending.load(Ordering::Acquire) == 0
+    }
+
+    fn join(self) -> Option<PiReceipt> {
+        self.handle.join().ok().flatten()
+    }
 }
 
 struct Host<'fixture> {
@@ -207,20 +203,20 @@ struct Host<'fixture> {
     generation: i64,
     deadline: Option<i64>,
     children: BTreeMap<i64, Child>,
+    detached: BTreeMap<i64, Child>,
     side_effects: BTreeSet<i64>,
     runs: BTreeMap<i64, trace::Run>,
-    receipts: BTreeMap<i64, std::thread::JoinHandle<Option<PiReceipt>>>,
-    pending: BTreeMap<i64, PendingTool>,
+    receipts: BTreeMap<i64, WorkerReader>,
+    pending: BTreeMap<(i64, String), PendingTool>,
     worker_tools: mpsc::SyncSender<(i64, i64, Value)>,
 }
 
 impl Drop for Host<'_> {
     fn drop(&mut self) {
         for tool in self.pending.values_mut() {
-            let _ = tool.exec.child.kill();
-            let _ = tool.exec.child.wait();
+            tool.exec.terminate();
         }
-        for child in self.children.values_mut() {
+        for child in self.children.values_mut().chain(self.detached.values_mut()) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -247,7 +243,14 @@ impl Host<'_> {
             let names = skills::effective(&version, &settings);
             Some(json!(skills::descriptions(&config, &names)))
         } else {
-            skills::load(&config, &version, &settings, request.as_str()?).map(Value::String)
+            let name = request.as_str()?;
+            let text = skills::load(&config, &version, &settings, name)?;
+            let mode = permission::effective(self).ok()?;
+            let directory = if mode == policy::Mode::FullAccess && self.workspace_read.is_some()
+                && permission::grants(self, agent).ok()?.iter().any(|tool| tool == "bash") {
+                Some(skills::root(&config)?.join(name))
+            } else { None };
+            Some(json!({"text":text,"directory":directory,"mode":mode.as_str()}))
         }
     }
 
@@ -299,9 +302,8 @@ impl Host<'_> {
         let granted = serde_json::to_string(&permission::grants(self, &agent)?)
             .map_err(|error| error.to_string())?;
         let mut command = if let Some(node) = self.node {
-            let mut command = Command::new(node);
-            command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("pi-worker.mjs"))
-                .arg(id.to_string()).arg(self.generation.to_string()).arg(self.fixture)
+            let mut command = node_worker(node, "pi-worker.mjs")?;
+            command.arg(id.to_string()).arg(self.generation.to_string()).arg(self.fixture)
                 .stdout(Stdio::piped());
             if let Some(scope) = &self.operations_pi {
                 command.arg(scope.identity.to_string()).arg(&scope.config);
@@ -320,7 +322,17 @@ impl Host<'_> {
         if let Some(stdout) = child.stdout.take() {
             let generation = self.generation;
             let tools = self.worker_tools.clone();
-            self.receipts.insert(id, std::thread::spawn(move || {
+            let pending = Arc::new(AtomicUsize::new(0));
+            let transcript = worker_transcript::Buffer::default();
+            let reader_pending = pending.clone();
+            let reader_transcript = transcript.clone();
+            let handle = std::thread::spawn(move || {
+                let enqueue = |frame| {
+                    reader_pending.fetch_add(1, Ordering::Release);
+                    if tools.try_send((id, generation, frame)).is_ok() { return true; }
+                    reader_pending.fetch_sub(1, Ordering::Release);
+                    false
+                };
                 let mut receipt = None;
                 let mut tool_started = false;
                 for line in BufReader::new(stdout).lines() {
@@ -337,10 +349,14 @@ impl Host<'_> {
                     } else if frame["event"] == "tool_request" {
                         if receipt.is_some() { return None; }
                         tool_started = true;
-                        if tools.try_send((id, generation, frame)).is_err() { return None; }
-                    } else if frame["event"] == "prompt_request" {
+                        if !enqueue(frame) { return None; }
+                    } else if matches!(frame["event"].as_str(), Some("prompt_request" | "pi_usage" | "pi_history" | "pi_local_tool" |
+                        "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
                         if receipt.is_some() { return None; }
-                        if tools.try_send((id, generation, frame)).is_err() { return None; }
+                        if matches!(frame["event"].as_str(), Some("async_tool_begin" | "pi_local_tool")) { tool_started = true; }
+                        if !enqueue(frame) { return None; }
+                    } else if frame["event"] == "pi_transcript" {
+                        if receipt.is_none() { reader_transcript.push(id, &frame); }
                     } else if frame["event"] == "pi_outcome" {
                         if receipt.is_none() {
                             let status = frame["status"].as_str().unwrap_or("error");
@@ -357,7 +373,8 @@ impl Host<'_> {
                     }
                 }
                 receipt
-            }));
+            });
+            self.receipts.insert(id, WorkerReader { handle, pending, transcript });
         }
         let pid = child.id();
         // 先登记子进程再写轨迹：轨迹失败时 `drop` 仍能杀掉已启动的 worker。
@@ -374,17 +391,29 @@ impl Host<'_> {
         if self.generation != generation || !self.children.contains_key(&id) { return Ok(()); }
         let (Some(name), Some(call_id), Some(observed)) = (frame["name"].as_str(), frame["call_id"].as_str(),
             frame["observed_broadcast_seq"].as_i64()) else { return Ok(()); };
-        let run = self.runs.get(&id).cloned();
+        let job = frame["async_job"].as_str();
+        if let Some(job) = job {
+            if !matches!(async_tools::delegate(&self.db, id, job, name), Ok(true)) {
+                self.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":false,"error":"tool_permission"}));
+                return Ok(());
+            }
+            self.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":true,"result":{"queued":true}}));
+        }
+        let run = job.is_none().then(|| self.runs.get(&id).cloned()).flatten();
         let step = match &run {
             Some(run) => Some(trace::tool_started(&self.db, run, name, now())?),
             None => None,
         };
-        let outcome = if name == "exec" && self.pending.contains_key(&id) {
+        let outcome = if name == "bash" && job.is_none() && self.pending.iter()
+                .any(|((dispatch, _), tool)| *dispatch == id && tool.job.is_none()) {
             Err("runtime_busy".into())
         } else {
-            chat_tools::run(self, id, name, call_id, &frame["args"], observed, true)
+            chat_tools::run(self, id, name, call_id, &frame["args"], observed, true, job)
         };
         let (reply, failure) = match outcome {
+            Ok(chat_tools::Outcome::Done(result)) if result.get("channelConflict").is_some() =>
+                (json!({"event":"tool_result","call_id":call_id,"ok":false,"error":"channel_conflict",
+                    "conflict":result["channelConflict"]}), Some("tool_error")),
             Ok(chat_tools::Outcome::Done(result)) =>
                 (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":result}), None),
             Err(error) => (json!({"event":"tool_result","call_id":call_id,"ok":false,
@@ -392,46 +421,102 @@ impl Host<'_> {
             Ok(chat_tools::Outcome::Pending(exec)) => {
                 // 已启动的命令挂了槽位，主循环每轮轮询；期间仍能服务其他 worker。
                 self.side_effects.insert(id);
-                self.pending.insert(id, PendingTool {exec, run, step, call_id: call_id.to_owned()});
+                self.pending.insert((id, call_id.to_owned()), PendingTool {exec, run, step, job: job.map(str::to_owned)});
                 return Ok(());
             }
         };
         if let (Some(run), Some(step)) = (&run, step) {
-            trace::tool_finished(&self.db, run, &step, failure, now())?;
+            trace::tool_finished(&self.db, run, &step, name, failure, now())?;
         }
         if reply["ok"] == true && side_effect_tool(name) {
             self.side_effects.insert(id);
         }
-        if let Some(input) = self.children.get_mut(&id).and_then(|child| child.stdin.as_mut()) {
-            let _ = writeln!(input, "{reply}");
+        if let Some(job) = job {
+            if name == "ask_for_confirmation" && reply["result"]["question_id"].is_string() {
+                return Ok(());
+            }
+            async_tools::complete(&self.db, job, &reply)?;
+            self.deadline = Some(now());
+        } else {
+            self.reply_tool(id, reply.clone());
         }
-        if reply["ok"] == true && matches!(name, "send_message_to_team_member" | "reply_message" | "satisfy_item" | "review_item") {
+        if reply["ok"] == true && matches!(name, "send_message" | "broadcast") {
             self.refresh()?;
         }
         Ok(())
     }
 
-    /// 主循环轮询已启动的 `exec`；完成后照常回执、审计与刷新，不让慢命令阻塞其他成员。
+    fn reply_tool(&mut self, id: i64, reply: Value) {
+        if let Some(input) = self.children.get_mut(&id).or_else(|| self.detached.get_mut(&id))
+            .and_then(|child| child.stdin.as_mut()) {
+            let _ = writeln!(input, "{reply}");
+        }
+    }
+
+    fn worker_async_local(&mut self, id: i64, generation: i64, frame: &Value) -> Result<(), String> {
+        if self.generation != generation { return Ok(()); }
+        let (Some(job), Some(call_id)) = (frame["job"].as_str(), frame["call_id"].as_str()) else { return Ok(()); };
+        let admitted = async_tools::local_result(&self.db, id, job, &frame["result"]).unwrap_or(false);
+        if admitted {
+            self.deadline = Some(now());
+        }
+        self.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":admitted}));
+        Ok(())
+    }
+
+    fn detach_worker(&mut self, id: i64, generation: i64, frame: &Value) -> Result<(), String> {
+        if self.generation != generation || !self.children.contains_key(&id) { return Ok(()); }
+        let Some(call_id) = frame["call_id"].as_str() else { return Ok(()); };
+        let cursors = serde_json::from_value::<[i64; 3]>(frame["cursors"].clone()).ok()
+            .filter(|cursors| cursors.iter().all(|cursor| *cursor >= 0));
+        if let Some(cursors) = cursors {
+            self.flush_transcript(id)?;
+            self.finish_projected(id, cursors, self.runs.get(&id))?;
+            if let Some(child) = self.children.remove(&id) { self.detached.insert(id, child); }
+            self.runs.remove(&id);
+            self.side_effects.remove(&id);
+            self.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":true}));
+            emit(json!({"event":"finished","id":id}));
+            self.deadline = Some(now());
+        } else {
+            self.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":false}));
+        }
+        Ok(())
+    }
+
+    /// 主循环轮询已启动的命令，不让慢命令阻塞其他成员。
     fn poll_pending(&mut self) -> Result<bool, String> {
-        let ready: Vec<i64> = self.pending.iter_mut().filter_map(|(id, tool)| {
-            tool.exec.ready().then_some(*id)
+        let ready: Vec<_> = self.pending.iter_mut().filter_map(|(key, tool)| {
+            tool.exec.ready().then(|| key.clone())
         }).collect();
-        for id in &ready {
-            let Some(tool) = self.pending.remove(id) else { continue };
-            let name = "exec";
-            let PendingTool {exec, run, step, call_id} = tool;
-            let result = chat_tools::exec_finish(self, exec);
+        for key in &ready {
+            let Some(tool) = self.pending.remove(key) else { continue };
+            let (id, call_id) = key;
+            let PendingTool {exec, run, step, job} = tool;
+            let result = chat_tools::exec_finish(self, exec, job.is_some());
             let (reply, failure) = match result {
-                Ok(value) => (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":value}), None),
+                Ok(value) => {
+                    let failure = value["exit"].as_i64().filter(|exit| *exit != 0)
+                        .map(|_| trace::tool_failure_code("exec_failed"));
+                    (json!({"event":"tool_result","call_id":call_id,"ok":true,"result":value}), failure)
+                }
                 Err(error) => (json!({"event":"tool_result","call_id":call_id,"ok":false,
                     "error":tool_error_code(&error)}), Some(trace::tool_failure_code(&error))),
             };
             if let (Some(run), Some(step)) = (&run, step) {
-                trace::tool_finished(&self.db, run, &step, failure, now())?;
+                trace::tool_finished(&self.db, run, &step, "bash", failure, now())?;
             }
-            if reply["ok"] == true && side_effect_tool(name) { self.side_effects.insert(*id); }
-            if let Some(input) = self.children.get_mut(id).and_then(|child| child.stdin.as_mut()) {
-                let _ = writeln!(input, "{reply}");
+            if let Some(job) = job {
+                let mut reply = reply;
+                if reply["result"]["exit"].as_i64().is_some_and(|exit| exit != 0) {
+                    reply["ok"] = json!(false);
+                    reply["error"] = json!("exec_failed");
+                    reply["text"] = json!(format!("exec_failed\n{}", reply["result"]));
+                }
+                async_tools::complete(&self.db, &job, &reply)?;
+                self.deadline = Some(now());
+            } else {
+                self.reply_tool(*id, reply);
             }
         }
         Ok(!ready.is_empty())
@@ -439,9 +524,13 @@ impl Host<'_> {
 
     fn recover(&mut self) -> Result<(), String> {
         goals::tick(&self.db, self.team(), self.generation)?;
+        async_tools::tick(&self.db, self.team(), self.generation, now())?;
         let concurrency = permission::concurrency(&self.db)?;
         let result = self.recovery.recover_with_limit(self.generation, now(), self.owner, alive,
             |_| true, concurrency as usize)?;
+        if !result.claimed.is_empty() {
+            goals::tick(&self.db, self.team(), self.generation)?;
+        }
         self.deadline = result.next_deadline;
         for id in result.claimed {
             self.start_worker(id)?;
@@ -465,7 +554,7 @@ impl Host<'_> {
     }
 
     fn dispatch(&mut self, prompt: &str) -> Result<(), String> {
-        let (id, generation) = manual::dispatch(self.fixture, self.dispatch_worker, now() as u64, prompt)?;
+        let (id, generation) = manual_fixture::dispatch(self.fixture, self.dispatch_worker, now() as u64, prompt)?;
         self.db.immediate(|| {
             if generation != self.generation || self.db.integer(GENERATION, &[])?.unwrap_or(0) != generation {
                 return Err("control_stop".into());
@@ -480,9 +569,8 @@ impl Host<'_> {
 
     fn run_preflight(&self, agent: &str, value: &str, task: &Value) -> Result<Value, String> {
         let node = self.node.ok_or("missing Pi executable")?;
-        let mut command = Command::new(node);
-        command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("run-preflight.mjs"))
-            .arg(self.fixture).arg(agent).arg(value).arg(task.to_string());
+        let mut command = node_worker(node, "run-preflight.mjs")?;
+        command.arg(self.fixture).arg(agent).arg(value).arg(task.to_string());
         if let Some(scope) = &self.operations_pi {
             command.arg(scope.identity.to_string()).arg(&scope.config);
         }
@@ -599,9 +687,11 @@ impl Host<'_> {
                 &[Integer(id)])?;
             let session = self.db.text(c"SELECT coalesce((SELECT session_id FROM team_dispatch WHERE id=?),'')",
                 &[Integer(id)])?;
-            self.db.run(c"UPDATE team_dispatch SET status='finished'
+            self.db.run(c"UPDATE team_dispatch SET status='finished',
+                context=CASE WHEN json_extract(context,'$.goalId') IS NOT NULL
+                    THEN json_set(context,'$.goalFailure',?) ELSE context END
                 WHERE id=? AND generation=? AND status='claimed' AND claimant_pid=?",
-                &[Integer(id), Integer(self.generation), Integer(self.owner)])?;
+                &[Text(reason), Integer(id), Integer(self.generation), Integer(self.owner)])?;
             if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
                 return Err("control_stop".into());
             }
@@ -663,7 +753,7 @@ impl Host<'_> {
                 stale.push(id);
             }
         }
-        self.drop_pending(&stale)?;
+        self.drop_pending(&stale, generation)?;
         let confirmed = self.cancel_workers(&stale)?;
         self.generation = generation;
         if !stale.is_empty() {
@@ -673,20 +763,38 @@ impl Host<'_> {
     }
 
     fn reap(&mut self) -> Result<bool, String> {
+        let mut detached_exits = vec![];
+        for (id, child) in &mut self.detached {
+            if child.try_wait().map_err(|error| error.to_string())?.is_some()
+                && self.receipts.get(id).is_none_or(WorkerReader::drained) { detached_exits.push(*id); }
+        }
+        for id in &detached_exits {
+            self.detached.remove(id);
+            if let Some(reader) = self.receipts.remove(id) { let _ = reader.join(); }
+            async_tools::worker_exited(&self.db, *id)?;
+        }
         let mut exited = vec![];
         for (id, child) in &mut self.children {
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                exited.push((*id, status.success()));
+                if self.receipts.get(id).is_none_or(WorkerReader::drained) { exited.push((*id, status.success())); }
             }
         }
         for &(id, success) in &exited {
+            self.flush_transcript(id)?;
             self.children.remove(&id);
-            if let Some(mut tool) = self.pending.remove(&id) {
-                let _ = tool.exec.child.kill();
-                let _ = tool.exec.child.wait();
+            async_tools::worker_exited(&self.db, id)?;
+            let foreground: Vec<_> = self.pending.iter().filter(|((dispatch, _), tool)|
+                *dispatch == id && tool.job.is_none()).map(|(key, _)| key.clone()).collect();
+            for key in foreground {
+                if let Some(mut tool) = self.pending.remove(&key) {
+                    tool.exec.terminate();
+                    if let (Some(run), Some(step)) = (&tool.run, &tool.step) {
+                        trace::tool_finished(&self.db, run, step, "bash", Some("unknown_outcome"), now())?;
+                    }
+                }
             }
             let reader = self.receipts.remove(&id);
-            let projected = reader.map(|reader| reader.join().ok().flatten());
+            let projected = reader.map(WorkerReader::join);
             let success = success && !matches!(projected, Some(None));
             let failed = match &projected {
                 Some(Some(PiReceipt::Failed {status, reason})) => Some((status.clone(), reason.clone())),
@@ -709,15 +817,19 @@ impl Host<'_> {
                     }
                 }
             } else {
+                // Keep the recovery gate, but distinguish a missing receipt from a reported error.
+                let reason = needs_check_reason(failed.as_ref().map(|(_, reason)| reason.as_str()));
+                eprintln!("dispatch_needs_check id={id} reason={reason}");
                 let agent = self.db.text(c"SELECT coalesce((SELECT agent FROM team_dispatch WHERE id=?),'')",
                     &[Integer(id)])?;
                 self.db.immediate(|| {
                     if self.db.integer(GENERATION, &[])?.unwrap_or(0) != self.generation {
                         return Err("control_stop".into());
                     }
-                    self.db.run(c"UPDATE team_dispatch SET status='needs_check'
+                    self.db.run(c"UPDATE team_dispatch SET status='needs_check',
+                        context=json_set(coalesce(context,'{}'),'$.needsCheckReason',?)
                         WHERE id=? AND generation=? AND status='claimed' AND claimant_pid=?",
-                        &[Integer(id), Integer(self.generation), Integer(self.owner)])?;
+                        &[Text(reason), Integer(id), Integer(self.generation), Integer(self.owner)])?;
                     if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
                         return Err("control_stop".into());
                     }
@@ -726,7 +838,12 @@ impl Host<'_> {
                         state='error', updated_at=excluded.updated_at",
                         &[Text(self.team()), Text(&agent), Integer(now())])?;
                     if let Some(run) = run.as_ref() {
-                        trace::cancelled(&self.db, run, "unknown_outcome", now())?;
+                        let code = trace::failure_code(reason);
+                        if code.starts_with("provider_") {
+                            trace::failed(&self.db, run, code, now())?;
+                        } else {
+                            trace::cancelled(&self.db, run, "unknown_outcome", now())?;
+                        }
                     }
                     Ok(())
                 })?;
@@ -741,7 +858,14 @@ impl Host<'_> {
             }
             emit(event);
         }
-        Ok(!exited.is_empty())
+        Ok(!exited.is_empty() || !detached_exits.is_empty())
+    }
+
+    fn flush_transcript(&self, id: i64) -> Result<(), String> {
+        if let Some(reader) = self.receipts.get(&id) {
+            reader.transcript.flush(&self.db, id, self.generation, self.owner)?;
+        }
+        Ok(())
     }
 
     fn stop(&mut self) -> Result<Value, String> {
@@ -764,10 +888,10 @@ impl Host<'_> {
             self.db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=?
                 WHERE team_id=? AND state IN ('waiting','running')", &[Integer(now()), Text(self.team())])
         })?;
-        self.generation = generation;
         self.deadline = None;
         let cancelled: Vec<_> = self.children.keys().copied().collect();
-        self.drop_pending(&cancelled)?;
+        self.drop_pending(&cancelled, generation)?;
+        self.generation = generation;
         let confirmed = self.cancel_workers(&cancelled)?;
         Ok(json!({"event":"stopped","generation":generation,"cancelled":cancelled,"piConfirmed":confirmed}))
     }
@@ -779,13 +903,30 @@ impl Host<'_> {
     }
 
     /// 派发被取消时先杀未收尾的命令：命令可能已产生副作用，取消不代表它是纯尝试。
-    fn drop_pending(&mut self, ids: &[i64]) -> Result<(), String> {
-        for id in ids {
-            if let Some(mut tool) = self.pending.remove(id) {
-                let _ = tool.exec.child.kill();
-                let _ = tool.exec.child.wait();
+    fn drop_pending(&mut self, ids: &[i64], generation: i64) -> Result<(), String> {
+        let changed = generation != self.generation;
+        if changed {
+            for (id, mut child) in std::mem::take(&mut self.detached) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = self.receipts.remove(&id) { let _ = reader.join(); }
             }
         }
+        let cancelled: Vec<_> = self.pending.keys().filter(|(id, _)| changed || ids.contains(id)).cloned().collect();
+        for key in cancelled {
+            if let Some(mut tool) = self.pending.remove(&key) {
+                tool.exec.terminate();
+                if !changed {
+                    if let Some(job) = &tool.job {
+                        async_tools::complete(&self.db, job, &json!({"ok":false,"error":"interrupted"}))?;
+                    }
+                }
+                if let (Some(run), Some(step)) = (&tool.run, &tool.step) {
+                    trace::tool_finished(&self.db, run, step, "bash", Some("control_stop"), now())?;
+                }
+            }
+        }
+        if changed { async_tools::interrupt(&self.db, generation, false)?; }
         Ok(())
     }
 
@@ -822,6 +963,7 @@ impl Host<'_> {
             }
             self.side_effects.remove(&id);
             if let Some(reader) = self.receipts.remove(&id) { let _ = reader.join(); }
+            async_tools::worker_exited(&self.db, id)?;
             if self.node.is_some() && status.code() == Some(PI_CANCELLED) {
                 confirmed.push(id);
             }
@@ -831,7 +973,7 @@ impl Host<'_> {
 
     fn wait_duration(&self) -> Option<Duration> {
         let deadline = self.deadline.map(|value| Duration::from_millis(value.saturating_sub(now()).max(0) as u64));
-        if self.children.is_empty() { deadline } else {
+        if self.children.is_empty() && self.pending.is_empty() && self.detached.is_empty() { deadline } else {
             Some(deadline.unwrap_or(Duration::MAX).min(Duration::from_millis(10)))
         }
     }
@@ -871,7 +1013,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         approved_root: approval.is_some_and(|grant| grant.2), session, workspace_read, gate,
         dispatch_worker: &worker,
         node: node.as_deref(), recovery, db,
-        owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(),
+        owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(), detached: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
         receipts: BTreeMap::new(), pending: BTreeMap::new(), worker_tools };
     let (send, receive) = mpsc::sync_channel(32);
@@ -898,6 +1040,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
     if let Err(error) = session_config::reconcile(&host.db, host.team(), host.session()) {
         emit(json!({"event":"session_config_invalid","session":host.session(),"error":error}));
     }
+    async_tools::interrupt(&host.db, host.generation, true)?;
     if approval.is_none() { host.recover()?; }
     emit(json!({"event":"ready","generation":host.generation,"nextDeadline":host.deadline}));
     loop {
@@ -921,7 +1064,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                         emit(json!({"event":"rejected","error":format!("config: {error}")}));
                         continue;
                     }
-                    match chat::admit(&host.db, TEAM, host.generation, now(), text) {
+                    match chat::admit(&host.db, TEAM, host.generation, now(), text, true) {
                         Ok(receipt) => {
                             emit(receipt);
                             host.refresh()?;
@@ -953,7 +1096,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                     let name = parts.next().filter(|name| !name.is_empty()).ok_or("expected tool name")?;
                     let args: Value = serde_json::from_str(parts.next().unwrap_or("{}"))
                         .map_err(|_| "invalid tool arguments")?;
-                    match chat_tools::run(&host, id, name, "fixture-call", &args, 0, false) {
+                    match chat_tools::run(&host, id, name, "fixture-call", &args, 0, false, None) {
                         Ok(chat_tools::Outcome::Done(result)) =>
                             emit(json!({"event":"tool_result","ok":true,"result":result})),
                         Ok(chat_tools::Outcome::Pending(_)) =>
@@ -963,19 +1106,63 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                 }
                 ("stop", "") => emit(host.stop()?),
                 ("refresh", "") => host.refresh()?,
-                ("quit", "") if host.children.is_empty() && host.pending.is_empty() => break,
+                ("quit", "") if host.children.is_empty() && host.pending.is_empty() && host.detached.is_empty() => break,
                 _ => emit(json!({"event":"rejected","error":"invalid command or workers still active"})),
             },
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => (),
         }
         for (id, generation, frame) in tool_requests.try_iter().take(32) {
-            if frame["event"] == "prompt_request" {
+            if let Some(reader) = host.receipts.get(&id) { reader.pending.fetch_sub(1, Ordering::Release); }
+            if frame["event"] == "pi_usage" {
+                if let Some(tokens) = frame["tokens"].as_i64().filter(|n| (1..=12_000_000).contains(n)) {
+                    host.db.run(c"INSERT INTO records(key,value)
+                        SELECT 'context-usage:' || agent, ? FROM team_dispatch
+                        WHERE id=? AND generation=? AND claimant_pid=? AND status='claimed'
+                        AND generation=coalesce((SELECT CAST(value AS INTEGER) FROM records WHERE key='control:run-generation'),0)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        &[Text(&tokens.to_string()), Integer(id), Integer(generation), Integer(host.owner)])?;
+                }
+            } else if frame["event"] == "pi_history" {
+                if generation == host.generation { context_history::append(&host, id, &frame)?; }
+            } else if frame["event"] == "pi_local_tool" {
+                if generation != host.generation || !host.children.contains_key(&id) { continue; }
+                let Some(run) = host.runs.get(&id) else { continue; };
+                let Some(name) = frame["name"].as_str().filter(|name| trace::identifier(name)) else { continue; };
+                let failure = match frame.get("failure") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(code)) if matches!(code.as_str(),
+                        "invalid_tool_arguments" | "unknown_outcome" | "tool_timeout" | "exec_failed" |
+                        "edit_mismatch" | "tool_error") => Some(code.as_str()),
+                    _ => continue,
+                };
+                let at = now();
+                host.db.immediate(|| {
+                    let step = trace::tool_started(&host.db, run, name, at)?;
+                    trace::tool_finished(&host.db, run, &step, name, failure, at)
+                })?;
+            } else if frame["event"] == "prompt_request" {
                 host.worker_prompt(id, generation, &frame)?;
+            } else if frame["event"] == "async_tool_local" {
+                host.worker_async_local(id, generation, &frame)?;
+            } else if frame["event"] == "async_tool_begin" {
+                if host.generation == generation {
+                    if let (Some(call_id), Some(job), Some(name)) =
+                        (frame["call_id"].as_str(), frame["job"].as_str(), frame["name"].as_str()) {
+                        let admitted = async_tools::capacity(&host.db)? &&
+                            async_tools::admit(&host, id, job, name).unwrap_or(false);
+                        host.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":admitted}));
+                    }
+                }
+            } else if frame["event"] == "async_tool_ack" {
+                if host.generation == generation { async_tools::acknowledge(&host, id, &frame["jobs"])?; }
+            } else if frame["event"] == "pi_detach" {
+                host.detach_worker(id, generation, &frame)?;
             } else {
                 host.worker_tool(id, generation, frame)?;
             }
         }
+        for &id in host.children.keys() { host.flush_transcript(id)?; }
         host.poll_pending()?;
         if host.reap()? || host.deadline.is_some_and(|deadline| now() >= deadline) {
             host.recover()?;

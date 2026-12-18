@@ -31,16 +31,15 @@ fn tool(value: &Value) -> Tool {
             assert_eq!(args["kind"], "item");
             Tool::CreateEvent(text(&args["title"]).into())
         }
-        "send_message_to_team_member" => {
-            assert_eq!(args["action"], "send");
+        "send_message" if args.get("targets").is_some() => {
             Tool::Direct { targets: names(&args["targets"]), text: text(&args["text"]).into() }
         }
-        "broadcast_to_team" => {
+        "send_message" => {
             assert_eq!(args["audience"], "user");
             Tool::Announce(text(&args["text"]).into())
         }
         "stop_working" => {
-            assert_eq!(args["action"], "stop");
+            assert!(!text(&args["reason"]).is_empty());
             Tool::Stop
         }
         other => panic!("unmapped fixture tool {other}"),

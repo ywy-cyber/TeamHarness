@@ -1,8 +1,8 @@
 import {lstatSync, realpathSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {ledgerTools} from '../../application/ledger-tools.mjs';
-import {Runtime} from '../../application/runtime.mjs';
+import {randomUUID} from 'node:crypto';
+import {ledgerToolDefinitions} from './ledger-tool-definitions.mjs';
 import {config, redactValue, runStatus} from '../../infrastructure/config.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
 
@@ -58,7 +58,7 @@ function withSettings(callback) {
       if (!prior || record.version > prior.version) library.set(record.id, record);
     }
     return callback(member => candidateProvider(filename, {
-      agent: member, saved, activeProfile: get('active-profile'), role: library.get(member),
+      agent: member, activeProfile: get('active-profile'), role: library.get(member),
       libraryIds: [...library.keys()],
     }));
   } finally {
@@ -76,9 +76,10 @@ function preflight() {
       if (status === 'missing_credential') return {error: 'missing_key', message: `Agent ${agent} 缺少服务端模型凭据`};
       if (status !== 'ready') return {error: 'network', message: `Agent ${agent} 的预设不可在线运行`};
     }
-    const record = Runtime.prototype.session.call({store: {put() {}}}, settings);
-    Object.assign(record, {actor: agent, teamRun: true, teamTaskId: JSON.parse(task), created_at: Number(clock)});
-    return {session: redactValue(record), tools: ledgerTools(null, {actor: agent}).length};
+    const record = {id: randomUUID(), settings, messages: [], status: 'idle', events: [],
+      review: '未独立互审', pendingTools: [], actor: agent, teamRun: true,
+      teamTaskId: JSON.parse(task), created_at: Number(clock)};
+    return {session: redactValue(record), tools: ledgerToolDefinitions.length};
   });
 }
 

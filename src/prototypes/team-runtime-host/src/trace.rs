@@ -111,7 +111,7 @@ pub fn tool_started(db: &Database, run: &Run, name: &str, at: i64) -> Result<Str
 }
 
 /// 工具步骤结束：成功为 `tool_finished`；失败为 `tool_failed` + 契约错误码。
-pub fn tool_finished(db: &Database, run: &Run, step: &str, code: Option<&str>, at: i64)
+pub fn tool_finished(db: &Database, run: &Run, step: &str, name: &str, code: Option<&str>, at: i64)
     -> Result<(), String>
 {
     let (kind, mut event) = match code {
@@ -124,6 +124,9 @@ pub fn tool_finished(db: &Database, run: &Run, step: &str, code: Option<&str>, a
     event["parent_step_id"] = json!(run.id.clone());
     event["kind"] = json!(kind);
     event["at"] = json!(at);
+    if identifier(name) {
+        event["tool_name"] = json!(redact(name));
+    }
     append(db, &event)
 }
 
@@ -148,11 +151,14 @@ pub fn cancelled(db: &Database, run: &Run, code: &str, at: i64) -> Result<(), St
     terminal(db, run, "run_cancelled", Some(code), at)
 }
 
-/// 工具失败分类（`trace.mjs::toolFailure`）：未知结果、参数非法、其余工具错误。
+/// 工具失败分类（`trace.mjs::toolFailure`）：仅保留明确列出的诊断码。
 pub fn tool_failure_code(error: &str) -> &'static str {
     match error {
         "unknown" => "unknown_outcome",
         "arguments" => "invalid_tool_arguments",
+        "tool_timeout" => "tool_timeout",
+        "exec_failed" => "exec_failed",
+        "edit_mismatch" => "edit_mismatch",
         _ => "tool_error",
     }
 }
@@ -170,6 +176,10 @@ pub fn failure_code(reason: &str) -> &'static str {
         "network_denied" => "network_denied",
         "runtime_busy" => "runtime_error",
         "tool_error" | "not_found" => "tool_error",
+        "provider_timeout" => "provider_timeout",
+        "provider_transport_error" => "provider_transport_error",
+        "provider_protocol_error" => "provider_protocol_error",
+        "provider_in_band_error" => "provider_in_band_error",
         "provider_error" => "provider_error",
         _ if reason.strip_prefix("http_").is_some_and(|rest| !rest.is_empty()
             && rest.bytes().all(|byte| byte.is_ascii_digit())) => "provider_error",
@@ -204,6 +214,10 @@ mod tests {
     fn failure_codes_follow_trace_mappings() {
         assert_eq!(failure_code("http_500"), "provider_error");
         assert_eq!(failure_code("http_401"), "provider_error");
+        assert_eq!(failure_code("provider_timeout"), "provider_timeout");
+        assert_eq!(failure_code("provider_transport_error"), "provider_transport_error");
+        assert_eq!(failure_code("provider_protocol_error"), "provider_protocol_error");
+        assert_eq!(failure_code("provider_in_band_error"), "provider_in_band_error");
         assert_eq!(failure_code("tool_error"), "tool_error");
         assert_eq!(failure_code("not_found"), "tool_error");
         assert_eq!(failure_code("output_limit"), "output_limit");
@@ -214,6 +228,9 @@ mod tests {
         assert_eq!(failure_code("http_"), "runtime_error");
         assert_eq!(tool_failure_code("arguments"), "invalid_tool_arguments");
         assert_eq!(tool_failure_code("unknown"), "unknown_outcome");
+        assert_eq!(tool_failure_code("tool_timeout"), "tool_timeout");
+        assert_eq!(tool_failure_code("exec_failed"), "exec_failed");
+        assert_eq!(tool_failure_code("edit_mismatch"), "edit_mismatch");
         assert_eq!(tool_failure_code("exec_denied"), "tool_error");
     }
 }

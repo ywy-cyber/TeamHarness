@@ -24,7 +24,7 @@ Agent 库仍是 append-only：`records` 表里 `agent-library:<id>:<version>` �
 ```
 
 - `personal_prompt`：必填字符串，允许空串，按 UTF-16 码元计不超过 10000。
-- `model`：必填对象，键被显式白名单限定为 `provider_id` / `base_url` / `api` / `credential_ref` / `network`，可选 `name`（模型名，沿用 profile 的 `model` 字段语义）；未知键按名字拒绝。`api` 只接受 `openai-chat-completions`；`base_url` 必须是无凭据、无查询参数、无片段的 HTTPS URL。
+- `model`：必填对象，键被显式白名单限定为 `provider_id` / `base_url` / `api` / `credential_ref` / `network`，可选 `name`（模型名，沿用 profile 的 `model` 字段语义）；未知键按名字拒绝。`api` 是供应商协议的快照，支持 `openai-responses` 与 `openai-chat-completions`，不是模型侧覆盖项；`base_url` 必须是无凭据、无查询参数、无片段的 HTTPS URL。
 - `profile`：可选，写入时缺省取配置 `active` profile；它仍是成员工具策略的基座 lineage。
 - `tools`：可选，无重复的非空字符串数组。
 - `created_at`：服务端时钟（毫秒），不接收客户端传入。
@@ -87,7 +87,7 @@ node --test tests/agent-library-consumption.test.mjs
 - 改动文件：
   - `src/prototypes/team-runtime-host/provider-settings.mjs`
   - `src/prototypes/team-runtime-host/run-preflight.mjs`（同一兜底，避免派发预检先卡住）
-  - `configs/teamharness.cutover.json`
+  - 当时的切流候选配置（已退役；当前示例见 `configs/teamharness.example.json`）。
   - `/Users/ychyang/Documents/TeamHarness/tmp/r6-release/teamharness.r6.json`（现役 8765 的启动配置）
   - `src/interfaces/web/components/harness/agent-library.tsx`（「现有 Agents」只列库内版本）
   - 正式冻结配置 `configs/teamharness.json` **未动**。

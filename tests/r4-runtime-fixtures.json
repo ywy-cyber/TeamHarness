@@ -8,7 +8,7 @@
       "agent": "A",
       "prompt": "R4 original generation",
       "committedTool": {"name": "team_event", "args": {"action": "create", "kind": "item", "title": "R4 committed event"}},
-      "lateTool": {"name": "send_message_to_team_member", "args": {"action": "send", "targets": ["B"], "text": "R4 forbidden late message"}},
+      "lateTool": {"name": "send_message", "args": {"targets": ["B"], "text": "R4 forbidden late message"}},
       "lateModelTool": {"name": "team_event", "args": {"action": "create", "kind": "item", "title": "R4 forbidden late event"}},
       "expect": {"generationDelta": 1, "stopped": 1, "lateCode": "control_stop", "result": "interrupted", "eventTitles": ["R4 committed event"], "trace": ["run_started", "run_cancelled"]}
     },
@@ -23,8 +23,8 @@
       "ordinary": "R4 ordinary context contact@all.example",
       "targeted": "@A @A R4 targeted correction",
       "targetText": "R4 targeted correction",
-      "stopTool": {"name": "stop_working", "args": {"action": "stop", "reason": "fixture done"}},
-      "continueTool": {"name": "broadcast_to_team", "args": {"audience": "user", "text": "R4 explicit B progress"}},
+      "stopTool": {"name": "stop_working", "args": {"reason": "fixture done"}},
+      "continueTool": {"name": "send_message", "args": {"audience": "user", "text": "R4 explicit B progress"}},
       "expect": {
         "ordinaryStopped": 0,
         "targetedStopped": 1,

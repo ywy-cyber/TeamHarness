@@ -1,9 +1,0 @@
-# Workspace mutation boundary experiment
-
-Run `cargo test --offline --locked --manifest-path src/prototypes/workspace-mutation-boundary/Cargo.toml` from the project root. This test-only crate has no executable, library, or host registration.
-
-The positive fixture owns a synthetic directory exclusively. Under one generation lock it checks the leaf and full expected edit bytes, writes and syncs a new file, then renames within the held directory. Injected pre-rename failure leaves the old bytes and inode unchanged and removes staging. The rename switches name lookup atomically; already-open readers still see the old inode. The experiment does not claim durability across a crash, journal reconciliation, or cleanup after process death.
-
-A real workspace is **not** admitted. On macOS, renaming the directory leaves its held descriptor and mode `0700` unchanged. A directory descriptor and `O_NOFOLLOW` alone cannot prove other processes (especially same-UID ones) cannot move the directory or change the destination between validation and commit. The unverified scope rejects before opening or staging. A production successor needs an independently enforced private filesystem scope (including its parent and no untrusted writer with equivalent authority) and host-level serialization shared with permission and generation invalidation. A later path recheck is not a substitute.
-
-This is not Node parity: the experiment accepts one basename and precomputed replacement bytes, whereas Node accepts nested paths and implements JavaScript string replacement templates. Its atomic replace also changes the inode and does not preserve Node's in-place metadata or hardlink semantics. Keep the G148 Node corpus as the differential oracle; do not expose this fixture through a tool or accept that compatibility trade-off implicitly.

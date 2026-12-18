@@ -5,7 +5,7 @@
 //! - 路径必须是普通、非空、无 NUL；叶子不能是 `.`/`..`；
 //! - 父目录必须已存在（不自动建目录），解析后按真实路径拼接；
 //! - 叶子拒绝符号链接/重解析点与多硬链接；
-//! - 单文件上限沿用 `workspace_write::MAX_BYTES`（20000 字节），读同样受限且必须是 UTF-8。
+//! - 单文件上限沿用 `workspace_write::MAX_BYTES`（256 KiB），读同样受限且必须是 UTF-8。
 //!
 //! 真正的闸门在档位与操作员闸门（`permission_policy::Gate`）上：没有
 //! `--enable-full-access` 时宿主根本不会走到这个模块。
@@ -85,7 +85,7 @@ pub fn read(cwd: &Path, raw: &str) -> Result<String, String> {
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(FLAGS);
-    let mut file = options.open(&path).map_err(|_| "tool_permission".to_owned())?;
+    let file = options.open(&path).map_err(|_| "tool_permission".to_owned())?;
     let metadata = file.metadata().map_err(|_| "tool_permission")?;
     if !metadata.is_file() {
         return Err("tool_permission".into());
@@ -94,7 +94,7 @@ pub fn read(cwd: &Path, raw: &str) -> Result<String, String> {
         return Err("output_limit".into());
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| "tool_permission".to_owned())?;
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| "tool_permission".to_owned())?;
     if bytes.len() > MAX_BYTES {
         return Err("output_limit".into());
     }

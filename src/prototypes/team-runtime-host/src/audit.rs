@@ -1,4 +1,4 @@
-//! P7 审计流：`write`/`edit`/`exec`/提示词改写/自我反省的每一次实际尝试都落一条记录
+//! P7 审计流：`write`/`edit`/`bash`/提示词改写/自我反省的每一次实际尝试都落一条记录
 //! （含被拒绝的尝试），落在会话库里可查询的 `audit_event` 表。
 //!
 //! 唯一写入点在本模块；读入口是宿主 control op `audit_log`（HTTP 侧
@@ -85,29 +85,38 @@ pub fn list(db: &Database, session: &str, after: i64, limit: u64) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 
-    fn fixture() -> Database {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .expect("wall clock after epoch").as_nanos();
-        let path = std::env::temp_dir().join(format!("teamharness-audit-{}-{nanos}.sqlite", std::process::id()));
-        let _ = fs::remove_file(&path);
-        fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        Database::open_existing(&path).unwrap()
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
     }
 
-    fn event<'a>(db: &'a Database) -> Event<'a> {
+    fn fixture() -> (Fixture, Database) {
+        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .expect("wall clock after epoch").as_nanos();
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("teamharness-audit-{}-{nanos}-{sequence}.sqlite", std::process::id()));
+        fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let fixture = Fixture(path);
+        let db = Database::open_existing(&fixture.0).unwrap();
+        (fixture, db)
+    }
+
+    fn event() -> Event<'static> {
         Event { session: "default", agent: "A", mode: policy::Mode::WorkspaceWrite, tool: "write",
             target: "notes.txt", bytes: 3, decision: "allowed", reason: "" }
     }
 
     #[test]
     fn records_every_decision_with_complete_fields() {
-        let db = fixture();
-        let mut denied = event(&db);
+        let (_fixture, db) = fixture();
+        let mut denied = event();
         denied.decision = "denied";
         denied.reason = "tool_permission";
-        let first = record(&db, &event(&db)).unwrap();
+        let first = record(&db, &event()).unwrap();
         let second = record(&db, &denied).unwrap();
         assert!(second > first);
         let page = list(&db, "default", 0, 10).unwrap();
@@ -127,11 +136,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_decisions_and_missing_tables_read_empty() {
-        let db = fixture();
-        let mut invalid = event(&db);
+        let (_fixture, db) = fixture();
+        let mut invalid = event();
         invalid.decision = "maybe";
         assert!(record(&db, &invalid).is_err());
         assert_eq!(list(&db, "default", 0, 10).unwrap(), json!({"session":"default","events":[],"next_cursor":0}));
-        assert!(record(&db, &event(&db)).is_ok());
+        assert!(record(&db, &event()).is_ok());
     }
 }

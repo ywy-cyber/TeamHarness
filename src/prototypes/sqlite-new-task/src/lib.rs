@@ -1,5 +1,5 @@
 pub mod sqlite {
-    include!("../../sqlite-grant-transaction/src/sqlite.rs");
+    include!("sqlite.rs");
 
     #[link(name = "sqlite3")]
     unsafe extern "C" {
@@ -232,7 +232,14 @@ fn submit_with_scope(db: &Database, input: &Value, expected_generation: Option<i
         if members.is_empty() || members.iter().any(|agent| !roster.contains(agent)) { return Err("targets".into()); }
         let members: Vec<_> = members.iter().map(|agent| agent.as_str().ok_or("invalid member")).collect::<Result<_,_>>()?;
         let transaction = Transaction {db, team, at};
-        let (generation, stopped) = transaction.hard_stop(expected_generation, roster)?;
+        let (generation, stopped) = if approved_host {
+            let current = db.integer(c"SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'", &[])?
+                .unwrap_or(0);
+            if expected_generation != Some(current) { return Err("control_stop".into()); }
+            (current, json!([]))
+        } else {
+            transaction.hard_stop(expected_generation, roster)?
+        };
         let mut result = transaction.create(input, &members, generation)?;
         if let Some(key) = key {
             let receipt = json!({"fingerprint":fingerprint,"result":result}).to_string();

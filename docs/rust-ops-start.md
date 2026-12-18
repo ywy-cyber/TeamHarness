@@ -15,14 +15,6 @@ teamharness-r5-sealed-api serve-operations --approve-write-root \
 
 默认仍为离线模式。若操作员明确批准调用配置内的模型，在同一命令末尾加 `--pi-node "$canonical_node"`。启动用 Node 的现行配置校验，active profile 必须可运行；凭据仅由服务端解析。Pi 工作器和手动运行预检取显式 `CONFIG`，不读取夹具模式的 provider 配置环境变量。运行期间由操作员控制配置、数据库及其父目录，不在线替换文件。
 
-此开关接 `POST /api/v2/chat` 和 `POST /api/v2/run`（含默认别名及保存会话）。[离线验证的 slash 合同](rust-ops-command-matrix.md)涵盖帮助、列人、增删成员、结项及任务和事项；可运行成员的新派发进入真实 Pi，不可运行成员不被误派。启动不会自动派发旧工作：非终结账目仍拒绝启动，丢弃和完成记录不重放。保存会话按目录记录、根/子库物理身份及正式 `default` 账本分区读取历史与角色。旧 API 不因此开放，不代表获准切流。需从正式 CLI 访问此候选时，显式选择 [Rust HTTP 模式](rust-cli-cutover.md#显式-rust-http-客户端)，不要用默认 Node 模式打开同库。
+此开关接 `POST /api/v2/chat` 和 `POST /api/v2/run`（含默认别名及保存会话）。可运行成员的新派发进入 Pi，不可运行成员不被误派。启动不会自动派发旧工作：非终结账目仍拒绝启动，丢弃和完成记录不重放。保存会话按目录记录、根/子库物理身份及正式 `default` 账本分区读取历史与角色。旧 API 不因此开放。CLI 客户端用法见 [README](../README.md#用户入口)。
 
-```sh
-node tests/r5-ops-start.mjs "$http_binary" "$host_binary" "$dispatch_binary" 59186 --browser
-node tests/r5-ops-pi-online.mjs "$http_binary" "$host_binary" "$dispatch_binary" 59191
-node tests/r5-ops-command-matrix.mjs "$http_binary" "$host_binary" "$dispatch_binary" 59371 candidate
-```
-
-验收仅登记临时 `project-launcher` 工作区。完整前端在 Chrome 打开保存会话，刷新恢复历史，默认会话返回独立历史。命令结束后停止隔离实例，再用 Node 复开验证持久数据与物理身份。
-
-Pi 专项用 Node 建两份现役形状的隔离库和受控回环 TLS SSE。先确认拒绝未处理派发及启动零外发，再用默认别名和保存会话分别发送新消息，核对模型、预装历史、公开发言、终态及 Node 原路径复开。
+旧 R5 启动与在线探针已退役。当前验收按[隔离批次](acceptance-campaign.md)运行，离线回归入口见 [README](../README.md#验收)。

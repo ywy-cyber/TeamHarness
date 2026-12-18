@@ -77,7 +77,7 @@ fn execute_one(db: &Database, sql: &CStr, params: &[Bind<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn apply(db: &Database, team: &str, write: Write, request: bool) -> Result<()> {
+fn apply(db: &Database, team: &str, write: Write, request: bool) -> Result<Option<i64>> {
     match write {
         Write::Counter(value) => execute_one(db, c"INSERT INTO ledger_counter(name,value) VALUES('R',?)
             ON CONFLICT(name) DO UPDATE SET value=excluded.value", &[Integer(i64::try_from(value).map_err(|_| "invalid counter")?)]),
@@ -112,7 +112,8 @@ fn apply(db: &Database, team: &str, write: Write, request: bool) -> Result<()> {
                 &[Text(&row.to_string()), Text(&summary)])?;
             let seq = db.integer(c"SELECT last_insert_rowid()", &[])?.ok_or("missing stream seq")?;
             execute_one(db, c"INSERT INTO ledger_search(rowid,index_text,kind,ref_id,task_id,event_id)
-                SELECT seq,index_text,kind,ref_id,task_id,event_id FROM stream WHERE seq=?", &[Integer(seq)])
+                SELECT seq,index_text,kind,ref_id,task_id,event_id FROM stream WHERE seq=?", &[Integer(seq)])?;
+            return Ok(Some(seq));
         }
         Write::PutWait { agent, wait } => execute_one(db, c"INSERT INTO ledger_agent_wait(team_id,agent,kind,ref_id,deadline)
             VALUES(?1,?2,?3->>'$.kind',?3->>'$.ref_id',?3->>'$.deadline')
@@ -123,12 +124,13 @@ fn apply(db: &Database, team: &str, write: Write, request: bool) -> Result<()> {
         Write::AgentState(row) => execute_one(db, c"UPDATE ledger_agent_state
             SET state=?1->>'$.state',updated_at=?1->>'$.updated_at'
             WHERE team_id=?1->>'$.team_id' AND agent=?1->>'$.agent'", &[Text(&row.to_string())]),
-    }
+    }?;
+    Ok(None)
 }
 
 pub fn transact(db: &Database, team: &str, input: &Value,
     bind_actor: impl FnOnce() -> Result<String>,
-    persist_wake: impl FnOnce(&Value) -> Result<()>) -> Result<Value> {
+    persist_wake: impl FnOnce(&Value, i64) -> Result<()>) -> Result<Value> {
     transact_bound(db, team, input, || {
         if db.integer(MARKER, &[])? != Some(1) {
             return Err("marked event-review fixture required".into());
@@ -139,7 +141,7 @@ pub fn transact(db: &Database, team: &str, input: &Value,
 
 pub(super) fn transact_bound(db: &Database, team: &str, input: &Value,
     bind_actor: impl FnOnce() -> Result<String>,
-    persist_wake: impl FnOnce(&Value) -> Result<()>) -> Result<Value> {
+    persist_wake: impl FnOnce(&Value, i64) -> Result<()>) -> Result<Value> {
     let request = match input["op"].as_str() {
         Some("request") => true,
         Some("decide") => false,
@@ -168,13 +170,13 @@ pub(super) fn transact_bound(db: &Database, team: &str, input: &Value,
         match plan {
             Err((code, message)) => Ok(json!({"error":{"code":code,"message":message}})),
             Ok(plan) => {
+                let mut wake_seq = None;
                 for write in plan.writes {
-                    apply(db, team, write, request)?;
+                    if let Some(seq) = apply(db, team, write, request)? { wake_seq = Some(seq); }
                 }
-                persist_wake(&plan.notify)?;
+                persist_wake(&plan.notify, wake_seq.ok_or("missing review wake stream sequence")?)?;
                 Ok(json!({"result":plan.result,"notify":plan.notify}))
             }
         }
     })
 }
-

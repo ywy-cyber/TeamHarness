@@ -11,16 +11,22 @@ const FLAGS: libc::c_int = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW |
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadError {
     InvalidPath,
+    NotFound,
     Denied,
     TooLarge,
     InvalidUtf8,
     Changed,
 }
 
+fn lookup_error() -> ReadError {
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) { ReadError::NotFound }
+    else { ReadError::Denied }
+}
+
 fn open(parent: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> Result<File, ReadError> {
     let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if descriptor < 0 {
-        return Err(ReadError::Denied);
+        return Err(lookup_error());
     }
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
@@ -28,7 +34,7 @@ fn open(parent: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> Result<File,
 fn regular_entry(parent: BorrowedFd<'_>, name: &CStr) -> Result<libc::stat, ReadError> {
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(ReadError::Denied);
+        return Err(lookup_error());
     }
     let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
@@ -38,6 +44,10 @@ fn regular_entry(parent: BorrowedFd<'_>, name: &CStr) -> Result<libc::stat, Read
 }
 
 pub fn read_workspace(root: BorrowedFd<'_>, relative: &str) -> Result<String, ReadError> {
+    read_workspace_bounded(root, relative, MAX_BYTES)
+}
+
+pub fn read_workspace_bounded(root: BorrowedFd<'_>, relative: &str, max_bytes: usize) -> Result<String, ReadError> {
     if relative.len() > 1024 || relative.split('/').count() > 16 {
         return Err(ReadError::InvalidPath);
     }
@@ -59,16 +69,16 @@ pub fn read_workspace(root: BorrowedFd<'_>, relative: &str) -> Result<String, Re
         parent = next;
     }
     let entry = regular_entry(parent.as_fd(), &leaf)?;
-    let mut file = open(parent.as_fd(), &leaf, FLAGS)?;
+    let mut file = open(parent.as_fd(), &leaf, FLAGS).map_err(|e| if e == ReadError::NotFound { ReadError::Changed } else { e })?;
     let before = file.metadata().map_err(|_| ReadError::Denied)?;
     if !before.is_file() || before.dev() != device || before.nlink() != 1
         || entry.st_dev as u64 != device || entry.st_ino as u64 != before.ino() {
         return Err(ReadError::Denied);
     }
-    if before.len() > MAX_BYTES as u64 { return Err(ReadError::TooLarge); }
+    if before.len() > max_bytes as u64 { return Err(ReadError::TooLarge); }
     let mut content = Vec::new();
-    (&mut file).take((MAX_BYTES + 1) as u64).read_to_end(&mut content).map_err(|_| ReadError::Denied)?;
-    if content.len() > MAX_BYTES { return Err(ReadError::TooLarge); }
+    (&mut file).take((max_bytes + 1) as u64).read_to_end(&mut content).map_err(|_| ReadError::Denied)?;
+    if content.len() > max_bytes { return Err(ReadError::TooLarge); }
     let after = file.metadata().map_err(|_| ReadError::Denied)?;
     if after.nlink() != 1 || before.len() != after.len() || before.mtime() != after.mtime()
         || before.mtime_nsec() != after.mtime_nsec() || before.ctime() != after.ctime()
@@ -77,11 +87,11 @@ pub fn read_workspace(root: BorrowedFd<'_>, relative: &str) -> Result<String, Re
         return Err(ReadError::Changed);
     }
     for (part, (ancestor, inode)) in parts.iter().zip(ancestors) {
-        let actual = open(ancestor.as_fd(), part, FLAGS | libc::O_DIRECTORY)?;
+        let actual = open(ancestor.as_fd(), part, FLAGS | libc::O_DIRECTORY).map_err(|_| ReadError::Changed)?;
         let metadata = actual.metadata().map_err(|_| ReadError::Denied)?;
         if metadata.dev() != device || metadata.ino() != inode { return Err(ReadError::Changed); }
     }
-    let current = regular_entry(parent.as_fd(), &leaf)?;
+    let current = regular_entry(parent.as_fd(), &leaf).map_err(|_| ReadError::Changed)?;
     if current.st_dev as u64 != device || current.st_ino as u64 != after.ino() {
         return Err(ReadError::Changed);
     }

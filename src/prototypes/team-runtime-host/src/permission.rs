@@ -62,12 +62,14 @@ pub fn restrict(db: &Database, team: &str, expected: i64, at: i64, patch: &Value
     -> Result<Option<i64>, String>
 {
     let target = policy::parse_patch(patch).map_err(|_| invalid_error())?;
-    gate.admits(target).map_err(|code| format!("permission: full-access 需要操作员显式启用（{code}）"))?;
+    gate.require(target).map_err(|message| format!("permission: {message}"))?;
     db.immediate(|| {
         // 用「库里显式记录的档位」判断是否真的没变：未记录时 mode() 会回落到缺省档，
         // 那样把它修复成缺省档会被误判为无变化，会话永远停留在「权限无效」。
         let stored = db.text(c"SELECT coalesce((SELECT value FROM records WHERE key='conversation-permission'),'')", &[])?;
-        let existing = if stored.is_empty() { None } else { policy::Mode::parse(&stored) };
+        let existing = (!stored.trim().is_empty())
+            .then(|| policy::Mode::from_record(Some(&stored)).ok())
+            .flatten();
         if existing == Some(target) {
             return Ok(None);
         }
@@ -176,7 +178,9 @@ pub fn grants(host: &Host<'_>, agent: &str) -> Result<Vec<String>, String> {
     let profile = profile_tools(host, agent)?;
     let member = member_tools(&host.db, agent)?;
     // 会话权限只在工具调用时拦截，不在这里删减模型可见的工具清单。
-    Ok(policy::offered_tools(&profile, member.as_deref()))
+    let mode = effective(host)?;
+    Ok(policy::offered_tools(&profile, member.as_deref()).into_iter()
+        .filter(|tool| tool != "bash" || policy::allows(mode, tool)).collect())
 }
 
 pub fn roster(db: &Database, team: &str) -> Result<Vec<String>, String> {
@@ -231,7 +235,6 @@ pub fn state(host: &Host<'_>) -> Result<Value, String> {
     payload["stored_mode"] = json!(stored.as_str());
     payload["mode_clamped"] = json!(stored != active);
     payload["agents"] = json!(agents);
-    payload["exec_allowlist"] = json!(policy::exec_allowlist_for(active));
     payload["concurrency"] = json!(concurrency(&host.db)?);
     payload["concurrency_range"] = json!([1, 8]);
     Ok(payload)

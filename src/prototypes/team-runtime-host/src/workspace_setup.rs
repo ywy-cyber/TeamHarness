@@ -25,6 +25,8 @@ const CREATE: libc::c_int =
 pub const TEAM_DIR: &str = ".teamharness";
 pub const PROMPT_DIR: &str = ".teamharness/workspace-prompts";
 pub const CONFIG_FILE: &str = "config.toml";
+#[cfg(unix)]
+pub const BASH_RUNTIME_DIR: &str = "bash-runtime";
 
 pub struct Setup {
     pub directory_created: bool,
@@ -51,14 +53,25 @@ fn open_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<OwnedFd, String> 
 }
 
 #[cfg(unix)]
-fn make_dir(parent: BorrowedFd<'_>, child: &CString) -> Result<bool, String> {
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), child.as_ptr(), 0o755) } == 0 {
+fn make_dir(parent: BorrowedFd<'_>, child: &CString, mode: libc::mode_t) -> Result<bool, String> {
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), child.as_ptr(), mode) } == 0 {
         return Ok(true);
     }
     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
         return Ok(false);
     }
     Err(error_code())
+}
+
+#[cfg(unix)]
+pub fn ensure_bash_runtime(root: &WorkspaceRoot) -> Result<(), String> {
+    let team = name(TEAM_DIR)?;
+    make_dir(root.descriptor(), &team, 0o755)?;
+    let team_dir = open_dir(root.descriptor(), &team)?;
+    let runtime = name(BASH_RUNTIME_DIR)?;
+    make_dir(team_dir.as_fd(), &runtime, 0o700)?;
+    open_dir(team_dir.as_fd(), &runtime)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -111,10 +124,10 @@ pub fn ensure(root: &WorkspaceRoot) -> Result<Setup, String> {
     #[cfg(unix)]
     {
         let team = name(TEAM_DIR)?;
-        let directory_created = make_dir(root.descriptor(), &team)?;
+        let directory_created = make_dir(root.descriptor(), &team, 0o755)?;
         let team_dir = open_dir(root.descriptor(), &team)?;
         let prompts = name("workspace-prompts")?;
-        make_dir(team_dir.as_fd(), &prompts)?;
+        make_dir(team_dir.as_fd(), &prompts, 0o755)?;
         // 立刻打开一次，确认它是真实目录而不是符号链接。
         let _prompt_dir = open_dir(team_dir.as_fd(), &prompts)?;
         let config = name(CONFIG_FILE)?;
@@ -187,7 +200,7 @@ pub fn ensure_empty_file(root: &WorkspaceRoot, relative: &str) -> Result<bool, S
         for child in directories {
             let mut next = open_dir(directory.as_fd(), child);
             if next.is_err() {
-                make_dir(directory.as_fd(), child)?;
+                make_dir(directory.as_fd(), child, 0o755)?;
                 next = open_dir(directory.as_fd(), child);
             }
             directory = next?;

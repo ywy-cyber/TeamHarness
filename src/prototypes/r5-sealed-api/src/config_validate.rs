@@ -15,6 +15,8 @@ const PROFILE_FIELDS: &[&str] = &[
 ];
 const BAZHI_ENDPOINT: &str = "https://ai-api-gateway.app.baizhi.cloud/api/openai";
 const BAZHI_REFERENCE: &str = "auth_tokens:baizhi_api_key";
+pub(crate) const DEFAULT_CONTEXT_WINDOW: i64 = 1_048_576;
+pub(crate) const DEFAULT_MAX_OUTPUT: i64 = 131_072;
 
 fn invalid(message: impl Into<String>) -> Failure {
     ("config", message.into())
@@ -91,6 +93,44 @@ fn integer_field(profile: &Value, field: &str, fallback: Option<i64>, ceiling: i
     Ok(value)
 }
 
+fn normalize_budgets(fields: &mut serde_json::Map<String, Value>) -> Result<(), Failure> {
+    let budget = Value::Object(fields.clone());
+    let output = integer_field(&budget, "max_output", Some(DEFAULT_MAX_OUTPUT), 262_144)?;
+    let empty = serde_json::Map::new();
+    let tuning = match fields.get("compaction") {
+        None => &empty,
+        Some(value) => value.as_object().ok_or_else(|| invalid("compaction 须为明确对象"))?,
+    };
+    if tuning.keys().any(|key| !["enabled", "contextWindow", "reserveTokens", "keepRecentTokens"].contains(&key.as_str()))
+        || tuning.get("enabled").is_some_and(|enabled| !enabled.is_boolean())
+    {
+        return Err(invalid("非法压缩配置"));
+    }
+    let number = |key: &str, default| {
+        tuning.get(key).map_or(Ok(default), |value| value.as_i64()
+            .ok_or_else(|| invalid(format!("非法 compaction.{key}"))))
+    };
+    let legacy_window = number("contextWindow", DEFAULT_CONTEXT_WINDOW)?;
+    let window = integer_field(&budget, "context_window", Some(legacy_window), 2_000_000)?;
+    if window <= output || (tuning.contains_key("contextWindow") && legacy_window != window) {
+        return Err(invalid("context_window 必须大于 max_output，且与 compaction.contextWindow 一致"));
+    }
+    let reserve = number("reserveTokens", output + 16_384.min((window - output) / 4))?;
+    if !(output..window).contains(&reserve) {
+        return Err(invalid("非法自动压缩预留量"));
+    }
+    let keep = number("keepRecentTokens", 20_000.min(window - reserve - 1))?;
+    if !(1..window - reserve).contains(&keep) {
+        return Err(invalid("压缩保留量与预留量之和必须小于上下文窗口"));
+    }
+    fields.insert("context_window".into(), json!(window));
+    fields.insert("max_output".into(), json!(output));
+    fields.insert("compaction".into(), json!({
+        "enabled": true, "contextWindow": window, "reserveTokens": reserve, "keepRecentTokens": keep,
+    }));
+    Ok(())
+}
+
 fn workspace_path(profile: &Value) -> Result<(String, PathBuf), Failure> {
     let raw = profile["workspace"].as_str().filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("缺少字符串 workspace"))?;
@@ -121,8 +161,8 @@ fn validate_profile(name: &str, value: &Value) -> Result<Value, Failure> {
             return Err(invalid(format!("缺少字符串 {field}")));
         }
     }
-    if fields.get("api").and_then(Value::as_str) != Some("openai-chat-completions") {
-        return Err(invalid("仅支持显式 openai-chat-completions"));
+    if !fields.get("api").and_then(Value::as_str).is_some_and(|api| teamharness_agent_library::PROVIDER_APIS.contains(&api)) {
+        return Err(invalid("供应商协议须为 openai-responses 或 openai-chat-completions"));
     }
     if !valid_https(fields.get("base_url").and_then(Value::as_str).unwrap_or_default()) {
         return Err(invalid("base_url 必须是无凭据/查询参数的 HTTPS URL"));
@@ -137,36 +177,13 @@ fn validate_profile(name: &str, value: &Value) -> Result<Value, Failure> {
     }
     // Defaults and validation mirroring Node `config()`.
     integer_field(value, "timeout_ms", Some(10_000), 300_000)?;
-    let max_output = integer_field(value, "max_output", Some(1_024), 262_144)?;
-    if let Some(window) = fields.get("context_window") {
-        if !window.as_i64().is_some_and(|n| n > max_output && n <= 2_000_000) {
-            return Err(invalid("context_window 必须大于 max_output 且不超过 2000000"));
-        }
-    }
-    integer_field(value, "max_turns", Some(8), 100)?;
     integer_field(value, "max_context_chars", Some(60_000), 12_000_000)?;
     if let Some(value) = fields.get("length_retry_max_output") {
         let amount = value.as_i64().ok_or_else(|| invalid("非法 length_retry_max_output"))?;
         if amount <= 0 || amount > 262_144 { return Err(invalid("非法 length_retry_max_output")); }
     }
-    if let Some(compaction) = fields.get("compaction") {
-        let Some(object) = compaction.as_object() else { return Err(invalid("compaction 须为明确对象")); };
-        if object.keys().any(|key| !["enabled", "contextWindow", "reserveTokens", "keepRecentTokens"].contains(&key.as_str())) {
-            return Err(invalid("compaction 含未知字段"));
-        }
-        let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        let window = object.get("contextWindow").and_then(Value::as_i64)
-            .filter(|value| (1..=2_000_000).contains(value)).ok_or_else(|| invalid("非法 compaction.contextWindow"))?;
-        let reserve = object.get("reserveTokens").and_then(Value::as_i64).unwrap_or(16_384);
-        let keep = object.get("keepRecentTokens").and_then(Value::as_i64).unwrap_or(20_000);
-        if !(1..=2_000_000).contains(&reserve) || !(1..=2_000_000).contains(&keep) {
-            return Err(invalid("非法 compaction 保留量"));
-        }
-        if reserve + keep >= window { return Err(invalid("压缩保留量与前留量之和必须小于上下文窗口")); }
-        if enabled && reserve < max_output { return Err(invalid("自动压缩前留 token 不能小于 max_output")); }
-    }
-    if fields.get("retries").is_some_and(|value| value.as_i64() != Some(0)) {
-        return Err(invalid("第一版不自动重试"));
+    if fields.get("retries").is_some_and(|value| !matches!(value.as_i64(), Some(0..=5))) {
+        return Err(invalid("retries 须为 0–5 的整数"));
     }
     if fields.get("network").is_some_and(|value| !value.is_boolean()) {
         return Err(invalid("network 须为布尔值"));
@@ -207,6 +224,8 @@ pub(crate) fn resolve_profile(document: &Value, name: &str, profile: &Value) -> 
         if fields.contains_key(key) { return Err(invalid("连接配置须定义在供应商层")); }
         if let Some(value) = connection.get(key) { fields.insert(key.to_owned(), value.clone()); }
     }
+    fields.entry("api").or_insert_with(|| json!(teamharness_agent_library::DEFAULT_PROVIDER_API));
+    normalize_budgets(&mut fields)?;
     Ok(Value::Object(fields))
 }
 
@@ -305,6 +324,39 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn missing_budgets_default_and_legacy_switch_cannot_disable_compaction() {
+        let (root, workspace) = fixture();
+        let mut config = document(profile(&workspace));
+        let fields = config["profiles"]["p"].as_object_mut().unwrap();
+        fields.remove("context_window");
+        fields.remove("max_output");
+        fields.insert("compaction".into(), json!({"enabled":false}));
+        let resolved = resolve_profile(&config, "p", &config["profiles"]["p"]).unwrap();
+        assert_eq!(resolved["context_window"], DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(resolved["max_output"], DEFAULT_MAX_OUTPUT);
+        assert_eq!(resolved["compaction"]["enabled"], true);
+        config["profiles"]["p"]["context_window"] = json!(32768);
+        assert!(resolve_profile(&config, "p", &config["profiles"]["p"]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protocol_defaults_on_provider_only() {
+        let (root, workspace) = fixture();
+        let mut config = document(profile(&workspace));
+        config["providers"]["test"].as_object_mut().unwrap().remove("api");
+        let resolved = resolve_profile(&config, "p", &config["profiles"]["p"]).unwrap();
+        assert_eq!(resolved["api"], "openai-responses");
+        validate_profile("p", &resolved).unwrap();
+        config["providers"]["test"]["api"] = json!("openai-chat-completions");
+        let resolved = resolve_profile(&config, "p", &config["profiles"]["p"]).unwrap();
+        assert_eq!(resolved["api"], "openai-chat-completions");
+        config["profiles"]["p"]["api"] = json!("openai-responses");
+        assert!(resolve_profile(&config, "p", &config["profiles"]["p"]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn fixture() -> (PathBuf, PathBuf) {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let directory = std::env::temp_dir().join(format!("teamharness-config-{}-{stamp}", std::process::id()));
@@ -327,7 +379,7 @@ mod tests {
         let config = directory.join("config.json");
         fs::write(&config, document(profile(&workspace)).to_string()).unwrap();
         let (presets, resolved) = check_config(&config).unwrap();
-        assert_eq!(resolved, workspace);
+        assert_eq!(resolved, workspace.canonicalize().unwrap());
         let presets = presets.as_array().unwrap();
         assert_eq!(presets.len(), 3);
         assert_eq!(presets[0]["id"], "A");

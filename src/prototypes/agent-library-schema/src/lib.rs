@@ -18,12 +18,13 @@ pub mod skills;
 pub const MAX_ID_CHARS: usize = 64;
 pub const MAX_PROMPT_UTF16: usize = 10_000;
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-pub const API: &str = "openai-chat-completions";
+pub const DEFAULT_PROVIDER_API: &str = "openai-responses";
+pub const PROVIDER_APIS: [&str; 2] = [DEFAULT_PROVIDER_API, "openai-chat-completions"];
 pub const BAIZHI_ENDPOINT: &str = "https://ai-api-gateway.app.baizhi.cloud/api/openai";
 pub const BAIZHI_REFERENCE: &str = "auth_tokens:baizhi_api_key";
 
 const LEGACY_ALLOWED: [&str; 5] = ["id", "profile", "prompt", "tools", "skills"];
-const OPTIONAL_TOOLS: [&str; 4] = ["read", "write", "edit", "exec"];
+const OPTIONAL_TOOLS: [&str; 4] = ["read", "write", "edit", "bash"];
 const CANONICAL_FIELDS: [&str; 7] = ["id", "version", "personal_prompt", "model", "profile", "tools", "skills"];
 const MODEL_FIELDS: [&str; 6] = ["provider_id", "base_url", "api", "credential_ref", "network", "name"];
 
@@ -112,8 +113,8 @@ impl Model {
         if self.provider_id.is_empty() {
             return Err(invalid("model.provider_id 不能为空"));
         }
-        if self.api != API {
-            return Err(invalid("model.api 仅支持 openai-chat-completions"));
+        if !PROVIDER_APIS.contains(&self.api.as_str()) {
+            return Err(invalid("model.api 仅支持 openai-responses 或 openai-chat-completions"));
         }
         validate_base_url(&self.base_url)?;
         validate_credential_ref(self)

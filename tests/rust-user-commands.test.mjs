@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdirSync, mkdtempSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
-import {Runtime} from '../src/application/runtime.mjs';
-import {TeamService} from '../src/application/team-service.mjs';
 import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {Trace} from '../src/infrastructure/trace.mjs';
 import {providerConfigEnv} from '../src/prototypes/team-runtime-host/provider-settings.mjs';
-import {settingsFor} from './accept.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const work = mkdtempSync(join(root, 'tmp/g109-commands-'));
@@ -27,13 +24,16 @@ const [front, host, worker] = ['r5-sealed-api', 'team-runtime-host', 'sqlite-man
   assert.equal(built.status, 0, built.stderr);
   return join(target, 'debug', `teamharness-${crate}`);
 });
-process.env.TEAMHARNESS_COMMAND_PARSER = 'js';
 const teamId = 'fixture';
 const participants = ['A', 'B'];
 
 function fixture(name) {
   const directory = join(work, `${name}.r5-runtime`);
   mkdirSync(directory);
+  writeFileSync(join(directory, 'fixture-config.json'), JSON.stringify({
+    active: 'default', profiles: {default: {model: 'fixture/default', network: false, tools: []}},
+    agent_presets: Object.fromEntries(participants.map(agent => [agent, 'default'])),
+  }));
   const file = join(directory, 'seed.manual-dispatch-fixture.sqlite');
   const inspect = fn => {
     const store = new Store(file);
@@ -43,7 +43,11 @@ function fixture(name) {
     for (const marker of ['rust-r4-candidate', 'rust-manual-dispatch', 'r5-runtime-writer']) store.put(`fixture:${marker}`, true);
     store.put('fixture:rust-r4-recovery-team', teamId);
     store.put('control:run-generation', 7);
-    participants.forEach(agent => ledger.addAgent(agent));
+    store.put('conversation-permission', 'read-only');
+    for (const id of participants) {
+      ledger.addAgent(id);
+      store.put(`agent-library:${id}:1`, {id, version: 1, profile: 'default', prompt: `Test ${id}`});
+    }
     const task = ledger.createTask({title: '合成任务', goal: '目标', acceptance: '验收', owner: 'A',
       grantId: ledger.issueGrant({kind: 'new_task', message: '合成建任务授权'}).id});
     ledger.createEvent({title: '既有未结事项', taskId: task.id, assignee: ['A'], createdBy: 'user'});
@@ -52,27 +56,6 @@ function fixture(name) {
     new Trace(store).initialize();
   });
   return {file, inspect};
-}
-
-function comparable(value) {
-  if (Array.isArray(value)) return value.map(comparable);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
-    /^(created_at|closed_at|expires_at|used_at|updated_at|at)$/.test(key) && typeof item === 'number' ? 'clock' : comparable(item)]));
-}
-
-async function runNode(file, commands) {
-  const store = new Store(file);
-  const ledger = new Ledger(store, {teamId});
-  const runtime = new Runtime(store);
-  const team = new TeamService({store, ledger, runtime, participants, settingsOf: () => settingsFor(work),
-    transport: () => assert.fail('model transport forbidden in this fixture')});
-  team.scheduleDispatch = () => {};
-  try {
-    const receipts = [];
-    for (const [text, run] of commands) receipts.push(await team.command(text, {run}));
-    return receipts;
-  } finally { store.close(); }
 }
 
 function launch(context, database) {
@@ -116,19 +99,28 @@ const close = '/satisfy_task T-0001 独立验收记录 @正文';
 const unlinked = '/event 新独立事项 | 正文含 @字符 以及说明 @B';
 const linked = '/event 关联已结任务 | 保留旧事项 @A --task T-0001';
 
-test('real Node commands and Rust candidate HTTP agree on task close and event records', {timeout: 20000}, async context => {
-  const node = fixture('node');
+test('task close and event HTTP receipts match the persisted Rust records', {timeout: 20000}, async context => {
   const rust = fixture('rust');
   const candidate = launch(context, rust.file);
   const commands = [[close, true], [unlinked, false], [linked, false]];
-  const expected = await runNode(node.file, commands);
-  for (const [index, [text, run]] of commands.entries()) {
+  const receipts = [];
+  for (const [text, run] of commands) {
     const result = await candidate.request('/api/v2/conversations/default/chat', text, run);
     assert.equal(result.status, 200, JSON.stringify(result.body));
-    assert.deepEqual(comparable(result.body), comparable(expected[index]));
+    assert.equal(result.body.dispatched, false);
+    receipts.push(result.body);
   }
   const actual = snapshot(rust);
-  assert.deepEqual(comparable(actual), comparable(snapshot(node)));
+  assert.deepEqual(receipts.map(receipt => receipt.kind), ['satisfy_task', 'event', 'event']);
+  assert.deepEqual(receipts.map(receipt => receipt.message), actual.messages);
+  assert.deepEqual(receipts[0].task, actual.tasks[0]);
+  assert.equal(receipts[0].task.status, 'done');
+  for (const [index, agents, task] of [[1, ['B'], null], [2, ['A'], 'T-0001']]) {
+    const receipt = receipts[index];
+    assert.deepEqual(receipt.agents, agents);
+    assert.deepEqual(receipt.event, actual.events.find(event => event.id === `E-000${index + 1}`));
+    assert.equal(receipt.event.task_id, task);
+  }
   assert.equal(actual.grants.at(-1).kind, 'satisfy_task');
   assert.equal(actual.grants.at(-1).task_id, 'T-0001');
   assert.equal(actual.grants.at(-1).used_by, 'user');

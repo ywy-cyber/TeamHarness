@@ -33,7 +33,7 @@ for (const crate of ['team-runtime-host', 'sqlite-manual-dispatch']) {
 
 const textContent = message => typeof message?.content === 'string' ? message.content
   : Array.isArray(message?.content) ? message.content.map(part => part?.text ?? '').join('') : '';
-const STOP = {name: 'stop_working', args: {action: 'stop', reason: 'synthetic'}};
+const STOP = {name: 'stop_working', args: {reason: 'synthetic'}};
 
 function seed(file, {roster, config, team = 'fixture'}) {
   const db = new DatabaseSync(file);
@@ -74,6 +74,9 @@ function seed(file, {roster, config, team = 'fixture'}) {
         credential_ref: 'env:P5_TEST_KEY', network: true, name: 'p5-local'},
       profile: 'local',
     }));
+    for (const id of ['B', 'C']) {
+      put.run(`agent-library:${id}:1`, JSON.stringify({id, version: 1, profile: 'local', personal_prompt: ''}));
+    }
     const member = db.prepare('INSERT INTO ledger_roster(team_id,agent,active,joined_at) VALUES (?,?,?,?)');
     for (const agent of roster) member.run(team, agent, 1, Date.now());
     db.exec('PRAGMA journal_mode=DELETE');
@@ -82,10 +85,13 @@ function seed(file, {roster, config, team = 'fixture'}) {
 
 function configure(file, workspace, {tools = ['read'], maxContextChars = 60000} = {}) {
   writeFileSync(file, JSON.stringify({active: 'local', agent_presets: {A: 'local', B: 'local', C: 'local'},
-    profiles: {local: {
+    providers: {loopback: {
       provider_id: 'loopback', base_url: `https://127.0.0.1:${port}/v1`, api: 'openai-chat-completions',
-      model: 'p5-local', credential_ref: 'env:P5_TEST_KEY', system_prompt: 'P5_PROFILE_SYSTEM',
-      workspace, network: true, tools, timeout_ms: 5000, max_output: 256, max_turns: 8,
+      credential_ref: 'env:P5_TEST_KEY', network: true,
+    }},
+    profiles: {local: {
+      provider: 'loopback', model: 'p5-local', system_prompt: 'P5_PROFILE_SYSTEM',
+      workspace, tools, timeout_ms: 5000, max_output: 256, max_turns: 8,
       max_context_chars: maxContextChars,
     }}}));
 }
@@ -119,7 +125,8 @@ test('session config drives per-request workspace/personal user prefixes', {time
       for await (const chunk of request) payload += chunk;
       const body = JSON.parse(payload);
       bodies.push(body);
-      const completed = body.messages.filter(message => message.role === 'assistant' &&
+      const latest = body.messages.findLastIndex(message => message.role === 'user' && textContent(message).includes('P5_MODE_'));
+      const completed = body.messages.slice(latest).filter(message => message.role === 'assistant' &&
         Array.isArray(message.tool_calls) && message.tool_calls.length).length;
       const step = completed === 0 ? {name: 'read', args: {path: 'fixture.txt'}} : STOP;
       const call = {id: `p5-${bodies.length}`, type: 'function',
@@ -184,6 +191,7 @@ test('session config drives per-request workspace/personal user prefixes', {time
   await waitFrame(frame => frame.event === 'ready');
 
   const db = new DatabaseSync(file);
+  db.exec('PRAGMA busy_timeout=5000');
   const sql = (statement, ...values) => { const stmt = db.prepare(statement); return values.length ? stmt.run(...values) : stmt.run(); };
   const get = (statement, ...values) => db.prepare(statement).get(...values);
   context.after(() => db.close());
@@ -212,8 +220,10 @@ test('session config drives per-request workspace/personal user prefixes', {time
     if (done.event !== 'finished') clean();
     return {id, event: done.event, reason: outcome?.reason};
   };
-  const bodiesFor = mode => bodies.filter(body =>
-    body.messages.some(message => message.role === 'user' && textContent(message).includes(`P5_MODE_${mode}`)));
+  const bodiesFor = mode => bodies.filter(body => {
+    const latest = body.messages.findLast(message => message.role === 'user' && textContent(message).includes('P5_MODE_'));
+    return latest && textContent(latest).includes(`P5_MODE_${mode}`);
+  });
   const assertPrefix = (mode, {filename, marker}) => {
     const captured = bodiesFor(mode);
     assert(captured.length >= 2, `${mode}: expected >=2 provider requests, got ${captured.length}; ${stderr}`);

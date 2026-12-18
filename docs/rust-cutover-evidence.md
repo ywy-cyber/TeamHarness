@@ -1,6 +1,6 @@
 # Rust 切流证据索引（2026-12-10）
 
-本索引只列"切流前必须成立的门"与对应证据位置。**所有演练都在副本或隔离端口上做，正式 8765 与正式库未参与**（唯一例外：只读核对正式库的队列闸门）。
+本索引记录当时的切流条件与证据位置；旧 runbook 的节号用于在 Git 历史追溯，不是现行步骤。当前操作见 [实战验收批次](acceptance-campaign.md)。**所有演练都在副本或隔离端口上做，正式 8765 与正式库未参与**（唯一例外：只读核对正式库的队列闸门）。
 
 | 门 | 结论 | 证据 |
 |---|---|---|
@@ -27,7 +27,7 @@
    - **单会话 10 轮**：20 个派发全部 `finished`，20 个 run；`runtime_trace=140` 行（`run_started=20`、`tool_started=50`、`tool_finished=50`、`run_finished=20`），每 run 恰好 1 条开始 + 1 条终态；`ledger_agent_state` 最终 A/B 均 `idle`、`ledger_agent_wait=0`、`session:*` 无 `pendingTools` 残留；每轮 A/B 各 1 条 speech；平均约 0.33s/轮（294–383ms，随机器负载波动）。
    - **stop 打断并发中的会话**：被停会话 2 个旧派发 `discarded`，2 个 run 落 `run_cancelled(user_cancelled)`，0 条 speech；旁观会话 2 个派发仍 `finished`、2 个 run `run_finished`、A/B 各 1 条 speech；stop 回复 `["dispatch:1","dispatch:2"]`（约 0.08–0.10s 返回）。
    - **已修缺陷（两个根因，2026-12-10）**：
-     * ① journal_mode 不一致：`src/prototypes/r5-sealed-api/src/create_session.rs` 的 stage 库用 `open_existing` 打开后直接 `BEGIN IMMEDIATE` 建 schema，未设 journal mode，SQLite 默认成 **rollback/delete**；Node `Store` 是 WAL。已修：在 stage 库首次写入前执行 `PRAGMA journal_mode=WAL` 并校验返回 `wal`。**既有 rollback 会话库不迁移**（离线切 mode 需独占锁，风险大于收益；只有新建库是 WAL），详见 `docs/rust-cutover-runbook.md` §1.1。
+     * ① journal_mode 不一致：`src/prototypes/r5-sealed-api/src/create_session.rs` 的 stage 库用 `open_existing` 打开后直接 `BEGIN IMMEDIATE` 建 schema，未设 journal mode，SQLite 默认成 **rollback/delete**；Node `Store` 是 WAL。已修：在 stage 库首次写入前执行 `PRAGMA journal_mode=WAL` 并校验返回 `wal`。**既有 rollback 会话库不迁移**（离线切 mode 需独占锁，风险大于收益；只有新建库是 WAL）。
      * ② 锁被误判成权限：`src/prototypes/team-runtime-host/pi-worker.mjs` 的 `isCurrent()` 用 `catch { return false; }` 把任何读库错误都当“权限已撤销”；`src/prototypes/team-runtime-host/context.mjs` 的只读连接也没有忙等待。已修：Rust 访问层与 Node worker 只读连接统一 `PRAGMA busy_timeout=5000`；`isCurrent()` 改三态（true/false/undefined），忙锁落 `runtime_busy`（暂不可判定），不再落 `tool_permission`；Rust 里 “读库失败即 tool_permission” 的旧分支（`workspace_prompt.rs`、`direct_tools.rs`）改走 `store_failure`/`busy_store_error`，忙锁同样归 `runtime_busy`。
    - **复测结论**：`CC_SMOKE_JOURNAL=default`（不预切 WAL）32/32 断言 PASS，证据 `summary-default-journal.json` 的 `passed:true`、`hostStderr` 无 SQLite 锁错误；默认跑同样 32/32 PASS（`summary.json`）。新增瞬时锁用例：独立连接 `BEGIN IMMEDIATE` 持写锁 1.5s，S6 两个派发仍 `finished`、`run_failed=0`、`system` 错误 0 条、agent_state 收尾 idle，1.78s 内收敛。另加 `tests/rust-sqlite-busy-classification.test.mjs`：rollback 库 600ms 读锁 → `readToolScope()` 等待后返回同一 scope；6s 长锁 → 抛 `runtime_busy`，绝不抛 `tool_permission`（2/2 PASS）。
    - **残余边界**：既有 rollback 库未做迁移，只靠忙等待与归因运行；忙等待上界 5s 仍可能被真实长事务（>5s 持锁）超过；只在本机 127.0.0.1 两个会话、单服务进程内验证；无真实多用户身份/远程并发；观察期是 10 轮短长跑，不是小时/天级浸泡；假 provider 不是真实模型；「同一 Agent 重叠排队（两条 chat 在途）」未纳入本组用例；未覆盖正式端口 8765 与正式库。

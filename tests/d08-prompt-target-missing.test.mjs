@@ -76,6 +76,7 @@ function seed(file) {
     put.run('conversation-config:default', JSON.stringify({
       agents: ['A'], workspace_prompt: {A: 'SCOPE.md'},
     }));
+    put.run('agent-library:A:1', JSON.stringify({id: 'A', version: 1, profile: 'local', personal_prompt: ''}));
     put.run('agent-library:d08-agent:1', JSON.stringify({
       id: 'd08-agent', version: 1, personal_prompt: 'D08_PERSONAL_PROMPT',
       model: {provider_id: 'loopback', base_url: 'https://127.0.0.1:1/v1', api: 'openai-chat-completions',
@@ -91,10 +92,13 @@ function providerConfig(workspace) {
   return {
     active: 'local',
     agent_presets: {A: 'local'},
-    profiles: {local: {
+    providers: {loopback: {
       provider_id: 'loopback', base_url: 'https://127.0.0.1:1/v1', api: 'openai-chat-completions',
-      model: 'd08-local', credential_ref: 'env:D08_TEST_KEY', system_prompt: 'D08_PROFILE_SYSTEM',
-      workspace, network: true, tools: ['read', 'team_task', 'write', 'edit'],
+      credential_ref: 'env:D08_TEST_KEY', network: true,
+    }},
+    profiles: {local: {
+      provider: 'loopback', model: 'd08-local', system_prompt: 'D08_PROFILE_SYSTEM',
+      workspace, tools: ['read', 'team_task', 'write', 'edit'],
       timeout_ms: 5000, max_output: 256, max_turns: 8,
     }},
   };

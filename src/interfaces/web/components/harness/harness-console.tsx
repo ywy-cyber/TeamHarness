@@ -1,19 +1,20 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, PanelRight, Square, Terminal } from "lucide-react";
+import { PanelRight, Square, Terminal } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
-import { COMMAND_LABELS, goalLabels, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
+import { COMMAND_LABELS, goalLabels, goalRoundLabel, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
 import { AgentColorsContext, type AgentColors } from "@/lib/agent-theme";
 import { harnessApi } from "@/lib/harness-api";
-import { ChatStream } from "@/components/harness/chat-stream";
+import { AgentActivity, ChatStream } from "@/components/harness/chat-stream";
 import Link from "next/link";
 import { buttonVariants } from "@/components/ui/button";
 import { ContextViewer } from "@/components/harness/context-viewer";
+import type { MessageTarget } from "@/lib/transcript-location";
 import { SessionPermissionDialog } from "@/components/harness/session-permission";
 import { MemberWorkspaceConfig } from "@/components/harness/member-workspace-config";
 import { MemberToolsPanel } from "@/components/harness/member-tools";
@@ -175,13 +176,16 @@ export function HarnessConsole() {
 function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
-  const { state, connected, error, refresh, send, stop, setReception, search } = useHarness(session.id);
+  const { state, connected, error, refresh, send, stop, setReception } = useHarness(session.id);
+  const [panelWidth, setPanelWidth] = useState(400);
+  function resizePanel(width: number) {
+    setPanelWidth(Math.max(320, Math.min(width, window.innerWidth * 0.6, 960)));
+  }
   const [traceOpen, setTraceOpen] = useState(true);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  const [viewingAgent, setViewingAgent] = useState<string | null>(null);
+  const [viewer, setViewer] = useState<{agent: string; target?: MessageTarget} | null>(null);
   const [editingAgent, setEditingAgent] = useState<string | null>(null);
-  const active = state?.tasks.filter((task) => task.status === "active").length ?? 0;
-  const running = state?.running.length ?? 0;
+  const active = state?.goals?.filter(goal => goal.status === "running").length ?? 0;
 
   async function handleSend(text: string, requestId?: string) {
     const command = text.trim();
@@ -209,7 +213,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
       if (result.kind === "goal" && /^\/goal\s+list$/i.test(command) && result.goals) {
         toast.info(result.goals.length ? `目标列表（${result.goals.length}）` : "当前会话暂无目标", {
           description: <div className="max-h-60 overflow-auto">{result.goals.map(goal => (
-            <p key={goal.id}>{goal.id} · {goal.task_id} · {goal.agents.join("、")} · {goalLabels[goal.status]} {goal.round}/{goal.max_rounds}</p>
+            <p key={goal.id}>{goal.id} · {goal.objective} · {goal.agents.join("、")} · {goalLabels[goal.status]} {goalRoundLabel(goal)}</p>
           ))}</div>,
           duration: 12000,
         });
@@ -308,38 +312,53 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
       )}
       <div
         className={cn(
-          "relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] transition-[grid-template-columns] duration-200 ease-out motion-reduce:transition-none",
+          "relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)]",
           traceOpen
-            ? "lg:grid-cols-[minmax(0,1fr)_400px]"
+            ? "lg:grid-cols-[minmax(0,1fr)_min(60%,var(--panel-width))]"
             : "lg:grid-cols-[minmax(0,1fr)_0px]",
         )}
+        style={{"--panel-width": `${panelWidth}px`} as React.CSSProperties}
       >
         <section aria-labelledby="chat-title" className="relative z-10 flex min-h-0 min-w-0 flex-col">
+          {traceOpen && <div role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical"
+            tabIndex={0} aria-valuenow={Math.round(panelWidth)} aria-valuemin={320} aria-valuemax={960}
+            className="absolute inset-y-0 -right-1 z-50 hidden w-2 cursor-col-resize touch-none select-none hover:bg-primary/30 focus-visible:bg-primary/30 lg:block"
+            onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+            onPointerMove={event => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                resizePanel(event.currentTarget.parentElement!.parentElement!.getBoundingClientRect().right - event.clientX);
+              }
+            }}
+            onKeyDown={event => {
+              if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                event.preventDefault();
+                resizePanel(panelWidth + (event.key === "ArrowLeft" ? 20 : -20));
+              }
+            }} />}
           <div className="terminal-gutter border-b border-border py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h1 id="chat-title" className="text-sm font-semibold"><span aria-hidden="true" className="mr-2 text-primary">&gt;</span>对话</h1>
-              <div className="flex items-center gap-2">
-                {running > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-[11px] text-primary">
-                    <Activity className="size-3" />
-                    {running} 运行中
-                  </span>
-                )}
-                <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <div className="ml-auto flex items-center gap-3">
+                <span className="hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:inline-flex">
                   <span className={cn("size-1.5 rounded-full", active ? "bg-emerald-300" : "bg-muted-foreground/40")} />
-                  {active ? `${active} 个进行中的任务` : "没有进行中的任务"}
+                  {active ? `${active} 个进行中的目标` : "没有进行中的目标"}
                 </span>
+                {state && <AgentActivity key={session.id} state={state} connected={connected} />}
               </div>
             </div>
           </div>
 
-          {viewingAgent ? (
-            <ContextViewer sessionId={session.id} agent={viewingAgent}
-              onBack={() => setViewingAgent(null)} />
-          ) : (
-            <>
+          {viewer && (
+            <ContextViewer key={`${session.id}:${viewer.agent}:${viewer.target?.messageId}`} sessionId={session.id}
+              agent={viewer.agent} target={viewer.target} onBack={() => setViewer(null)} />
+          )}
+          <div className={viewer ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
               {state
-                ? <ChatStream state={state} />
+                ? <ChatStream state={state} onOpenMessage={(agent, messageId) => {
+                  const message = state.messages.find(item => item.source === agent && item.id === messageId);
+                  const dispatch = message?.external_id?.match(/^(?:r4|stop):(\d+):/)?.[1];
+                  setViewer({agent, target: {messageId, seq: message?.seq, dispatch: dispatch ? Number(dispatch) : undefined}});
+                }} />
                 : error
                   ? (
                     <div role="alert" className="terminal-gutter flex min-h-0 flex-1 flex-col items-start gap-2 py-6 text-sm">
@@ -349,10 +368,9 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
                     </div>
                   )
                   : <LoadingState />}
-              <Composer tasks={state?.tasks} onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
+              <Composer onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
                 libraryAgents={libraryAgents} />
-            </>
-          )}
+          </div>
         </section>
 
         {traceOpen && (
@@ -381,12 +399,10 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           {state ? (
             <WorkTrace
               onGoal={handleSend}
-              sessionId={session.id}
               state={state}
               onReceptionChange={handleReception}
               onEditAgent={(agent) => setEditingAgent(agent)}
-              onSelectAgent={(agent) => setViewingAgent(agent)}
-              onSearch={search}
+              onSelectAgent={(agent) => setViewer({agent})}
               onClose={() => setTraceOpen(false)}
             />
           ) : (
@@ -413,9 +429,9 @@ function AgentConfigDialog({sessionId, agent, onClose}: {sessionId: string; agen
     if (dialog.current && !dialog.current.open) dialog.current.showModal();
   }, []);
   return <dialog ref={dialog} onClose={onClose} aria-label={`修改 ${agent} 配置`}
-    className="fixed inset-0 m-auto max-h-[96dvh] w-[min(96vw,100rem)] space-y-4 overflow-auto border border-border bg-card p-6 text-foreground backdrop:bg-black/65">
-    <div className="flex items-center justify-between gap-3">
-      <h2 className="text-sm font-semibold">{agent} 配置（当前会话）</h2>
+    className="settings-dialog">
+    <div className="settings-dialog-header">
+      <h2>{agent} 配置 <span className="align-middle text-xs font-normal text-muted-foreground">当前会话</span></h2>
       <Button type="button" size="sm" variant="ghost" onClick={() => dialog.current?.close()}>关闭</Button>
     </div>
     <MemberWorkspaceConfig sessionId={sessionId} agent={agent} />

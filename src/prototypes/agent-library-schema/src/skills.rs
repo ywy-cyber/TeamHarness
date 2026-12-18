@@ -106,7 +106,7 @@ pub fn catalog(config: &Value) -> Value {
 
 pub fn effective(version: &Value, settings: &Value) -> Vec<String> {
     let mut names = parse(&version["skills"]).unwrap_or_default();
-    if let Some(value) = settings.get("skills") {
+    if let Some(value) = settings.get("skills").filter(|value| !value.is_null()) {
         let selected = parse(value).unwrap_or_default();
         names.retain(|name| selected.contains(name));
     }

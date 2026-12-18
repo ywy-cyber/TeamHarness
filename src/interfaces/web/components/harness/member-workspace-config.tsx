@@ -44,12 +44,12 @@ export function MemberWorkspaceConfig({sessionId, agent}: {sessionId: string; ag
     } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   };
-  return <div className="space-y-2">
-    <p>提示词来源：{current?.personal_prompt_inherited ? "继承 Agent 库" : current ? "当前会话覆盖" : "加载中"}</p>
+  return <div className="settings-panel">
+    <p className="text-xs text-muted-foreground">提示词来源：{current?.personal_prompt_inherited ? "继承 Agent 库" : current ? "当前会话覆盖" : "加载中"}</p>
     <label className="block">成员工作区提示词
       <textarea aria-label={`${agent} 成员工作区提示词`} value={prompt}
         onChange={event => setPrompt(event.target.value)} disabled={!current?.writable || busy}
-        className="mt-1 min-h-28 w-full border border-border bg-background p-2" />
+        className="prompt-editor mt-2" />
     </label>
     <label className="block">思考程度
       <select aria-label={`${agent} 思考程度`} value={effort}

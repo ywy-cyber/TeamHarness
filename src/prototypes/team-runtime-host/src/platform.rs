@@ -7,16 +7,18 @@
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileInfo {
     pub identity: (u64, u64),
     pub links: u32,
     pub is_file: bool,
+    #[cfg(windows)]
     pub is_dir: bool,
     pub reparse: bool,
-    pub writable: bool,
 }
 
 #[cfg(windows)]
@@ -28,7 +30,6 @@ mod win {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -37,7 +38,6 @@ mod win {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const OPEN_EXISTING: u32 = 3;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
     #[repr(C)]
     struct ByHandleFileInformation {
@@ -72,17 +72,6 @@ mod win {
             information: *mut ByHandleFileInformation,
         ) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
-        fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32;
-    }
-
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptGenRandom(
-            algorithm: *mut c_void,
-            buffer: *mut u8,
-            length: u32,
-            flags: u32,
-        ) -> i32;
     }
 
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
@@ -119,7 +108,6 @@ mod win {
                 is_file: meta.is_file(),
                 is_dir: meta.is_dir(),
                 reparse: true,
-                writable: attrs & FILE_ATTRIBUTE_READONLY == 0,
             });
         }
         let is_dir = meta.is_dir();
@@ -148,35 +136,20 @@ mod win {
             is_file: meta.is_file(),
             is_dir,
             reparse,
-            writable: attrs & FILE_ATTRIBUTE_READONLY == 0,
         })
     }
 
     pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
-        let (volume, index, _) = handle_info(file.as_raw_handle() as *mut c_void)?;
-        Ok((volume, index))
+        file_identity_and_links(file).map(|(identity, _)| identity)
+    }
+
+    pub fn file_identity_and_links(file: &File) -> io::Result<((u64, u64), u32)> {
+        let (volume, index, links) = handle_info(file.as_raw_handle() as *mut c_void)?;
+        Ok(((volume, index), links))
     }
 
     pub fn create_private(path: &Path) -> io::Result<File> {
         std::fs::OpenOptions::new().write(true).create_new(true).open(path)
-    }
-
-    pub fn random_bytes(buffer: &mut [u8]) -> io::Result<()> {
-        if buffer.len() > u32::MAX as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "random buffer too large"));
-        }
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status < 0 {
-            return Err(io::Error::other(format!("BCryptGenRandom status {status}")));
-        }
-        Ok(())
     }
 
     pub fn canonical_matches(path: &Path, resolved: &Path) -> bool {
@@ -191,22 +164,12 @@ mod win {
         matches!((normalized(path), normalized(resolved)), (Some(left), Some(right)) if left == right)
     }
 
-    #[allow(dead_code)]
-    pub fn hide_or_clear_readonly(path: &Path, read_only: bool) -> io::Result<()> {
-        let name = wide(path)?;
-        let attrs = fs::metadata(path)?.file_attributes();
-        let next = if read_only { attrs | FILE_ATTRIBUTE_READONLY } else { attrs & !FILE_ATTRIBUTE_READONLY };
-        if unsafe { SetFileAttributesW(name.as_ptr(), next) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(unix)]
 mod unix {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Read};
+    use std::io;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
@@ -216,9 +179,7 @@ mod unix {
             identity: (meta.dev(), meta.ino()),
             links: meta.nlink() as u32,
             is_file: meta.is_file(),
-            is_dir: meta.is_dir(),
             reparse: meta.file_type().is_symlink(),
-            writable: meta.mode() & 0o200 != 0,
         })
     }
 
@@ -229,10 +190,6 @@ mod unix {
 
     pub fn create_private(path: &Path) -> io::Result<File> {
         OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-    }
-
-    pub fn random_bytes(buffer: &mut [u8]) -> io::Result<()> {
-        File::open("/dev/urandom")?.read_exact(buffer)
     }
 
     pub fn canonical_matches(path: &Path, resolved: &Path) -> bool {
@@ -253,18 +210,20 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     os::file_identity(file)
 }
 
-pub fn create_private(path: &Path) -> io::Result<File> {
-    os::create_private(path)
+#[cfg(windows)]
+pub fn file_identity_and_links(file: &File) -> io::Result<((u64, u64), u32)> {
+    os::file_identity_and_links(file)
 }
 
-pub fn random_bytes(buffer: &mut [u8]) -> io::Result<()> {
-    os::random_bytes(buffer)
+pub fn create_private(path: &Path) -> io::Result<File> {
+    os::create_private(path)
 }
 
 pub fn canonical_matches(path: &Path, resolved: &Path) -> bool {
     os::canonical_matches(path, resolved)
 }
 
+#[cfg(any(windows, test))]
 pub fn normalize_canonical(resolved: &Path) -> PathBuf {
     #[cfg(windows)]
     {

@@ -3,6 +3,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
 import {ConversationManager} from "./conversation-manager";
+import { modeLabel } from "./session-permission";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -49,6 +50,9 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const workspaceIssue = workspaceProblem(workspace);
+  const modes = catalog?.available_modes ?? [];
+  const selectedMode = modes.find(option => option.mode === permissionMode);
+  const permitted = selectedMode?.available === true;
   const presetIds = catalog?.presets.map((preset) => preset.id) ?? [];
   // 只保留库内独有的 id；每个 id 取版本号最大的一条用于展示模型。
   const libraryOnly = mergeAgentIds([], libraryVersions.map((version) => version.id))
@@ -62,7 +66,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pending || !title.trim() || !agents.length || workspaceIssue) return;
+    if (pending || !title.trim() || !agents.length || workspaceIssue || !permitted) return;
     setPending(true);
     setError("");
     try {
@@ -99,6 +103,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
           setTitle("");
           setAgents([]);
           setWorkspace(defaultWorkspace(catalog, current));
+          setPermissionMode("read-only");
           setError("");
           dialog.current?.showModal();
         }}>
@@ -106,15 +111,15 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
       </Button>
       <dialog ref={dialog} aria-labelledby="create-conversation-title"
         onCancel={(event) => { if (pending) event.preventDefault(); }}
-        className="fixed inset-0 m-auto max-h-[85dvh] w-[min(92vw,30rem)] overflow-auto border border-border bg-card p-5 text-foreground backdrop:bg-black/65">
+        className="settings-dialog max-w-xl">
         <form className="space-y-4" onSubmit={(event) => void create(event)}>
-          <h2 id="create-conversation-title" className="text-sm font-semibold">新建会话</h2>
-          <label className="block space-y-1 text-xs">
+          <h2 id="create-conversation-title" className="settings-dialog-header">新建会话</h2>
+          <label className="block space-y-2 font-medium">
             <span>会话名称</span>
             <Input required maxLength={80} value={title} onChange={(event) => setTitle(event.target.value)} />
           </label>
-          <div className="space-y-1 text-xs">
-            <label className="block space-y-1">
+          <div className="space-y-1.5">
+            <label className="block space-y-2 font-medium">
               <span>工作区</span>
               <Input value={workspace} placeholder="/Users/you/Documents/TeamHarness"
                 autoComplete="off" spellCheck={false} aria-invalid={workspaceIssue ? true : undefined}
@@ -128,16 +133,23 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
               <p role="alert" className="text-[11px] text-rose-300">工作区：{workspaceIssue}</p>
             )}
           </div>
-          <label className="block text-xs">会话权限
-            <select aria-label="新会话权限" value={permissionMode} onChange={event => setPermissionMode(event.target.value)}
-              className="ml-2 border border-border bg-background p-1">
-              <option value="read-only">只读</option>
-              <option value="workspace-write">工作区可写（仅路径限制，非沙箱）</option>
-              <option value="full-access">完全访问（仅已授权工具，谨慎选择）</option>
+          <label className="block font-medium">会话权限
+            <select aria-label="新会话权限" aria-describedby="create-mode-hint" value={permissionMode} onChange={event => setPermissionMode(event.target.value)}
+              className="mt-2 block w-full border border-border bg-background p-2 font-normal">
+              {modes.map(option => <option key={option.mode} value={option.mode} disabled={!option.available}>
+                {modeLabel(option.mode)}{option.available ? "" : "（不可用）"}
+              </option>)}
             </select>
           </label>
-          <fieldset className="space-y-1.5">
-            <legend className="mb-1.5 text-xs">Agent（来自 Agents 管理库，至少一名）</legend>
+          <div id="create-mode-hint" className="space-y-1 text-xs leading-5 text-muted-foreground wrap-anywhere">
+            {!selectedMode && <p role="alert">无法确认可用权限，请刷新后重试。</p>}
+            {permitted && <p>{selectedMode.reason}</p>}
+            {modes.filter(option => !option.available).map(option => <p key={option.mode} className="text-amber-200">
+              {modeLabel(option.mode)}不可用：{option.reason ?? "服务未授权此档位"}
+            </p>)}
+          </div>
+          <fieldset className="min-w-0 space-y-2 [&>label]:rounded-xl [&>label]:bg-background/50 [&>label:has(:checked)]:border-primary/50 [&>label:has(:checked)]:bg-primary/5">
+            <legend className="mb-2 font-semibold">Agent <span className="text-xs font-normal text-muted-foreground">至少一名 · 已选 {agents.length} 名</span></legend>
             {catalog?.presets.map((preset) => (
               <label key={preset.id}
                 className="flex cursor-pointer items-start gap-2 border border-border px-2.5 py-2 text-xs">
@@ -184,7 +196,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
               onClick={() => dialog.current?.close()}>取消</Button>
             <Button type="submit" size="sm"
               title={workspaceIssue ? `工作区：${workspaceIssue}` : undefined}
-              disabled={pending || !title.trim() || !agents.length || Boolean(workspaceIssue)}>
+              disabled={pending || !title.trim() || !agents.length || Boolean(workspaceIssue) || !permitted}>
               {pending ? "创建中…" : "创建会话"}
             </Button>
           </div>

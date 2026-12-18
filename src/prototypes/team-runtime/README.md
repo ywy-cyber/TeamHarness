@@ -1,9 +1,8 @@
 # R4 Rust orchestration slice
 
-From the repository root, compare the same frozen cases on both runtimes:
+From the repository root, run the Rust regression against the frozen cases:
 
 ```sh
-node tests/r4-runtime-fixture.mjs
 CARGO_TARGET_DIR="$PWD/tmp/r4-rust-target" ~/.cargo/bin/cargo test --offline --locked --manifest-path src/prototypes/team-runtime/Cargo.toml -- --nocapture
 ```
 

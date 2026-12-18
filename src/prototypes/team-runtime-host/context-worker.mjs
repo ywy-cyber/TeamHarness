@@ -8,8 +8,8 @@ import {lstatSync, realpathSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {Store} from '../../infrastructure/store.mjs';
 import {loadProfiles, ensure, redact} from '../../infrastructure/config.mjs';
-import {Application} from '../../application/api.mjs';
-import {AgentLibrary} from '../../application/agent-library.mjs';
+import {Ledger} from '../../infrastructure/ledger.mjs';
+import {TeamContext} from '../../application/team-context.mjs';
 import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../../domain/harness-prompt.mjs';
 
 const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
@@ -50,17 +50,14 @@ try {
   const {profiles, active} = loadProfiles(configFile);
   ensure(Object.hasOwn(profiles, active), 'config', 'active 须引用已有 profile');
   const rootDb = new DatabaseSync(rootFile, {readOnly: true});
-  const rootStore = {
-    list(prefix) {
-      return rootDb.prepare('SELECT value FROM records WHERE substr(key,1,?)=? ORDER BY key')
-        .all(prefix.length, prefix).map(row => JSON.parse(row.value));
+  const versions = rootDb.prepare("SELECT value FROM records WHERE substr(key,1,14)='agent-library:' ORDER BY key");
+  const library = {
+    latest(id) {
+      return versions.all().map(row => JSON.parse(row.value)).filter(record => record.id === id)
+        .sort((left, right) => right.version - left.version)[0] ?? null;
     },
   };
-  const library = new AgentLibrary(rootStore, profiles);
   store = new Store(sessionFile);
-  const savedConcurrency = store.get('conversation-concurrency');
-  const maxConcurrency = Number.isInteger(savedConcurrency) && savedConcurrency >= 1 && savedConcurrency <= 8
-    ? savedConcurrency : 3;
   const settingsForAgent = member => {
     const version = library.latest(member);
     if (!version) return undefined;
@@ -68,29 +65,24 @@ try {
       `Agent ${member} 引用的 profile 不存在: ${version.profile}`);
     return profiles[version.profile];
   };
-  const application = new Application(store, profiles[active], {
-    profiles, defaultProfile: active, maxConcurrency, settingsForAgent,
-  });
-  application.teamService.conversationConfig = true;
-  application.teamService.agentLibrary = library;
   const document = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   const harness = document?.harness_system_prompt;
   const configured = typeof harness === 'string' ? harness : harness?.prompt;
-  application.teamService.harnessPrompt = configured && String(configured).trim()
-    ? String(configured) : DEFAULT_HARNESS_SYSTEM_PROMPT;
+  const team = new TeamContext({store, ledger: new Ledger(store), settingsForAgent, library,
+    harnessPrompt: configured && String(configured).trim() ? String(configured) : DEFAULT_HARNESS_SYSTEM_PROMPT});
   let result;
   if (command === 'context') {
-    result = await application.teamService.previewContext(agent);
+    result = await team.previewContext(agent);
   } else if (command === 'compact') {
     const instructions = JSON.parse(instructionsJson);
     if (instructions !== null && instructions !== undefined && typeof instructions !== 'string') {
       throw Object.assign(new Error('压缩侧重点须为不超过4000字符的字符串'), {code: 'config'});
     }
-    result = await application.teamService.compactAgent(agent, {
+    result = await team.compactAgent(agent, {
       ...(instructions === null || instructions === undefined ? {} : {instructions}),
     });
   } else if (command === 'usage') {
-    result = await application.teamService.contextUsage();
+    result = await team.contextUsage();
   } else {
     throw Object.assign(new Error('未知上下文命令'), {code: 'config'});
   }

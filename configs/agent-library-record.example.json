@@ -11,5 +11,5 @@
     "name": "fixture-model"
   },
   "profile": "fixture",
-  "tools": ["view", "edit"]
+  "tools": ["trace", "edit"]
 }

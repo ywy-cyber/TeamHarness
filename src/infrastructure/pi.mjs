@@ -12,13 +12,9 @@ let compactionLoaded;
 export function piCompaction() {
   return compactionLoaded ??= (async () => {
     const entry = import.meta.resolve('@earendil-works/pi-coding-agent');
-    const [compaction, sessions, messages] = await Promise.all([
-      import(new URL('core/compaction/compaction.js', entry)),
-      import(new URL('core/session-manager.js', entry)),
-      import(new URL('core/messages.js', entry)),
-    ]);
-    ensure(typeof sessions.buildSessionProjection === 'function' && typeof messages.convertToLlm === 'function',
+    const compaction = await import(new URL('core/compaction/compaction.js', entry));
+    ensure(typeof compaction.prepareCompaction === 'function' && typeof compaction.compact === 'function',
       'engine_version', 'Pi compaction API mismatch; reinstall project dependencies using npm ci');
-    return {...compaction, buildSessionProjection: sessions.buildSessionProjection, convertToLlm: messages.convertToLlm};
+    return compaction;
   })();
 }

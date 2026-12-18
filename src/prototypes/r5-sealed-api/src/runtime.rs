@@ -224,9 +224,6 @@ impl Host {
                             reply["result"]["generation"].as_i64().is_some_and(|value| value >= 0))),
                     "chat" => reply["result"]["event"] == "chat_accepted",
                     "goal" => reply["result"]["kind"] == "goal" && reply["result"]["goals"].is_array(),
-                    "new_task" => reply["result"]["kind"] == "new_task",
-                    "satisfy_task" => reply["result"]["kind"] == "satisfy_task",
-                    "event" => reply["result"]["kind"] == "event",
                     "add_agent" | "remove_agent" => reply["result"]["kind"] == operation
                         && reply["result"]["message"].is_object() && receipt_strings(&reply["result"]["agents"])
                         && receipt_strings(&reply["result"]["participants"]) && receipt_strings(&reply["result"]["stopped"])
@@ -451,19 +448,6 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
             return Err(("chat", "原语目标写在命令的@提及里".into()));
         }
         let name = text.split(js_space).next().unwrap_or(text);
-        if name.eq_ignore_ascii_case("/new_task") {
-            let mut frame = json!({"text":text,"run":fields.get("run") != Some(&json!(false))});
-            if let Some(key) = request_id { frame["command_request_id"] = json!(key); }
-            return host.control("new_task", frame).map_err(|error| match error {
-                ("runtime_rejected", message) => match message.as_str() {
-                    "idempotency_conflict" => ("idempotency_conflict", "此 request_id 已用于不同的 /new_task 请求".into()),
-                    "targets" => ("targets", "目标不是队伍成员或队伍中没有可用的 Agent".into()),
-                    _ if message.starts_with("用法：") || message.starts_with("任务标题") => ("command", message),
-                    _ => ("runtime_rejected", message),
-                },
-                other => other,
-            });
-        }
         if name.eq_ignore_ascii_case("/goal") {
             if request_id.is_some() || fields.get("run").is_some_and(|run| run != &json!(true)) {
                 return Err(("command", "/goal 不接受 request_id 或禁用运行".into()));
@@ -475,14 +459,14 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
         }
         if name.eq_ignore_ascii_case("/stop") {
             if text.len() != name.len() { return Err(("command", "用法：/stop".into())); }
-            if request_id.is_some() { return Err(("request_id", "request_id 仅支持 /new_task".into())); }
+            if request_id.is_some() { return Err(("request_id", "聊天不支持 request_id".into())); }
             return stop(host).map(|receipt| json!({"kind":"stop","stopped":stopped_dispatches(&receipt),
                 "deferred":false,"dispatched":false}));
         }
         if let Some(operation) = ["add_agent", "remove_agent", "list_agent", "help"].into_iter()
             .find(|operation| name.strip_prefix('/').is_some_and(|name| name.eq_ignore_ascii_case(operation)))
         {
-            if request_id.is_some() { return Err(("request_id", "request_id 仅支持 /new_task".into())); }
+            if request_id.is_some() { return Err(("request_id", "聊天不支持 request_id".into())); }
             return host.control(operation, json!({"text":text})).map_err(|failure| match failure {
                 ("runtime_rejected", message) => {
                     if let Some(message) = message.strip_prefix("agent: ") {
@@ -498,46 +482,26 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
                 other => other,
             });
         }
-        let operation = if name.eq_ignore_ascii_case("/satisfy_task") {
-            "satisfy_task"
-        } else if name.eq_ignore_ascii_case("/event") {
-            "event"
-        } else {
-            return Err(("command", "斜杠原语由现有命令入口处理".into()));
-        };
-        if request_id.is_some() {
-            return Err(("request_id", "request_id 仅支持 /new_task".into()));
-        }
-        return host.control(operation, json!({"text":text,"run":fields.get("run") != Some(&json!(false))}))
-            .map_err(|failure| match failure {
-                ("runtime_rejected", message) => match message.as_str() {
-                    "task" => ("task", "任务已结束".into()),
-                    "grant" => ("grant", "结项授权必须指向已有任务".into()),
-                    "evidence" => ("evidence", "结项须提供证据".into()),
-                    "not_found" => ("not_found", "任务不存在".into()),
-                    "targets" => ("targets", "目标不是队伍成员或队伍中没有可用的 Agent".into()),
-                    "message" => ("message", "消息正文无效".into()),
-                    _ if message.starts_with("用法：") || message.starts_with("事项标题") => ("command", message),
-                    _ => ("runtime_rejected", message),
-                },
-                other => other,
-            });
+        return Err(("command", "未知命令，请用 /help 查看支持的命令".into()));
     }
     if request_id.is_some() {
-        return Err(("request_id", "request_id 仅支持 /new_task".into()));
+        return Err(("request_id", "聊天不支持 request_id".into()));
     }
-    if fields.get("run").is_some_and(|run| run != &json!(true)) ||
-        fields.get("targets").is_some_and(|targets| targets != &json!([])) {
-        return Err(("chat", "此候选仅支持运行普通聊天，目标请写在正文 @提及中".into()));
+    if fields.get("run").is_some_and(|run| !run.is_boolean()) {
+        return Err(("chat", "run 须为布尔值".into()));
+    }
+    if fields.get("targets").is_some_and(|targets| targets != &json!([])) {
+        return Err(("chat", "目标请写在正文 @提及中".into()));
     }
     if !pi {
         return Err(("network", "候选聊天需要注入 Pi 执行器".into()));
     }
     let cleaned = BEARER.replace_all(text, "Bearer [REDACTED]");
     let cleaned = SECRET.replace_all(&cleaned, "[REDACTED]");
-    let accepted = host.control("chat", json!({"text":cleaned}))?;
+    let run = fields.get("run").and_then(Value::as_bool).unwrap_or(true);
+    let accepted = host.control("chat", json!({"text":cleaned,"run":run}))?;
     Ok(json!({"message":accepted["message"],"grant":null,"stopped":[],
-        "deferred":false,"run_status":"ready"}))
+        "deferred":!run,"run_status":"ready"}))
 }
 
 impl Drop for Host {
@@ -710,7 +674,6 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             return Err(("not_found", "接口不存在".into()));
         }
         if method == "POST" && parts.as_slice() == ["api", "v2", "conversations"] {
-            // 新建会话的成员校验：config 预设或根库 Agent 库里的 id。
             let library = {
                 let root = sessions.get("default").ok_or_else(missing)?;
                 root.file.check()?;
@@ -723,8 +686,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             // 缺省工作区 = 当前工程根（运维配置里唯一的 workspace）；夹具模式没有该概念则为 None。
             let default_workspace = approval.and_then(|grant| grant.pi.as_ref())
                 .map(|pi| pi.workspace.as_path());
-            let (record, workspace, permission_mode) = create_session::record(config, online_presets, &library, &body,
-                default_workspace)?;
+            let (record, workspace, permission_mode) = create_session::record(&library, &body, default_workspace, gate)?;
             return create_saved_session(&mut sessions, binary, worker, node, record,
                 workspace.as_deref(), permission_mode, std::mem::take(&mut fail_initialization_once), approval, gate);
         }
@@ -812,6 +774,12 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
                 .map_err(|_| ("not_found", "Agent 不存在".into()))?;
             let session = sessions.get(*id).ok_or_else(missing)?;
+            if query.split('&').any(|entry| entry == "view=monitor") {
+                return web_reads::agent_transcript_monitor(&open_reader(session)?, &name);
+            }
+            if let Some(before) = query.split('&').find_map(|field| field.strip_prefix("before=")) {
+                return web_reads::agent_transcript_history(&open_reader(session)?, &name, before);
+            }
             return web_reads::agent_transcript(&open_reader(session)?, &name);
         }
         if let ("PATCH", ["api", "v2", "conversations", id, "agents", agent, "reception"]) =
@@ -865,8 +833,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             };
             let project = |scope: Value| -> Reply {
                 match (node, provider) {
-                    (Some(node), Some(provider)) => operations::project_member_tools(node, provider, scope,
-                        approval.is_some_and(|grant| grant.pi.is_some())),
+                    (Some(_), Some(provider)) => operations::project_member_tools(provider, scope),
                     _ => Ok(operations::offline_member_tools()),
                 }
             };
@@ -1006,7 +973,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
         if method == "GET" {
             let root = &sessions["default"];
             match parts.as_slice() {
-                ["api", "v2", "conversations"] => return web_reads::session_catalog(config, online_presets, &open_reader(root)?),
+                ["api", "v2", "conversations"] => return web_reads::session_catalog(config, online_presets, &open_reader(root)?, gate),
                 ["api", "v2", "agent-library"] => {
                     let db = open_reader(root)?;
                     return if query.split('&').any(|entry| entry == "schema=canonical") {
@@ -1045,6 +1012,8 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                 state["permission"] = permission;
                 let root_db = Database::open_live_reader(&root_database_path).map_err(storage)?;
                 web_reads::state_compaction(&mut state, &db, &root_db, config)?;
+                drop(root_db);
+                drop(db);
                 if let Ok(usage) = host.control("context_usage", json!({})) {
                     state["context_usage"] = usage;
                 }

@@ -4,13 +4,8 @@
 // 所有断言只针对 Rust 宿主的 control / tool 响应、落盘文件与库内审计行，
 // 不拿现役 Node 的权限实现当 oracle。
 //
-// P7 加固：full-access 放开 shell 解释器（bash -c 可用）；read-only/workspace-write 仍拒解释器，
-// 且按完整 argv 递归识别 env/sudo/nohup/time/nice/xargs/command 等包装器与 find -exec 间接执行；
-// 切档被拒、越权拒都落 denied 审计；permission_state 暴露 stored_mode / mode_clamped。
-//
-// 覆盖：① 三档 × 写路径矩阵（根内成功、根外按档放行/拒绝）与 exec 差异；
-// ② full-access 未开操作员闸门时 available:false + operator_not_enabled，且切档被拒；
-// ③ 每次 write/edit/exec/提示词改写/自我反省（含拒绝）都有字段齐全的审计行；
+// 覆盖：① 写路径矩阵（根内成功、根外按档放行/拒绝）；
+// ③ 每次 write/edit/提示词改写/自我反省（含拒绝）都有字段齐全的审计行；
 // ④ 越权改 harness_system_prompt / 别人的文件 / 越界路径被拒且落审计；
 // ⑤ 连续两次修改产生 v1/v2，可按版本读回并回滚到 v1；
 // ⑥ self_review 落新版本且审计在案；⑦ GET 读入口（audit + 版本 + permission 状态）走真实 HTTP。
@@ -37,6 +32,7 @@ const hostBinary = path.join(build, 'debug/teamharness-team-runtime-host');
 const workerBinary = path.join(build, 'debug/teamharness-sqlite-manual-dispatch');
 const apiBinary = path.join(build, 'debug/teamharness-r5-sealed-api');
 const HOSTED = [];
+let server;
 
 function sh(command, args, options = {}) {
   const result = spawnSync(command, args, {encoding: 'utf8', timeout: 300_000, ...options});
@@ -50,25 +46,8 @@ for (const crate of ['team-runtime-host', 'sqlite-manual-dispatch', 'r5-sealed-a
     `src/prototypes/${crate}/Cargo.toml`, '--target-dir', build], {cwd: root});
 }
 
-const TOOLS = ['read', 'write', 'edit', 'exec', 'team_task', 'view',
-  'update_workspace_prompt', 'self_review'];
-const SENSITIVE = ['write', 'edit', 'exec', 'update_workspace_prompt', 'self_review'];
-// 包装器绕行样例（要求：workspace-write 下全部拒，full-access 下解析到解释器也放行）。
-const WRAPPER_BYPASS = [
-  ['/usr/bin/env', ['/bin/bash', '-c', 'echo bypass']],
-  ['/usr/bin/env', ['-i', 'bash', 'bypass.sh']],
-  ['/usr/bin/env', ['FOO=bar', 'bash', '-c', 'echo bypass']],
-  ['/usr/bin/sudo', ['-u', 'root', 'bash', '-c', 'echo bypass']],
-  ['/usr/bin/nohup', ['bash', '-c', 'echo bypass']],
-  ['/usr/bin/time', ['bash', '-c', 'echo bypass']],
-  ['/usr/bin/nice', ['-n', '5', 'bash', '-c', 'echo bypass']],
-  ['/usr/bin/xargs', ['bash', '-c', 'echo bypass']],
-  ['/usr/bin/timeout', ['5', 'bash', '-c', 'echo bypass']],
-  ['/usr/bin/find', ['.', '-exec', 'bash', '-c', 'echo bypass', ';']],
-  ['/bin/bash', ['bypass.sh']],
-  ['/usr/bin/python3', ['-c', 'print("bypass")']],
-  ['/usr/bin/node', ['-e', 'console.log("bypass")']],
-];
+const TOOLS = ['read', 'write', 'edit', 'team_task', 'trace', 'self_review'];
+const SENSITIVE = ['write', 'edit', 'self_review'];
 
 function fixture(name, {tools = TOOLS, prompt = '# A prompt\n', config} = {}) {
   const directory = path.join(scratch, `${name}.r5-runtime`);
@@ -86,6 +65,9 @@ function fixture(name, {tools = TOOLS, prompt = '# A prompt\n', config} = {}) {
     store.put('control:run-generation', 7);
     store.put('fixture:rust-r4-tool-policy:A', {tools});
     store.put('fixture:rust-r4-tool-policy:B', {tools});
+    for (const agent of ['A', 'B']) {
+      store.put(`agent-library:${agent}:1`, {id: agent, version: 1, profile: 'local', personal_prompt: ''});
+    }
     store.put('conversation-config:default', config ?? {
       agents: ['A', 'B'], workspace_prompt: {A: 'AGENTS-A.md', B: 'AGENTS-B.md'}});
     new Ledger(store, {teamId: 'fixture', participants: ['A', 'B']});
@@ -160,6 +142,10 @@ function host(entry, {fullAccess = false} = {}) {
     async dispatch() {
       child.stdin.write('dispatch p7\n');
       return (await session.next(entry => entry.event === 'started')).id;
+    },
+    async finish(id) {
+      child.stdin.write(`release ${id}\n`);
+      await session.next(entry => entry.event === 'finished' && entry.id === id);
     },
     async tool(id, name, args) {
       child.stdin.write(`tool ${id} ${name} ${JSON.stringify(args)}\n`);
@@ -239,31 +225,16 @@ try {
   const escaped = await tool(session, id, 'write', {path: outside, content: 'must not exist'});
   assert.equal(escaped.ok, false, JSON.stringify(escaped));
   assert.equal(fs.existsSync(outside), false);
-  const pwd = await tool(session, id, 'exec', {command: '/bin/pwd', args: []});
-  assert.equal(pwd.ok, true, JSON.stringify(pwd));
-  assert.equal(pwd.result.stdout.trim(), tiers.workspace);
-  const listed = await tool(session, id, 'exec', {command: '/bin/ls', args: []});
-  assert.equal(listed.ok, false, JSON.stringify(listed));
-  assert.equal(listed.error, 'tool_permission');
-  const shell = await tool(session, id, 'exec', {command: '/bin/bash', args: ['-c', 'id']});
-  assert.equal(shell.error, 'tool_permission');
-  // P7 加固②：包装器间接执行同样被拒（统一 tool_permission）。
-  for (const [command, args] of WRAPPER_BYPASS) {
-    const reply = await tool(session, id, 'exec', {command, args});
-    assert.equal(reply.ok, false, `${command}: ${JSON.stringify(reply)}`);
-    assert.equal(reply.error, 'tool_permission', `${command}: ${JSON.stringify(reply)}`);
-  }
   const edited = await tool(session, id, 'edit', {path: 'notes.txt', old: 'inside', replacement: 'edited'});
   assert.equal(edited.ok, true, JSON.stringify(edited));
-  console.log(`① workspace-write：根内 write/edit 成功，根外 write=${escaped.error}，` +
-    `exec /bin/pwd 成功，/bin/ls=${listed.error}，/bin/bash=${shell.error}`);
+  console.log(`① workspace-write：根内 write/edit 成功，根外 write=${escaped.error}`);
+  await session.finish(id);
 
   await switchMode(session, 'full-access');
   const full = await permissionState(session);
   assert.equal(full.mode, 'full-access');
   assert.equal(full.stored_mode, 'full-access');
   assert.equal(full.mode_clamped, false);
-  assert.equal(full.exec, 'unrestricted');
   id = await session.dispatch();
   const outsideWrite = await tool(session, id, 'write', {path: outside, content: 'released'});
   assert.equal(outsideWrite.ok, true, JSON.stringify(outsideWrite));
@@ -272,19 +243,8 @@ try {
   fs.mkdirSync(nested, {recursive: true});
   const nestedWrite = await tool(session, id, 'write', {path: path.join(nested, 'deep.txt'), content: 'deep'});
   assert.equal(nestedWrite.ok, true, JSON.stringify(nestedWrite));
-  const anyCommand = await tool(session, id, 'exec', {command: '/bin/ls', args: [tiers.workspace]});
-  assert.equal(anyCommand.ok, true, JSON.stringify(anyCommand));
-  // P7 加固①：full-access 放开解释器（对齐 Codex danger-full-access），并落 allowed 审计。
-  const fullShell = await tool(session, id, 'exec', {command: '/bin/bash', args: ['-c', 'echo hi']});
-  assert.equal(fullShell.ok, true, JSON.stringify(fullShell));
-  assert.equal(fullShell.result.stdout.trim(), 'hi');
-  // 包装器也放行（解析到解释器，但 full-access 不拦）。
-  const wrapped = await tool(session, id, 'exec',
-    {command: '/usr/bin/env', args: ['/bin/bash', '-c', 'echo env-hi']});
-  assert.equal(wrapped.ok, true, JSON.stringify(wrapped));
-  assert.equal(wrapped.result.stdout.trim(), 'env-hi');
-  console.log(`① full-access：根外 write 成功（2 个路径），任意非交互命令 /bin/ls 成功，` +
-    `/bin/bash -c =${fullShell.result.stdout.trim()}，env → bash -c =${wrapped.result.stdout.trim()}`);
+  console.log('① full-access：根外 write 成功（2 个路径）');
+  await session.finish(id);
 
   const back = await switchMode(session, 'workspace-write');
   assert.equal(back.stored_mode, 'workspace-write');
@@ -296,13 +256,13 @@ try {
   console.log(`① 回到 workspace-write：根外 write 再次被拒（${closedAgain.error}），旧内容未动`);
 
   // ⑤ 连续两次修改 → v1/v2；按版本读回；回滚到 v1 → 新版本 v3。
-  const first = await tool(session, id, 'update_workspace_prompt',
-    {content: '# A prompt\n- rule one\n- rule two\n', reason: '补充第二条规则'});
+  const first = await tool(session, id, 'edit',
+    {path: 'AGENTS-A.md', old: '- rule one', replacement: '- rule one\n- rule two'});
   assert.equal(first.ok, true, JSON.stringify(first));
   assert.equal(first.result.version, 1);
   assert.equal(first.result.filename, 'AGENTS-A.md');
-  const second = await tool(session, id, 'update_workspace_prompt',
-    {content: '# A prompt\n- rule one\n- rule two\n- rule three\n', reason: '补充第三条规则'});
+  const second = await tool(session, id, 'edit',
+    {path: 'AGENTS-A.md', old: '- rule two', replacement: '- rule two\n- rule three'});
   assert.equal(second.result.version, 2);
   assert.equal(fs.readFileSync(path.join(tiers.workspace, 'AGENTS-A.md'), 'utf8'),
     '# A prompt\n- rule one\n- rule two\n- rule three\n');
@@ -351,7 +311,6 @@ try {
     if (attempts[index].decision === 'denied') assert.equal(row.reason, attempts[index].error, JSON.stringify(row));
   }
   const deniedRows = rows.filter(row => row.decision === 'denied');
-  assert(deniedRows.length >= 4, JSON.stringify(deniedRows));
   assert(deniedRows.every(row => row.bytes === 0 && row.reason.length > 0));
   assert(rows.filter(row => row.decision === 'allowed').every(row => row.bytes > 0));
   const modes = new Set(rows.map(row => row.mode));
@@ -368,8 +327,9 @@ try {
     tierDb.prepare("INSERT INTO records(key,value) VALUES('conversation-permission',?) "
       + 'ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('"full-access"');
   } finally { tierDb.close(); }
-  const server = spawn(apiBinary, ['serve-runtime', tiers.file, hostBinary, workerBinary], {
-    cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: {PATH: '/usr/bin:/bin', HOME: process.env.HOME},
+  server = spawn(apiBinary, ['serve-runtime', tiers.file, hostBinary, workerBinary], {
+    cwd: root, stdio: ['pipe', 'pipe', 'pipe'],
+    env: {PATH: '/usr/bin:/bin', HOME: process.env.HOME, TEAMHARNESS_ENABLE_FULL_ACCESS: ''},
   });
   const address = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('serve-runtime did not announce an address')), 15_000);
@@ -385,10 +345,10 @@ try {
   const readAudit = await httpGet(port, '/api/v2/conversations/default/audit?limit=500');
   assert.equal(readAudit.status, 200, JSON.stringify(readAudit.body));
   assert.equal(readAudit.body.events.filter(entry => SENSITIVE.includes(entry.tool)).length, attempts.length);
-  // P7 加固⑤：读投影与宿主 permission_state 同口径（stored_mode / mode_clamped 恒存在）。
   const readPermission = await httpGet(port, '/api/v2/conversations/default/permission');
   assert.equal(readPermission.status, 200, JSON.stringify(readPermission.body));
-  assert.equal(readPermission.body.mode, 'workspace-write');
+  assert.equal(readPermission.body.mode, 'invalid');
+  assert.equal(readPermission.body.valid, false);
   assert.equal(readPermission.body.stored_mode, 'full-access');
   assert.equal(readPermission.body.mode_clamped, true);
   assert.equal(readPermission.body.full_access.enabled, false);
@@ -404,40 +364,6 @@ try {
     `/clamped=${readPermission.body.mode_clamped}；` +
     `GET …/workspace-prompt → v${readVersions.body.versions.map(v => v.version).join('/v')}`);
 
-  // ── ② 操作员闸门关闭：full-access 不可用、切档被拒、根外写仍拒绝 ──
-  const gated = fixture('gated');
-  const closed = host(gated);
-  await closed.next(entry => entry.event === 'ready');
-  const gatedState = await permissionState(closed);
-  assert.equal(gatedState.stored_mode, 'workspace-write');
-  assert.equal(gatedState.mode_clamped, false);
-  assert.equal(gatedState.full_access.enabled, false);
-  assert.equal(gatedState.full_access.reason, 'operator_not_enabled');
-  assert.equal(gatedState.available_modes[2].mode, 'full-access');
-  assert.equal(gatedState.available_modes[2].available, false);
-  assert.equal(gatedState.available_modes[2].code, 'operator_not_enabled');
-  assert.match(gatedState.available_modes[2].reason, /--enable-full-access/);
-  const rejected = await closed.control('restrict_permission', {patch: {mode: 'full-access'}});
-  assert.equal(rejected.ok, false, JSON.stringify(rejected));
-  assert.match(rejected.error, /operator_not_enabled/);
-  assert.equal((await permissionState(closed)).mode, 'workspace-write');
-  // P7 加固③：切档被拒也落一条 denied 审计（tool=permission，reason=错误码）。
-  const controlRows = (await closed.control('audit_log', {after: 0, limit: 100})).result.events
-    .filter(entry => entry.tool === 'permission');
-  assert.equal(controlRows.length, 1, JSON.stringify(controlRows));
-  assert.equal(controlRows[0].decision, 'denied');
-  assert.equal(controlRows[0].reason, 'operator_not_enabled');
-  assert.equal(controlRows[0].bytes, 0);
-  assert.match(controlRows[0].target, /full-access/);
-  const closedId = await closed.dispatch();
-  const gatedWrite = await tool(closed, closedId, 'write', {path: path.join(gated.directory, 'out.txt'), content: 'x'});
-  assert.equal(gatedWrite.ok, false, JSON.stringify(gatedWrite));
-  assert.equal(fs.existsSync(path.join(gated.directory, 'out.txt')), false);
-  await closed.close();
-  console.log(`② 闸门关闭：available=${gatedState.available_modes[2].available}，` +
-    `code=${gatedState.available_modes[2].code}，切档错误=${JSON.stringify(rejected.error)}，` +
-    `根外 write=${gatedWrite.error}`);
-
   // ── ④ 越权改提示词：harness 层 / 别人的文件 / 越界路径，全部显式拒绝并落审计 ──
   const deny = fixture('deny');
   const denied = host(deny, {fullAccess: true});
@@ -446,25 +372,25 @@ try {
   const before = fs.readFileSync(path.join(deny.workspace, 'AGENTS-B.md'), 'utf8');
 
   setConfig(deny.file, {agents: ['A', 'B'], workspace_prompt: {A: 'harness_system_prompt.md', B: 'AGENTS-B.md'}});
-  const harness = await denied.tool(denyId, 'update_workspace_prompt', {content: 'pwn', reason: 'try harness'});
+  const harness = await denied.tool(denyId, 'edit', {path: 'harness_system_prompt.md', old: 'original', replacement: 'pwn'});
   assert.equal(harness.ok, false, JSON.stringify(harness));
   assert.equal(harness.error, 'tool_permission');
 
   setConfig(deny.file, {agents: ['A', 'B'], workspace_prompt: {A: 'SHARED.md', B: 'SHARED.md'}});
-  const foreign = await denied.tool(denyId, 'update_workspace_prompt', {content: 'pwn', reason: 'try foreign'});
+  const foreign = await denied.tool(denyId, 'edit', {path: 'SHARED.md', old: 'original', replacement: 'pwn'});
   assert.equal(foreign.ok, false, JSON.stringify(foreign));
   assert.equal(foreign.error, 'tool_permission');
   assert.equal(fs.readFileSync(path.join(deny.workspace, 'AGENTS-B.md'), 'utf8'), before);
   assert.equal(fs.existsSync(path.join(deny.workspace, 'SHARED.md')), false);
 
   setConfig(deny.file, {agents: ['A', 'B'], workspace_prompt: {A: '../ESCAPE.md', B: 'AGENTS-B.md'}});
-  const escape = await denied.tool(denyId, 'update_workspace_prompt', {content: 'pwn', reason: 'try escape'});
+  const escape = await denied.tool(denyId, 'edit', {path: '../ESCAPE.md', old: 'original', replacement: 'pwn'});
   assert.equal(escape.ok, false, JSON.stringify(escape));
   assert(['tool_permission', 'path'].includes(escape.error), JSON.stringify(escape));
   assert.equal(fs.existsSync(path.join(deny.directory, 'ESCAPE.md')), false);
 
   const denyAudit = await denied.control('audit_log', {after: 0, limit: 100});
-  const denyRows = denyAudit.result.events.filter(entry => entry.tool === 'update_workspace_prompt');
+  const denyRows = denyAudit.result.events.filter(entry => entry.tool === 'edit');
   assert.equal(denyRows.length, 3, JSON.stringify(denyRows));
   for (const row of denyRows) {
     assert.equal(row.decision, 'denied');
@@ -478,8 +404,9 @@ try {
   console.log(`④ 越权：harness 层=${harness.error}，别人的文件=${foreign.error}，越界路径=${escape.error}；` +
     `审计 3 行全 denied，target 覆盖 ${denyRows.map(r => r.target).join(' / ')}`);
 
-  console.log('P7 PASS: 三档写路径矩阵、操作员闸门、审计流、提示词版本化与回滚、自我反省、GET 读入口');
+  console.log('P7 PASS: 写路径边界、审计流、提示词版本化与回滚、自我反省、GET 读入口');
 } finally {
+  if (server?.exitCode === null && !server.killed) server.kill('SIGKILL');
   for (const session of HOSTED) {
     if (session.child.exitCode === null && !session.child.killed) {
       try { session.child.kill('SIGKILL'); } catch {}

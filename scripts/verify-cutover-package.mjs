@@ -26,6 +26,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { verifyCutoverRuntime } from './cutover-runtime.mjs';
 
 const SCHEMA = 'teamharness.cutover-package/1';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -197,6 +198,12 @@ try {
 }
 if (!manifest || manifest.schema !== SCHEMA) {
   fatal('manifest schema', `期望 ${SCHEMA}，实际 ${manifest && manifest.schema}`);
+}
+try {
+  verifyCutoverRuntime(outAbs, manifest);
+  check(true, '冻结 Pi 运行时完整');
+} catch (error) {
+  check(false, '冻结 Pi 运行时完整', error.message);
 }
 
 check(manifest.build && manifest.build.all_exit_zero === true, '构建三件套全部 exit=0（manifest.build.all_exit_zero）');

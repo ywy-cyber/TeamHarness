@@ -56,7 +56,7 @@ impl Snapshot<'_> {
 
     pub fn request(&self, actor: &str, args: &Value) -> Result<Plan, Failure> {
         if args["action"] != "request" {
-            return Err(fail("arguments", "satisfy_item只支持request"));
+            return Err(fail("arguments", "申请结项请用 team_event(action=request)"));
         }
         let reviewer = text(&args["reviewer"]);
         if !self.participants.contains(&args["reviewer"]) {

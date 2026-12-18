@@ -72,7 +72,6 @@ mod win {
             information: *mut ByHandleFileInformation,
         ) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
-        fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32;
     }
 
     #[link(name = "bcrypt")]
@@ -196,16 +195,6 @@ mod win {
         matches!((normalized(path), normalized(resolved)), (Some(left), Some(right)) if left == right)
     }
 
-    #[allow(dead_code)]
-    pub fn hide_or_clear_readonly(path: &Path, read_only: bool) -> io::Result<()> {
-        let name = wide(path)?;
-        let attrs = fs::metadata(path)?.file_attributes();
-        let next = if read_only { attrs | FILE_ATTRIBUTE_READONLY } else { attrs & !FILE_ATTRIBUTE_READONLY };
-        if unsafe { SetFileAttributesW(name.as_ptr(), next) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(unix)]

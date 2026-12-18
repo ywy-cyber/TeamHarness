@@ -3,6 +3,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:https';
+import {createServer as createPortProbe} from 'node:net';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {DatabaseSync} from 'node:sqlite';
@@ -14,10 +15,12 @@ import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {Trace} from '../src/infrastructure/trace.mjs';
 import {providerConfigEnv} from '../src/prototypes/team-runtime-host/provider-settings.mjs';
-import {settingsFor} from './accept.mjs';
+import {rustBinaries} from './fixtures/rust-binaries.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const route = '/api/v2/conversations/default/agents/A/settings';
+const binary = rustBinaries(['r5-sealed-api', 'team-runtime-host', 'sqlite-manual-dispatch'],
+  process.env.RUST_HOST_REVIEW_BIN_DIR);
 
 async function until(predicate, message) {
   for (let attempt = 0; attempt < 180; attempt++) {
@@ -68,7 +71,7 @@ test('member settings PATCH revokes a live real Pi claim before another run', {t
       assert(messages.some(message => message.content?.includes?.('G149_FRESH')));
       freshNames = names;
       const call = {id: 'g149-stop', type: 'function', function: {name:'stop_working',
-        arguments: JSON.stringify({action:'stop', reason:'synthetic'})}};
+        arguments: JSON.stringify({reason:'synthetic'})}};
       if (stream) {
         const frame = (delta, finish_reason) => `data: ${JSON.stringify({choices:[{index:0,delta,finish_reason}]})}\n\n`;
         response.writeHead(200, {'Content-Type':'text/event-stream'});
@@ -86,22 +89,36 @@ test('member settings PATCH revokes a live real Pi claim before another run', {t
   const seed = new Store(file);
   try {
     for (const flag of ['rust-r4-candidate', 'rust-manual-dispatch', 'r5-runtime-writer']) seed.put(`fixture:${flag}`, true);
-    seed.put('fixture:rust-r4-recovery-team', 'fixture');
+    seed.put('fixture:rust-r4-recovery-team', 'default');
     seed.put('control:run-generation', 7);
     seed.put('active-profile', 'local');
-    new Ledger(seed, {teamId:'fixture', participants:['A']});
+    seed.put('conversation-permission', 'read-only');
+    seed.put('agent-library:A:1', {id: 'A', version: 1, profile: 'local', prompt: 'fixture', tools: ['read'], skills:['sample']});
+    new Ledger(seed, {teamId:'default', participants:['A']});
     new SqliteDispatch(seed);
     new Trace(seed).initialize();
   } finally { seed.close(); }
   reader = new DatabaseSync(file, {readOnly:true});
-  const local = {...settingsFor(work), provider_id:'loopback', model:'local', network:true, timeout_ms:12000,
-    base_url:`https://127.0.0.1:${server.address().port}`, credential_ref:'env:G149_SYNTHETIC_KEY', tools:['team_task']};
   const config = join(work, 'provider.json');
-  writeFileSync(config, JSON.stringify({active:'local', profiles:{local}}));
-  const binary = name => join(process.env.RUST_HOST_REVIEW_BIN_DIR ?? join(root, 'tmp/g132-target/debug'), `teamharness-${name}`);
-  child = spawn(binary('r5-sealed-api'), ['serve-runtime', file, binary('team-runtime-host'), binary('sqlite-manual-dispatch'),
+  mkdirSync(join(work, 'sample'));
+  writeFileSync(join(work, 'sample', 'SKILL.md'), '---\nname: sample\ndescription: Sample\n---\nExample');
+  writeFileSync(config, JSON.stringify({active: 'local', skills_root: work, providers: {loopback: {
+    provider_id: 'loopback', api: 'openai-chat-completions', network: true,
+    base_url: `https://127.0.0.1:${server.address().port}`, credential_ref: 'env:G149_SYNTHETIC_KEY',
+  }}, profiles: {local: {
+    provider: 'loopback', model: 'local', workspace: work, system_prompt: 'fixture', timeout_ms: 12000,
+  }}}));
+  const web = join(work, 'web');
+  mkdirSync(web);
+  writeFileSync(join(web, 'index.html'), '<title>member settings test</title>');
+  const probe = createPortProbe().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  child = spawn(binary('r5-sealed-api'), ['serve-operations', '--approve-write-root', file, config, web, String(port),
+    binary('team-runtime-host'), binary('sqlite-manual-dispatch'),
     '--pi-node', process.execPath], {cwd:root, env:{...process.env, [providerConfigEnv]:config, NODE_EXTRA_CA_CERTS:cert,
-      TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF:'1', G149_SYNTHETIC_KEY:'synthetic-only'}, stdio:['pipe','pipe','pipe']});
+      TEAMHARNESS_ENABLE_FULL_ACCESS:'0', TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF:'1', G149_SYNTHETIC_KEY:'synthetic-only'}, stdio:['pipe','pipe','pipe']});
   closed = once(child, 'close');
   child.stderr.on('data', chunk => { stderr += chunk; });
   const ready = await Promise.race([once(createInterface({input:child.stdout}), 'line'), closed.then(() => null)]);
@@ -112,19 +129,37 @@ test('member settings PATCH revokes a live real Pi claim before another run', {t
   const wire = (path, method = 'GET', body) => fetch(`http://${address}${path}`, {method, signal:AbortSignal.timeout(3000),
     ...(body ? {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {})});
   const setting = () => reader.prepare("SELECT value FROM records WHERE key='agent-settings:A'").get()?.value;
+  const catalog = await (await wire('/api/v2/conversations')).json();
+  const permissionPath = '/api/v2/conversations/default/permission';
+  const permission = await (await wire(permissionPath)).json();
+  assert.deepEqual(catalog.available_modes, permission.available_modes);
+  assert.equal(catalog.available_modes.find(option => option.mode === 'full-access').available, false);
+  const rejected = await wire('/api/v2/conversations', 'POST', {title:'unavailable', agents:['A'], permission_mode:'full-access'});
+  assert.equal(rejected.status, 400);
+  assert.match(await rejected.text(), /operator_not_enabled/);
+  assert.deepEqual((await (await wire('/api/v2/conversations')).json()).sessions, catalog.sessions);
+  const deniedSwitch = await wire(permissionPath, 'PATCH', {mode:'full-access'});
+  assert.equal(deniedSwitch.status, 400);
+  assert.match(await deniedSwitch.text(), /operator_not_enabled/);
   const dispatch = id => reader.prepare('SELECT id,status FROM team_dispatch WHERE id=?').get(id);
   const running = () => reader.prepare("SELECT id,status FROM team_dispatch WHERE status='claimed' ORDER BY id DESC LIMIT 1").get();
   assert.equal((await wire('/api/v2/chat', 'POST', {text:'G149_OLD'})).status, 200);
   await until(() => oldNames, `old provider request missing: ${stderr}`);
-  assert(oldNames.includes('team_task'));
+  assert(oldNames.includes('read'));
   const oldClaim = running();
   assert(oldClaim);
+  assert(oldNames.includes('skill'));
+  for (const skills of [['other'], ['sample','sample']]) {
+    assert.equal((await wire(route, 'PATCH', {skills})).status, 400);
+    assert.equal(setting(), undefined);
+    assert.equal(dispatch(oldClaim.id).status, 'claimed');
+  }
   const denied = await wire(route, 'PATCH', {tools:['bash']});
   assert.equal(denied.status, 400, 'live PATCH route must reject escalation, not silently lack the endpoint');
   assert.equal((await denied.json()).error, 'permission');
   assert.equal(setting(), undefined);
   assert.equal(dispatch(oldClaim.id).status, 'claimed');
-  const changed = await wire(route, 'PATCH', {tools:[]});
+  const changed = await wire(route, 'PATCH', {tools:[], skills:[]});
   assert.equal(changed.status, 200);
   assert.deepEqual((await changed.json()).tools, []);
   assert.deepEqual(JSON.parse(setting()).tools, []);
@@ -134,12 +169,20 @@ test('member settings PATCH revokes a live real Pi claim before another run', {t
   assert.equal((await wire('/api/v2/chat', 'POST', {text:'G149_FRESH'})).status, 200);
   await until(() => freshNames && !running(), `fresh run did not finish: ${stderr}`);
   assert.deepEqual(failures, []);
-  assert(!freshNames.includes('team_task'));
+  assert(!freshNames.includes('read'));
+  assert(!freshNames.includes('skill'));
+  const current = await (await wire(route)).json();
+  assert.deepEqual(current.skills, []);
+  assert.equal(current.skills_inherited, false);
+  assert.deepEqual(current.available_skills, ['sample']);
+  assert(freshNames.includes('send_message'));
   assert(freshNames.includes('stop_working'));
-  const restored = await wire(route, 'PATCH', {tools:null});
+  const restored = await wire(route, 'PATCH', {tools:null, skills:null});
   assert.equal(restored.status, 200);
   const restoredBody = await restored.json();
-  assert(restoredBody.tools.includes('team_task'), 'null restores the grantable default and keeps the canonical GET shape');
+  assert.deepEqual(restoredBody.skills, ['sample']);
+  assert.equal(restoredBody.skills_inherited, true);
+  assert(restoredBody.tools.includes('read'), 'null restores the grantable default and keeps the canonical GET shape');
   assert(restoredBody.core_tools.includes('stop_working'));
 });
 
@@ -154,13 +197,15 @@ test('member settings PATCH CAS rejects a stale generation with zero write', {ti
     seed.put('fixture:rust-r4-recovery-team', 'fixture');
     seed.put('control:run-generation', 7);
     seed.put('active-profile', 'local');
+    seed.put('agent-library:A:1', {id: 'A', version: 1, profile: 'local', prompt: 'fixture'});
     new Ledger(seed, {teamId: 'fixture', participants: ['A']});
     new SqliteDispatch(seed);
     new Trace(seed).initialize();
   } finally { seed.close(); }
-  const binary = name => join(process.env.RUST_HOST_REVIEW_BIN_DIR ?? join(root, 'tmp/g132-target/debug'), `teamharness-${name}`);
   const child = spawn(binary('team-runtime-host'), [file, binary('sqlite-manual-dispatch')],
     {cwd: root, stdio: ['pipe', 'pipe', 'pipe']});
+  const closed = once(child, 'close');
+  closed.catch(() => {});
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
   const lines = createInterface({input: child.stdout});
@@ -170,7 +215,7 @@ test('member settings PATCH CAS rejects a stale generation with zero write', {ti
     lines.close();
     child.stdin.end('quit');
     const guard = setTimeout(() => child.kill(), 2000);
-    await once(child, 'close').catch(() => {});
+    await closed.catch(() => {});
     clearTimeout(guard);
     rmSync(work, {recursive: true, force: true});
   });
@@ -206,6 +251,6 @@ test('member settings PATCH CAS rejects a stale generation with zero write', {ti
   assert.equal(applied.request_id, '2');
   assert.deepEqual(applied.result, {event: 'member_tools_patched', changed: true});
   const after = new DatabaseSync(file, {readOnly: true});
-  assert.deepEqual(JSON.parse(after.prepare("SELECT value FROM records WHERE key='agent-settings:A'").get().value), {tools: []});
+  assert.deepEqual(JSON.parse(after.prepare("SELECT value FROM records WHERE key='agent-settings:A'").get().value), {tools: [], revision: 1});
   after.close();
 });

@@ -24,7 +24,11 @@ function seed(name, prepare) {
   try {
     store.put('fixture:rust-r4-recovery-team', 'fixture');
     store.put('control:run-generation', generation);
-    new Ledger(store, {teamId: 'fixture', participants: ['A', 'B']});
+    const participants = ['A', 'B'];
+    for (const agent of participants) {
+      store.put(`agent-library:${agent}:1`, {id: agent, version: 1, profile: 'fixture', prompt: 'fixture'});
+    }
+    new Ledger(store, {teamId: 'fixture', participants});
     prepare(store, new SqliteDispatch(store));
   } finally { store.close(); }
   return file;
@@ -133,7 +137,7 @@ test('default worker reports EOF distinctly and emits no cursor receipt', async 
 for (const [label, key, value] of [
   ['fixture allowlist', policyKey('A'), {tools: ['fixture_stop']}],
   ['member settings', 'agent-settings:A', {tools: []}],
-  ['conversation mode', 'conversation-permission', 'read-only'],
+  ['dispatch generation', 'control:run-generation', generation + 1],
 ]) {
   test(`a changed ${label} rejects in-flight results and further transport`, async t => {
     const {file, run} = direct(t, label.replaceAll(' ', '-'), {tools: ['fixture_probe', 'fixture_stop'], holdProbe: true});

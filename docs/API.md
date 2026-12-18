@@ -6,19 +6,33 @@
 
 ## Rust 会话：Goal 与 Skills
 
-- `POST /api/v2/conversations/{id}/chat` 传 `{"text":"/goal @A @B --T-0001\n/goal @B --T-0002 --max-rounds=5","run":true}`。每行一组成员对应一个任务，默认 10 轮，允许 1–100 轮。控制命令单独发送：`/goal pause G-0001`、`/goal resume G-0001`、`/goal cancel G-0001`；查询 `/goal list`。
-- 返回 `kind: "goal"`、`deferred`、`goals`。会话状态的 `goals[]` 包含 `id, task_id, agents, status, round, max_rounds, reason`。`running` 可暂停，`paused`、`blocked` 可申请恢复，`completed`、`cancelled`、`limit` 为终态。目标状态不代替任务验收。
-- `PATCH /api/v2/harness`：`skills_root` 为受信任的绝对目录，`null` 恢复默认值；与其他设置一样携带 `expected_revision`。Agent 版本的 `skills` 为不重复的名称数组，未配置默认无技能。成员设置 `skills: null` 继承版本，`[]` 关闭全部，数组仅允许授权子集。模型调用 `skill({name})` 取说明，不接受文件路径。
+- `POST /api/v2/conversations/{id}/chat` 传 `{"text":"/goal @A @B 实现并验收 --non-blocking\n/goal @B 复查文档 --max-rounds=5","run":true}`。成员在会话并发额度内共同推进，同一成员的多个派发不重叠。默认不限轮（`max_rounds: null`），可显式限制为 1–100 轮。控制命令单独发送：`/goal pause G-0001`、`/goal resume G-0001`、`/goal cancel G-0001`；查询 `/goal list`。
+- 独立循环保护：所有未完成成员连续三轮未提交新报告（缺失或重复上一份正文）时可恢复地暂停，保留已完成确认。它不限制单轮工具调用，也不判断产物是否合格。
+- 返回 `kind: "goal"`、`deferred`、`goals`。会话状态的 `goals[]` 包含 `id, objective, agents, status, round, max_rounds, reason, member_status, non_blocking`。`member_status` 按成员区分 `pending`、`running`、`waiting`、`reported`、`done`、`exhausted`、`blocked`。`running` 可暂停，`paused`、`blocked` 可申请恢复，`completed` 可由成员撤回确认，`cancelled`、`limit` 为终态。
+- `/goal edit G-0001 新目标内容` 修改并继续未取消的目标。多行内容用 JSON 字符串传入。替换原派发、使旧目标待答问题失效，保留编号、成员、轮数上限及阻塞设置，所有成员从第 1 轮重新确认。不会撤销已执行的操作。
+- 仅非阻塞目标接受 `[GOAL_EXHAUSTED] 已完成证据、未完成项和继续条件`。它表示整个目标尚未达成但当前可推进工作已耗尽，不表示工具故障、等待结果或个人分工完成。全员独立确认耗尽后为 `blocked`，`reason` 列出各方理由。成员以 `[GOAL_RESUME] G-0001 原因` 撤回本人确认，用户 `/goal resume G-0001` 则让全员重新评估耗尽结论。
+- 全体均已表态但 `done` 和 `exhausted` 并存时，带各方证据重新派发一次共同复核；仍然意见不一则 `paused`，不计为完成或一致耗尽。复核发现新工作时按普通进展继续调度。
+- 多人受阻时 `reason` 按成员列出阻塞原因，待核对派发附编号和诊断码。待核对未解除前，不能直接恢复该成员参与的目标。
+- 成员在目标派发中向用户广播 `[GOAL_DONE] 证据` 后，完成确认跨轮有效。普通进展和私信不撤销确认。全员确认后目标完成。本人可向用户广播 `[GOAL_RESUME] G-0001 返工原因` 撤回确认并重新参与，其他成员的确认不变。这不同于用户的 `/goal resume`。
+- `broadcast(audience=user)` 汇报进度和结果，用户在主对话的追问不会结清问题。`ask_for_confirmation({background, question, options, async?})` 提供至少两个选项。同步调用让出执行槽，答复后目标成员继续原轮；`async:true` 允许先做独立工作，确认后仅向提问者装填工具结果。
+- `state.questions` 保留问题和已确认的答案。`/goal answer Q-0001 "答复内容"` 的内容是 JSON 字符串，不能重复确认。问题及答复不写入聊天或 `trace` 检索。`/goal questions off|on` 控制会话提问；`/goal nonblocking|blocking G-0001` 控制指定目标。禁用时自动处理相应待答问题，会话禁问优先，不改变执行权限。
+- `PATCH /api/v2/harness`：`skills_root` 为受信任的绝对目录，`null` 恢复默认值；与其他设置一样携带 `expected_revision`。Agents 仓库的 `skills` 定义默认技能和可选范围。会话成员 PATCH 传 `skills` 数组指定本会话启用的子集，`[]` 全部关闭，`null` 恢复继承。GET 返回 `available_skills`、`skills`（实际选择）和 `skills_inherited`。模型调用 `skill({name})` 取说明，不接受文件路径。
 
-当前用户路径是 V1–V9：一个聊天框、斜杠原语、会话级 Agent 增删、任务/事项解耦。本机受信入口，不提供远程多用户身份认证；API、CLI、网页调用同一 `Application`。
+当前用户路径是 V1–V9：一个聊天框、斜杠原语、会话级 Agent 增删、任务/事项解耦。CLI 与网页都通过 Rust HTTP 服务访问会话。本机受信入口不提供远程多用户身份认证。
 
 统一 CLI：在工程根 `~/Documents/TeamHarness` 执行 `node src/interfaces/cli/main.mjs`。
 
 ## 会话成员权限
 
-`GET /api/v2/conversations/:id/agents/:agent/settings` 返回有效 `tools`、`available_tools`、固定 `core_tools`、`agents_md` 与 `defaults`。同路径 `PATCH` 在 Rust 候选里**只接受单个 `tools` 键**（空 `{}`、未知键、`agents_md` 一律 400 `permission` 或 `config`）；现役 Node 旧实现还接受 `agents_md`，切流后以本行为准。`tools` 设 `null` 恢复对应预设默认值。工具列表是当前预设上限内的无重复选择；旧覆盖中的越界项不生效。固定信道不受覆盖；`exec`、`write`、`edit` 不能通过此接口新增授权。旧预设 `read` 可以保留；预设没有 `read` 时不能新增。`list_directory` 和 `disk_usage` 未注册，不可授权或执行。
+`GET /api/v2/conversations/:id/agents/:agent/settings` 返回有效 `tools`、`available_tools`、固定 `core_tools`、`agents_md` 与 `defaults`。同路径 `PATCH` 可更改 `tools`、`skills`、`agents_md`、`personal_prompt` 或 `reasoning_effort`，值设 `null` 恢复继承。工具列表是当前 Agent 版本上限内的无重复选择；固定信道不受覆盖。目录浏览与命令执行都走 `bash({command, timeout?})`，执行时由会话档位授权。
 
-网页 `/permission [@成员]` 和 `/help permission` 是本地入口，不提交聊天。
+网页 `/permissions` 和 `/help permissions` 是本地入口，不提交聊天。
+
+模型未配置预算时使用 `context_window=1048576` 和 `max_output=131072`；显式非法值拒绝，供应商实际容量小于默认值时应单独覆盖。状态中的 `agents[].context_budget` 返回有效窗口和单次输出上限，`agents[].compaction` 返回自动压缩状态及检查点计数。
+
+每个会话按 Agent ID 独立追加模型上下文。空闲、重新派发、后台唤醒、移除后重新加入和正常服务重启均延续已完成轮次的历史。系统、工作区和个人提示以及工具权限按当前配置加载，不把旧权限写回。不同会话不共享上下文。
+
+自动压缩是运行机制，旧配置的 `compaction.enabled=false` 不再关闭它。请求接近窗口时，Pi 摘要可安全移出的历史并保留近期消息和工具配对，原始聊天与工具记录不变；若固定提示或不可安全压缩的尾部仍超限，返回 `context_limit`，不静默裁剪。后续派发从最新压缩检查点及保留的历史继续。
 
 ## 团队会话 API
 
@@ -28,21 +42,31 @@
 | `POST /api/v2/conversations` | 接收 `{"title":"会话名称","agents":["A","B"]}` 并创建空白会话。仅初始化成员 |
 | `GET /api/v2/conversations/:id` | 读取会话目录记录 |
 | `GET /api/v2/conversations/:id/trace` | 读取当前会话的脱敏运行轨迹；`default` 可用 |
+| `GET /api/v2/conversations/:id/agents/:agent/transcript` | 成员视角记录；工具调用和即时回执用同一派发内的 `call_ref` 配对，异步接单与跨派发结果用 `job_id` 配对。旧记录可能没有这些字段 |
+| `GET /api/v2/conversations/:id/agents/:agent/transcript?view=monitor` | 轮询用摘要：返回最近 200 条成员可见消息的条数、末条序号、最新派发及最近 24 条条目元数据。思考与回复的 `text_bytes` 为已保存文本的 UTF-8 字节数；不返回思考、回复正文、工具参数或输出 |
 | `/api/v2/conversations/:id/<resource>` | 当前会话的 V2 API，例如 `GET …/state`、`POST …/chat`、`POST …/view`、`POST …/stop` |
 
 `default` 指向原业务库。既有 `/api/v2/*` 调用和旧 P 阶段 API 继续使用原库。旧 `/api/sessions` 指的是单次 Agent 执行记录，团队会话用 `/api/v2/conversations`。
 
 新会话数据库保存在主库同位置的 `<主库文件名>.conversations/` 下。任务、事项和消息的编号只在同一会话内有意义。成员名通过启动配置的 `agent_presets` 映射到 profile。省略映射时，A、B、C 继承启动时选用的 profile。变更服务配置后，已保存会话继续使用成员名对应的当前配置。新会话中的 `/add_agent` 只能加入该目录已有的预设。
 
-`run_status` 取值为 `ready`、`offline` 或 `missing_credential`。会话状态含整体和各 Agent 的状态，普通聊天及可派发命令的回执含本次目标的状态。`ready` 表示服务已允许联网且可读取凭据。网关实际响应结果由运行记录反映。
+`run_status` 取值为 `ready`、`offline` 或 `missing_credential`。会话状态含整体和各 Agent 的状态；`pending_async_tools` 统计尚未结算的异步工具，`pending_background_waits` 统计仍可唤醒后续派发的订阅。`background_waits` 列出同一批等待的成员、派发编号、类型（`event`、`review`，旧记录还可能有 `timer`）及 Unix 毫秒截止时间，不返回标签、订阅对象编号或结果。普通聊天及可派发命令的回执含本次目标的状态。`ready` 表示服务已允许联网且可读取凭据。网关实际响应结果由运行记录反映。
+
+`running_dispatches` 与 `running` 来自同一批当前代次、当前宿主已领取的派发。每条只返回 `agent`、`dispatch`、`kind`；类型为 `goal`、`goal_resume`、`async_result`、`background_resume`、`peer_message` 或 `other`，不含指令或回执正文。
 
 ### 运行轨迹
 
 响应契约见 [`contracts/trace.schema.json`](../contracts/trace.schema.json)。轨迹按会话隔离，`seq` 只在本会话内有效。`limit` 默认 `100`、范围 `1–200`；分页用 `after` 排除已读 `seq`。首次打开可用 `recent=1` 取最新一页；显式传 `after` 时按游标读取，不再使用 `recent`。两种方式都按 `seq` 升序返回。`next_cursor` 取末条 `seq`，空页则沿用 `after`（省略时为 `0`）；无需在会话间共享游标。
 
-运行根事件以 `run_id` 作为 `step_id`，`parent_step_id` 为 `null`。工具步骤复用同一个 `step_id` 来配对开始和结束，父步骤指向运行根。`at` 是 Unix 毫秒。失败只返回固定 `code` 和可选的已声明工具名，不返回供应商错误原文、工具调用 ID、参数、输出或对话正文。无法解码的模型工具调用只产生 `run_failed`，不会伪造 `tool_started`；已结束的工具失败可与后续运行成功同时出现（如允许的工具修正）。
+运行根事件以 `run_id` 作为 `step_id`，`parent_step_id` 为 `null`。工具步骤复用同一个 `step_id` 来配对开始和结束，父步骤指向运行根。`at` 是 Unix 毫秒。失败只返回固定 `code` 和可选的已声明工具名，不返回供应商错误原文、工具调用 ID、参数、输出或对话正文。Pi 本地处理的工具（包括本地参数拒绝）在收到最终结果时补齐这对事件；转交宿主的工具仅由宿主记录。无法解码的模型工具调用只产生 `run_failed`，不会伪造 `tool_started`；已结束的工具失败可与后续运行成功同时出现（如允许的工具修正）。
 
 首次读取或执行时，从现有 SQLite 运行记录一次性生成历史投影，不改原记录。旧会话按一条运行汇总回填；时间使用最早/最后可用事件记录。历史 `tool_finished` 只表示存在结束记录，不能证明工具成功，因为旧记录未保存逐步结果分类。新记录在运行和工具事件写入时同步产生。本阶段不恢复崩溃后缺失的结束事件，也不重放工具。
+
+模型请求遇到连接失败、传输中断、请求超时或 HTTP 408/502/503/504，默认在 1、2、4、8、16 秒后各重试一次（模型档 `retries` 为 0–5，默认 5）。重试仅重发当前模型请求，不重复已执行工具；停止执行会取消等待。Agent 视角的 `provider_error` 显示逐次失败原因和重试安排，含脱敏后的底层异常链或供应商错误信息，超过 32768 字符会标明截断。诊断不作为消息发送给模型，也不写入通用轨迹和监控摘要。
+
+模型请求超时耗尽重试后记为 `run_failed` / `provider_timeout`；宿主确认结束的工具超时记为 `tool_failed` / `tool_timeout`。工具超时并不代表副作用已撤销，不据此自动重试。
+
+模型连接失败或中断、响应格式无效或流缺少终态、供应商在响应内显式报错分别记为 `provider_transport_error`、`provider_protocol_error`、`provider_in_band_error`。这些记录不含供应商响应正文或原始错误码；未细分的失败仍用 `provider_error`。
 
 ## 当前 V2 API
 
@@ -52,10 +76,9 @@
 | `GET /api/v2/state` | 成员、任务、事项、消息、流、Agent 状态 |
 | `POST /api/v2/stop` | 用户硬停止当前团队会话中正在运行的 Agent |
 | `POST /api/v2/view` | 倒排检索；`include_session` 可附加指定 Agent 会话 |
-| `GET /api/v2/roster` | 当前会话成员（`ledger_roster` 动态读取） |
-| `GET /api/v2/tasks`、`GET /api/v2/events`、`GET /api/v2/messages` | 只读列表 |
-| `POST /api/v2/events` | 受信本机用户兼容入口 |
 | `POST /api/v2/run` | 手动唤醒指定 Agent；用于恢复/调试 |
+
+成员、任务、事项及消息统一读 `state`；成员变更、任务建结和用户新建事项通过 `chat` 原语。旧资源路径返回 `410`。
 
 原语：
 
@@ -89,29 +112,29 @@
 {"text":"请核对这份方案，先给证据再下结论","run":true}
 ```
 
-聊天在当前会话的 SQLite 写事务中记录全员共享的 `user` 消息及派发意图。不带 `@` 时，空闲成员立即处理，忙碌成员在下一次模型请求预装，若本轮未读则另开一轮。有效 `@Agent` 或显式 API 字段 `targets` 只打断选中的成员；`@all` 打断当前会话全员。所有成员仍收到消息。`run:false` 记录消息但不创建新派发意图。HTTP 回执不等待模型；收到纯中英文问候时，空闲可运行成员使用 `broadcast_to_team({text, audience:"user"})` 公开回应。一次性 CLI `api` 在退出前清理本进程工作。
+聊天在当前会话的 SQLite 写事务中记录全员共享的 `user` 消息及派发意图。不带 `@` 时，空闲成员立即处理，忙碌成员在当前工具批次完成后的下一次推理前装填；若 `stop_working` 结束本轮时仍未读，则另开一轮。有效 `@Agent` 只打断选中的成员；`@all` 打断当前会话全员。所有成员仍收到消息。`run:false` 只记录延迟消息，不创建派发，正文里的提及也不打断成员。HTTP 回执不等待模型。
 
-授权后的 Agent 可调用 `broadcast_to_team({text})` 向队友发送 `team_broadcast`。发送者取自当前运行，收件人取事务内成员名单并排除发送者。每个工具调用以运行 ID 和调用 ID 去重。进程内按入队顺序处理，SQLite 忙锁按原顺序有限重试，每次重新校验代次。广播在收件人下一可用模型轮预装。共享流、点对点和广播通常按同一个 `stream.seq` 排序。
+`broadcast({text,audience:"team"})` 向队友发送 `team_broadcast`，同事务写入唤醒意图。发送者取自当前运行，收件人取事务内成员名单并排除发送者。若忙碌成员已通过装填收到消息，宿主依据已读游标消解排队意图，不重复唤醒。
 
-`audience:"user"` 直接向用户提交一条 `speech`，并把发言者和正文以 `user` 角色投递给其他成员。空闲成员的待收内容持久化。若成员在尚未收到该公开发言的模型轮中尝试公开发言，其工具返回可重试的 `channel_conflict`，文案包含「信道冲突」。下一次模型请求中，该 `tool` 响应紧邻对应的 `user` 消息，后者包含例如「Agent A 向用户回复」及原正文。工具同批结果及其他预装内容不得拆开这一对消息。Agent 读取后可重试。
+`broadcast({text,audience:"user"})` 立即向用户提交 `speech`，不唤醒空闲队友。两种广播共用串行提交检查：若发送者尚未读到其他成员的广播，本次不发送。`channel_conflict` 工具错误唤醒调用者，包括异步调用者。按工具调用、对应广播、工具错误的顺序继续推理，结合最新广播决定是否重发、重发什么内容。Chat Completions 将广播与错误按此顺序合并为一条工具结果，保证调用与回执相邻。
 
-正式发言保留在用户流、用户检索和原运行记录中。Agent 共享搜索及 `view include_session` 继续过滤正式答复和历史副本。用户侧查询和 Agent 自查保留原文。
+正式发言保留在用户流、用户检索和原运行记录中。Agent 共享搜索过滤正式答复和历史副本；`include_session` 仅适用于用户侧检索接口。
 
-`Runtime` 通过 `kernel.execute(settings, prompt, options)` 调用 Pi 适配器。团队运行合并预设提示词、项目说明和团队约定。`pi-context` 沿用 `AGENTS.override.md`、`AGENTS.md` 等查找顺序。成功的 `stop_working` 结束 Pi 运行并置为空闲。裸回复只存内部运行记录，首次触发一次内部提醒。用户聊天只从显式公告接收 Agent 答复。
+`Runtime` 通过 `kernel.execute(settings, prompt, options)` 调用 Pi 适配器。团队运行合并预设提示词、项目说明、团队约定与会话授权的技能目录。`pi-context` 沿用 `AGENTS.override.md`、`AGENTS.md` 等查找顺序。同步 `stop_working({reason})` 将 `reason` 作为公开进展广播并置为空闲，队友下次唤醒时同步。界面按发送者渲染「{成员名}暂停当前工作」。此通知不代替目标确认。裸回复只存内部运行记录，首次触发一次内部提醒。
 
-`send_message_to_team_member` 与 `reply_message` 异步投递。消息和每位收件人的唤醒意图同事务提交。空闲收件人可立即运行，已有运行的收件人在下一可用模型轮按流水顺序读取。收件人的持久收件箱游标消解已送达的排队意图。若当前运行直接结束，未送达意图可唤醒下一次运行。历史回复等待会在恢复时清理，事项核查等待继续生效。点对点正文只预装给收件人，团队流和队友会话查询屏蔽正文。
+`send_message` 与 `send_message({reply_to,text})` 异步投递。消息和每位收件人的唤醒意图同事务提交。空闲收件人可立即运行，已有运行的收件人在下一可用模型轮按流水顺序读取。收件人的持久收件箱游标消解已送达的排队意图。若当前运行直接结束，未送达意图可唤醒下一次运行。历史回复等待会在恢复时清理，事项核查等待继续生效。点对点正文只预装给收件人，团队流和队友会话查询屏蔽正文。
 
 数据层：SQLite 表 `ledger_task`、`ledger_event`、`ledger_message`、`ledger_review`、`ledger_grant`、`ledger_agent_state`、`ledger_roster`、`stream`；FTS5 trigram 索引 `ledger_search`。中文 ≥3 字走 `MATCH`+`bm25`，2 字降级 `LIKE`。
 
-固定团队工具为 `broadcast_to_team`、`send_message_to_team_member`、`reply_message`、`handoff`、`stop_working`。会话工具权限控制 `team_task`、`team_event`、`satisfy_item`、`review_item`、`view` 等可选工具。工具身份由运行时绑定。`satisfy_item` 的核查者必须是另一成员。
+固定团队工具为 `send_message`、`stop_working`、`team_task`、`team_event`、`trace`。可选工作区工具为 `read`、`write`、`edit`、`bash`。`send_message` 必须且只能指定 `audience`、`targets`、`reply_to` 之一。工具身份由运行时绑定。`team_event(action=request)` 的核查者必须是另一成员。
 
-`view` 返回流摘要与引用 ID，`action` 可省略并接受 `query/search/read/view`，`kinds` 支持 `task/item/event/chat/message/agent`。事项和任务正文用 `team_task get`、`team_event get` 读取。`team_task` 和 `team_event` 接受 `read→get`、`search→list`、`edit→update` 别名。`status` 用于 `list` 过滤，`update` 传 `status` 返回 `arguments`。`satisfy_item` 唤醒核查者，`review_item` 唤醒申请人。
+`trace` 返回流摘要与引用 ID，`action` 可省略并接受 `query/search/read/view/list`，不传 `query` 时读取最近记录；`kinds` 支持 `task/item/event/chat/message/agent`。事项和任务正文用 `team_task get`、`team_event get` 读取。`team_task` 和 `team_event` 接受 `read→get`、`search→list`、`edit→update` 别名。`team_event` 的 `status` 仅用于 `list` 筛选，可省略；允许 `proposed`、`working`、`review_pending`、`done`、`rejected`。未知状态或写操作携带 `status` 时返回 `arguments`，不会把无效筛选当作空结果。`team_event(action=request)` 唤醒核查者，`team_event(action=decide)` 唤醒申请人。
 
-CLI 广播专项入口为 `node src/interfaces/cli/main.mjs accept --stage session-broadcast`。全量结果见 [acceptance.md](acceptance.md)。
+当前验证入口见 [README](../README.md#验收)；旧 CLI `accept --stage` 已退役。
 
-# 旧 P1–P8 API（历史兼容）
+# 已退役的 P1–P8 API（历史归档）
 
-以下内容保留旧三段握手与旧任务控制台接口，只作兼容与历史回归；当前网页不调用它们，用户路径以上面的 V2 原语为准。
+以下旧三段握手、旧任务控制台及 CLI 参数仅记录切流前的行为，不是兼容接口，也不用于部署或验收。现役 API 以上面的 V2 原语为准；仍可运行的 `maintenance cutover-audit` 见对应小节。
 
 统一CLI：在工程根 `~/Documents/TeamHarness` 执行 `node src/interfaces/cli/main.mjs`。
 

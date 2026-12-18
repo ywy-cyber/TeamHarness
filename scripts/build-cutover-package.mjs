@@ -18,7 +18,7 @@
  *   4. 复记构建后源码清单，与构建前不一致即失败（二进制与快照可能不同源）；
  *   5. 三个二进制拷进 <out>/bin/；
  *   6. 打源码快照 <out>/source-snapshot.tar.gz（src/、configs/*.example.json、
- *      scripts/、tests/ 的 Rust 相关脚本；排除凭据与 backend/data，不在打包范围）；
+ *      scripts/、tests/；排除凭据与 backend/data，不在打包范围）；
  *   7. 生成 <out>/manifest.json，并作自检：重新读 manifest、重新算哈希、重新解包
  *      快照，逐项与内存中的值比对，不一致即失败。
  *
@@ -31,6 +31,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { stageCutoverRuntime, verifyCutoverRuntime } from './cutover-runtime.mjs';
 
 const SCHEMA = 'teamharness.cutover-package/1';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -55,10 +56,6 @@ const EXCLUDED_DIRS = new Set([
   'coverage',
   'dist',
 ]);
-
-// tests/ 下与 Rust 相关的根级脚本与子目录（切流复跑 Rust 回归要用）。
-const RUST_TEST_ROOT_RE = /^(r[4-6]-|.*rust)/i;
-const RUST_TEST_DIRS = new Set(['r5-contract', 'r6-rollback', 'team-runtime-gate-host', 'fixtures']);
 
 // 凭据类文件：一律不进源码清单、不进快照。
 // path 规则按“路径是否命中”判断；命中即跳过并记入 manifest 的 excluded 列表。
@@ -177,7 +174,8 @@ function walkTree(root, topRel, list, skipped, skippedLinks) {
       skippedLinks.push(rel);
       continue;
     }
-    if (!ent.isFile()) continue;
+    if (!ent.isFile() || ent.name.endsWith('.tsbuildinfo') ||
+        (ent.name === 'next-env.d.ts' && topRel.endsWith('src/interfaces/web'))) continue;
     const rule = credentialRuleFor(rel);
     if (rule) {
       skipped.push({ path: rel, rule });
@@ -226,23 +224,7 @@ function collectSnapshotFiles(root) {
   }
 
   walkTree(root, 'scripts', files, skipped, skippedLinks);
-
-  const testsAbs = path.join(root, 'tests');
-  for (const ent of sortByName(fs.readdirSync(testsAbs, { withFileTypes: true }))) {
-    const rel = `tests/${ent.name}`;
-    if (ent.isDirectory()) {
-      if (!RUST_TEST_DIRS.has(ent.name)) continue;
-      walkTree(root, rel, files, skipped, skippedLinks);
-      continue;
-    }
-    if (!ent.isFile() || !RUST_TEST_ROOT_RE.test(ent.name)) continue;
-    const rule = credentialRuleFor(rel);
-    if (rule) {
-      skipped.push({ path: rel, rule });
-      continue;
-    }
-    files.push(rel);
-  }
+  walkTree(root, 'tests', files, skipped, skippedLinks);
 
   const unique = [...new Set(files)].sort();
   return { files: unique, skippedCredentials: skipped, skippedSymlinks: skippedLinks };
@@ -530,6 +512,9 @@ for (const result of crateResults) {
   console.log(`\n[4/8] 拷贝二进制：${relBin}（${buf.length} 字节，sha256 ${sha256(buf)}）`);
 }
 
+const workerRuntime = stageCutoverRuntime(root, path.join(outAbs, 'worker-runtime'), before.entries, credentialRuleFor);
+console.log(`      Pi 运行时：${workerRuntime.files} 个文件，SHA-256 ${workerRuntime.sha256}`);
+
 // 5) 源码快照
 const snapshotSelection = collectSnapshotFiles(root);
 const staging = path.join(outAbs, '.snapshot-staging');
@@ -665,6 +650,7 @@ const manifest = {
     all_exit_zero: crateResults.every((r) => r.exit_code === 0),
   },
   binaries,
+  worker_runtime: workerRuntime,
   cargo_locks: cargoLocks,
   source: {
     scope: 'src/**',
@@ -696,7 +682,7 @@ const manifest = {
       'src/**（全量源码，排除构建目录与凭据类文件）',
       'configs/*.example.json（示例配置；正式 teamharness.json 不进包）',
       'scripts/**',
-      'tests/ 的 Rust 相关脚本与目录（r4-* / r5-* / r6-* / *rust*、r5-contract/、r6-rollback/、team-runtime-gate-host/、fixtures/）',
+      'tests/**（现行回归及共享夹具）',
     ],
     excludes: [
       'node_modules/、out/、.next/、target/、.git/ 等构建与缓存目录',
@@ -872,6 +858,7 @@ manifest.checks.self_check = 'passed';
 manifest.checks.self_checked_at_utc = isoUtc(new Date());
 fs.writeFileSync(manifestAbs, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 const finalDisk = JSON.parse(fs.readFileSync(manifestAbs, 'utf8'));
+verifyCutoverRuntime(outAbs, finalDisk);
 if (!deepEqual(finalDisk, manifest)) {
   console.error('构建失败：写入自检状态后再次读回 manifest.json 与内存值不一致');
   process.exit(1);

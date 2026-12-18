@@ -11,11 +11,19 @@
 /goal @千音 --T-0002 --max-rounds=5
 ```
 
-每行一个目标，按提及顺序接力，一轮内每位成员各执行一次。成员向用户报告进度；用 `[GOAL_DONE]` 加证据表示本轮通过，`[GOAL_BLOCKED]` 加原因表示需要介入。全员同轮通过后，用户仍需核验证据，用 `/satisfy_task` 结项。
+每行一个目标，所有点名成员同时进入调度，受会话并发上限约束。同一成员一次执行一个派发；先报告或进入后台等待的成员可去推进其他 Goal，不必等本组成员。全员向用户广播 `[GOAL_DONE]` 加证据后目标完成。非阻塞目标未达成但已无可推进工作时，每人独立用 `[GOAL_EXHAUSTED]` 说明证据、缺口和继续条件，全员一致才按耗尽受阻。两类确认跨轮保留，可用 `[GOAL_RESUME] G-0001 原因` 撤回本人确认。意见不一致时共同复核，仍有分歧则暂停。
+
+Goal 停止运行后不再显示旧派发的排队、运行或等待状态，已收到的阶段报告仍保留。恢复时只为尚未完成本轮报告的成员重新派发。
+
+等待队友回复不需要定时轮询；私信会唤醒空闲成员。通过 `send_message` 请求核查，再同步调用 `stop_working({reason:"等待核查"})` 让出执行槽。理由会公开显示，不要包含私信或敏感信息。
+
+暂停成员接收时，不补投聊天消息；已经接单的 `async: true` 工具可结算。尚未由模型确认接收的工具回执在恢复后重新获得派发机会，不重新执行工具本身。
+
+独立的事项或核查订阅到期或完成时也会保存结算结果；成员暂停接收期间不派发。恢复只补投尚未认领的通知。已认领的续跑按普通运行中断处理；附属于 Goal 的订阅仍由该 Goal 的生命周期管理。
 
 在任务卡片查看轮次、执行人和阻塞原因，或发送 `/goal list`。暂停、恢复、取消使用目标号而非任务号，例如 `/goal pause G-0001`。达到轮次上限后不再自动推进，检查进度后可重新发起。
 
-状态：**已执行本机离线验收，待独立复验**。当前体系为 V1–V9；用户入口是聊天框原语，右侧工作交互流的任务卡片支持控制 Goal。验收结果以 [acceptance.md](acceptance.md) 为准，字段以 [API.md](API.md) 为准。
+用户入口是聊天框原语，右侧任务卡片支持控制 Goal。接口见 [API.md](API.md)，隔离验收见 [acceptance-campaign.md](acceptance-campaign.md)。
 
 ## 新建一段空白对话
 
@@ -23,30 +31,16 @@
 
 ## 查看或调整会话成员权限
 
-在聊天框输入 `/permission` 选成员，或以 `/permission @成员` 直接打开；`/help permission` 显示本地帮助。设置按会话、按成员保存，也可继续编辑 `AGENTS.md`。固定信道不能取消；只可选择预设已有且允许调整的工具。本次未开放 `list_directory`、`disk_usage`。以上入口已离线复验，未部署到正式 `8765`。
+在聊天框输入 `/permission` 选成员，或以 `/permission @成员` 直接打开；`/help permission` 显示本地帮助。设置按会话、按成员保存，也可继续编辑 `AGENTS.md`。固定信道不能取消；只可选择已注册且该成员可用的工具。目录浏览使用同一个 `bash`（例如 `ls -la`）；只读档禁止运行它，工作区写入档必须使用沙箱。
 
 ## 隔离演练
 
-在工程根 `~/Documents/TeamHarness` 执行；下列命令只写临时库，不动正式数据、不调用模型：
-
-```sh
-ROOT="$HOME/Documents/TeamHarness"
-CLI="$ROOT/src/interfaces/cli/main.mjs"
-DEMO=$(mktemp -d "$ROOT/tmp/v2-workflow-XXXXXX")
-api() { node "$CLI" api --db "$DEMO/records.sqlite" "$@"; }
-
-api --path /api/v2/state
-api --method POST --path /api/v2/chat --body '{"text":"/add_agent @D","run":false}'
-api --path /api/v2/roster
-```
-
-预期：初始成员 `A/B/C`；`/add_agent @D` 后成员变为 `A/B/C/D`，工作交互流出现 `agent_added`。网络默认关闭，`run:false` 只记录不唤醒模型。
+按[实战验收批次](acceptance-campaign.md)使用独立会话库和工作区。在测试会话中替换示例成员和任务编号，不要在正式会话中演练。
 
 ## 建任务与分配
 
-```sh
-api --method POST --path /api/v2/chat --body '{"text":"/new_task 核对方案 | 验证任务与事项解耦 | 右侧任务出现且可结项 @A @B","run":false}'
-api --path /api/v2/tasks
+```text
+/new_task 核对方案 | 验证任务与事项解耦 | 右侧任务出现且可结项 @A @B
 ```
 
 预期：生成 `T-0001`；标题“核对方案”，目标“验证任务与事项解耦”，验收“右侧任务出现且可结项”；负责人 A，参与者 A/B。命令原文作为用户消息广播，内部签发并立即消费 `new_task` 授权。
@@ -55,29 +49,27 @@ api --path /api/v2/tasks
 
 ## 事项挂载与解耦
 
-```sh
-api --method POST --path /api/v2/chat --body '{"text":"/event 方案核对 | 给出原文证据 @B --task T-0001","run":false}'
-api --path /api/v2/events
+```text
+/event 方案核对 | 给出原文证据 @B --task T-0001
 ```
 
 预期：生成 `E-0001`，`task_id=T-0001`，`assignee=["B"]`，状态 `proposed`。事项也可以省略 `--task` 独立存在。事项结项不改变任务状态；任务结项也不要求事项先结项。
 
 ## 任务结项
 
-```sh
-api --method POST --path /api/v2/chat --body '{"text":"/satisfy_task T-0001 用户核对通过","run":false}'
-api --path /api/v2/tasks
+```text
+/satisfy_task T-0001 用户核对通过
 ```
 
 预期为 `T-0001.status=done`、`close_evidence=用户核对通过`，`E-0001` 仍为 `proposed`。再次结项报“任务已结束”，不存在的任务报“结项授权必须指向已有任务”。只有用户 `/satisfy_task` 可以结项。
 
 ## 成员管理与命令帮助
 
-```sh
-api --method POST --path /api/v2/chat --body '{"text":"/remove_agent @D","run":false}'
-api --method POST --path /api/v2/chat --body '{"text":"/list_agent"}'
-api --method POST --path /api/v2/chat --body '{"text":"/help"}'
-api --path /api/v2/roster
+```text
+/add_agent @D
+/remove_agent @D
+/list_agent
+/help
 ```
 
 预期：成员回到 `A/B/C`；工作交互流出现 `agent_removed`。移除运行中的 Agent 会中断其会话并清理队列；最后一名 Agent 不能移除。
@@ -88,70 +80,39 @@ api --path /api/v2/roster
 
 ## Agent 间协作
 
-Agent 使用 `broadcast_to_team({text, audience:"user"})` 向用户发言。问候、答复、澄清和进度均可直接发送，单条建议 ≤200 字。普通模型回复保留在内部。点对点链路如下。
+Agent 使用 `send_message({text, audience:"user"})` 向用户发言。问候、答复、澄清和进度均可直接发送，单条建议 ≤200 字。普通模型回复保留在内部。点对点链路如下。
 
 公开发言立即显示给用户，其他成员随后在模型上下文中收到发言者和正文。两名成员同时准备公开答复时，尚未收到先前发言的成员会收到「信道冲突」及对应发言，并可据此重新发布。
 
-- `send_message_to_team_member`：`targets` 至少一个；可选 `task_id`/`event_id` 挂载信息；`points` 是结构化信息点，`text` 是自由信息。
-- `reply_message` 回复原消息并投递给原发送者。发送与回复都继续当前运行，空闲收件人立即唤醒，忙碌收件人在下一可用模型轮读取。正文仅供通信双方查阅。
-- `satisfy_item`：申请事项结项，必须指定另一成员核查。
-- `review_item`：指定核查者裁决；通过则事项结项，驳回则回到工作中。
+- `send_message`：`targets` 至少一个；可选 `task_id`/`event_id` 挂载信息；`points` 是结构化信息点，`text` 是自由信息。
+- `send_message({reply_to,text})` 回复原消息并投递给原发送者。发送与回复都继续当前运行，空闲收件人立即唤醒，忙碌收件人在下一可用模型轮读取。正文仅供通信双方查阅。
+- `team_event(action=request)`：申请事项结项，必须指定另一成员核查。
+- `team_event(action=decide)`：指定核查者裁决；通过则事项结项，驳回则回到工作中。
 - `stop_working` 结束本轮并进入空闲。事项核查可建立有期限的等待。
-- `view`：按倒排索引检索任务、事项、聊天；`include_session` 可附加指定 Agent 会话，结果超 20k 截断。
-- `handoff` 把控制权交还用户，聊天区显示状态。需要向用户说明时先调用发言工具。
+- `trace`：按倒排索引检索任务、事项、聊天，返回摘要和引用 ID。`trace({action:"history",agent:"A"})` 查成员工具历史、状态和调用引用；仅自己能查正文摘录。
+- `stop_working` 只接收 `reason`，界面固定显示「成员名暂停当前工作」。需要用户决策时使用 `ask_for_confirmation`。
 
 Agent 之间地位对等，允许反驳与辩论；审查结论必须带实际证据，不把同意当事实证明，也不承诺消灭幻觉。
 
+## 后台工具
+
+所有工具可选传布尔参数 `async`，默认同步。例如 `bash({command:"npm test",async:true})`。Chat Completions 与 Responses 均只声明一次工具；若工具已有同名业务参数，调度字段依次尝试 `harness_async`、`harness_harness_async` 等。适配层剥离调度字段后交给原工具校验执行，保留对调用级 async 元数据的支持。
+
+自定义工具的内部名称与供应商函数名分开：带点号或非 ASCII 的名称可映射为合法别名，宿主仍按原名登记作业并配对回执。监控轨迹只显示符合公开标识符格式的名称，不影响作业执行。
+
+调用先返回登记号（不是执行结果），Agent 继续当前轮次或转做别的 Goal。完成、报错、超时或中断后，Harness 在下一轮上下文尾部注入该 Agent 专属的 `role: tool` 回执；Agent 已空闲时可为此派发一轮。`/stop` 会中断尚未完成的后台工作，不自动重启 Agent；下次运行才可读取中断回执。
+
+若回执专门唤醒一个空闲 Agent，且原派发源于本成员已读的用户聊天消息，续跑会附上那条消息作为背景，不会重新投递聊天或重跑原操作。
+
+后台工具不会终止当前轮次。需要结束本轮时，同步调用 `stop_working`。纯定时提醒可在允许 Bash 的权限档使用 `bash({async:true,command:"sleep 30"})`，受命令超时约束。它产生普通异步回执，不代表 Goal 进入等待状态。自定义工具应让出 JS 事件循环并遵守 `AbortSignal`；异步登记不隔离同步 CPU 运算，也不能撤销工具已经产生的副作用。
+
 ## 生命周期
 
-1. 用户发 `/new_task`：硬停止运行中会话 → 写用户消息 → 签发/消费 `new_task` 授权 → 建任务 → 广播 `task_created` → 派发 `@成员`。
+1. 用户发 `/new_task`：写用户消息 → 签发/消费 `new_task` 授权 → 建任务 → 广播 `task_created` → 按需排入成员执行队列，不中断已有 Goal 或后台等待。
 2. 用户发 `/event`：写用户消息 → 建事项（可挂任务）→ 广播 `event_created` → 派发 `@成员`。
 3. Agent 执行时读取共享广播和收件箱。面向用户发言用 `audience=user`，共享给队友用 `audience=team`。无事可做时用 `stop_working` 进入空闲。
 4. 事项结项：Agent 申请 → 另一 Agent 核查 → 通过 `done` 或驳回 `working`。
 5. 任务结项：只能用户 `/satisfy_task`；事件状态不阻塞任务。
 6. 用户硬停止：中断所有运行中会话并标记 `interrupted`；新用户消息可以重新唤醒。
 
-## API 与命令
-
-```sh
-api --path /api/v2/state
-api --method POST --path /api/v2/view --body '{"query":"方案核对","include_session":["B"],"limit":20}'
-api --method POST --path /api/v2/stop --body '{}'
-api --method POST --path /api/v2/run --body '{"agent":"A"}'
-```
-
-`POST /api/v2/chat` 的文本以 `/` 开头时走原语。普通消息全员收到，唤醒空闲成员而不打断忙碌成员。`@Agent` 打断指定成员，`@all` 打断全员。创建和结项任务分别使用 `/new_task` 和 `/satisfy_task`。`POST /api/v2/events` 保留为受信本机兼容入口。
-
-## 真实浏览器验收
-
-2026-12-08，真实 Chrome，本机 `http://127.0.0.1:8765/`，离线记录模式：
-
-| 操作 | 实际结果 |
-|---|---|
-| `/add_agent @D` | 3 Agents → 4 Agents，流中出现“用户把 D 加入队伍” |
-| `/new_task 原语闭环验收 \| 验证 ... 与 @分配 \| ... @A @B` | 生成 `T-0002`，正文 `@分配` 未被误判，负责人 A、参与者 A/B |
-| `/event 原语事项 \| ... @B --task T-0002` | 生成 `E-0002`，挂载 `T-0002`，执行者 B，状态待开始 |
-| `/satisfy_task T-0002 浏览器原语链验收通过` | `T-0002` 已结项，`E-0002` 仍待开始 |
-| `/remove_agent @D` | 回到 3 Agents |
-| `/help` | 帮助写入工作交互流 |
-| 右侧检索“原语事项” | 命中 `event_created E-0002` 与用户消息 `M-0005` |
-
-首次浏览器操作曾复现一个真实缺陷：正文中的 `@分配` 被当成 Agent 目标。已改为只解析命令结尾连续 `@提及`，并补 V9 回归。Agent 侧工具同样受成员表约束：`team_task` 的 `participants`、`team_event` 的 `assignee`、`send_message_to_team_member` 的 `targets` 指向非成员时返回 `targets` 错误；`accept --stage V9` 10/0、`accept --stage all` 102/0。
-
-## 真实模型尝试（baizhi / deepseek-flash）
-
-用 `https://ai-api-gateway.app.baizhi.cloud/api/openai/` + `deepseek-flash`，在进程内 `Application` 上跑 A/B 双 Agent：
-
-1. `/add_agent @C` 后 `/new_task ... @A @B`，A 用 `team_event create` 建 `E-0001`，用 `send_message_to_team_member` 点对点请 B 审查。
-2. B 用 `reply_message` 回“同意 + 风险”；A 原地修订并发起 `satisfy_item`（核查者 B），B 用 `review_item` 通过。
-3. 用户广播请 B 记录风险事项；B 建 `E-0002` 并发起 `satisfy_item`（核查者 A），A 用 `review_item` 通过。
-4. `/satisfy_task T-0001` 结项；最终 `T-0001` done、`E-0001`/`E-0002` done，12 个会话全部 `ended`。
-
-运行前必须在配置 `tools` 中列出 11 个原生工具，否则开跑前报 `tools_not_granted`；`view` 只返回摘要，正文用 `team_task/team_event get`；`satisfy_item`/`review_item` 会自动唤醒对方；`status` 只用于列表过滤，`update` 不接受。真实运行暴露的五个问题（view 参数、kinds 别名、复核不唤醒、无工具时伪造调用、status 静默忽略）均已修复并有回归。单次运行约 4–5 分钟；`max_turns=8` 时曾出现 3 个 `turn_limit`，提高到 12 后正常结束。浏览器端同链路也已跑通（`tmp/real-20261208/http.sqlite`）。
-
-## 边界
-
-- 真实 provider 只在进程内 `Application` 验证过（baizhi + deepseek-flash），未通过 HTTP/浏览器跑同一会话。
-- 多用户并发、长时间运行、模型事实正确性未验；Agent 消息里的 revision/seq 等细节仍须以数据层为准。
-- 浏览器验收在正式库留下 `T-0001`/`T-0002` 与 `E-0001`/`E-0002` 作为证据记录，未擅自删除正式数据。
-- 旧 P1–P8 三段握手与旧任务控制台仍保留代码和回归，不是当前用户路径；当前路径以 V1–V9 为准。
+普通消息全员收到，唤醒空闲成员而不打断忙碌成员。`@Agent` 打断指定成员，`@all` 打断全员。CLI 与 HTTP 用法见 [API.md](API.md)。

@@ -1,6 +1,6 @@
 // R6 成员一致性回归：上游删了，下游必须消失。
 //
-// 有效成员 = config 预设 ∪ Agent 库里的 id ∪ 本会话历史绑定且版本存在。
+// 有效成员以 Agent 库为准，旧 config 预设不能保留已失效成员。
 // 覆盖：单失效成员、mixed 成员、无效派发 unknown_member、空会话可打开、
 // 库内 Agent 经 /add_agent 加入（大小写规范名）以及 sample 假 provider 正常运行。
 
@@ -36,29 +36,20 @@ function buildCrates() {
   }
 }
 
-function profile(workspace, baseUrl = 'https://example.invalid/v1', network = false) {
-  return {
-    provider_id: 'r6-roster', base_url: baseUrl, api: 'openai-chat-completions', model: 'r6-local',
-    credential_ref: 'env:R6_ROSTER_KEY', system_prompt: 'R6 roster fixture',
-    workspace, timeout_ms: 15000, max_output: 1024, max_turns: 4, max_context_chars: 60000,
-    retries: 0, network, tools: [],
-  };
-}
+const sampleAgent = {id: 'sample', version: 1, profile: 'local', prompt: 'fixture', tools: []};
 
-function fixture(name, {participants = [], presets = {sample: 'local'}, agents, library = []} = {}) {
+function fixture(name, {participants = [], agents, library = []} = {}) {
   const directory = mkdtempSync(join(root, `tmp/r6-roster-${name}-`));
   const runtime = join(directory, 'case.r5-runtime');
   const workspace = join(directory, 'workspace');
   mkdirSync(runtime);
   mkdirSync(workspace);
   const database = join(runtime, 'root.manual-dispatch-fixture.sqlite');
-  const configFile = join(runtime, 'fixture-config.json');
-  writeFileSync(configFile, JSON.stringify({active: 'local', agent_presets: presets,
-    profiles: {local: profile(workspace)}}));
   const store = new Store(database);
   try {
     store.put('fixture:rust-r4-recovery-team', 'fixture');
     store.put('fixture:r5-runtime-writer', true);
+    store.put('conversation-permission', 'read-only');
     new Ledger(store, {teamId: 'fixture', participants});
     new SqliteDispatch(store);
     if (agents !== undefined) store.put('conversation-config:default', {agents, workspace_prompt: {}});
@@ -67,7 +58,7 @@ function fixture(name, {participants = [], presets = {sample: 'local'}, agents, 
   const checkpoint = new DatabaseSync(database);
   try { checkpoint.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get(); } finally { checkpoint.close(); }
   for (const suffix of ['-wal', '-shm', '-journal']) rmSync(`${database}${suffix}`, {force: true});
-  return {directory, runtime, workspace, database, configFile};
+  return {database, workspace};
 }
 
 async function launch(fix) {
@@ -126,7 +117,7 @@ test('① 只剩失效成员：打开即移除并写 system 流，空会话保�
   try {
     assert.deepEqual(roster(fix.database), []);
     assert.deepEqual(configAgents(fix.database), []);
-    assert.deepEqual(removalNotes(fix.database), ['成员 A 已不在 Agent 配置中，已从本会话移除']);
+    assert.deepEqual(removalNotes(fix.database), ['成员 A 已不在 Agent 库中，已从本会话移除']);
     const state = await server.get('/api/v2/conversations/default/state');
     assert.equal(state.status, 200, JSON.stringify(state.body));
     assert.deepEqual(state.body.participants, []);
@@ -140,12 +131,12 @@ test('① 只剩失效成员：打开即移除并写 system 流，空会话保�
 });
 
 test('② sample + 失效成员：只移除 A，sample 保留', {timeout: 60_000}, async () => {
-  const fix = fixture('mixed', {participants: ['sample', 'A'], agents: ['sample', 'A']});
+  const fix = fixture('mixed', {participants: ['sample', 'A'], agents: ['sample', 'A'], library: [sampleAgent]});
   const server = await launch(fix);
   try {
     assert.deepEqual(roster(fix.database), ['sample']);
     assert.deepEqual(configAgents(fix.database), ['sample']);
-    assert.deepEqual(removalNotes(fix.database), ['成员 A 已不在 Agent 配置中，已从本会话移除']);
+    assert.deepEqual(removalNotes(fix.database), ['成员 A 已不在 Agent 库中，已从本会话移除']);
     const state = await server.get('/api/v2/conversations/default/state');
     assert.equal(state.status, 200, JSON.stringify(state.body));
     assert.deepEqual(state.body.participants, ['sample']);
@@ -192,7 +183,9 @@ test('⑥ 库内 Agent 可通过 /add_agent 加入并回显规范名，重开后
     assert.deepEqual(added.body.agents, ['Fuhua']);
     assert.deepEqual(added.body.participants, ['Fuhua']);
     assert.deepEqual(roster(fix.database), ['Fuhua']);
-    const created = await first.post('/api/v2/conversations', {title: '库内会话', agents: ['Fuhua']});
+    const created = await first.post('/api/v2/conversations', {
+      title: '库内会话', agents: ['Fuhua'], workspace: fix.workspace,
+    });
     assert.equal(created.status, 200, JSON.stringify(created.body));
     assert.match(created.body.id, /^[0-9a-f-]{36}$/);
     const createdState = await first.get(`/api/v2/conversations/${created.body.id}/state`);
@@ -235,12 +228,20 @@ test('⑤ sample 成员在假 provider 下正常运行', {timeout: 120_000}, asy
   try {
     const baseUrl = `https://127.0.0.1:${gateway.address().port}/v1`;
     const config = join(directory, 'config.json');
-    writeFileSync(config, JSON.stringify({active: 'local', agent_presets: {sample: 'local'},
-      profiles: {local: profile(workspace, baseUrl, true)}}));
+    writeFileSync(config, JSON.stringify({active: 'local', providers: {'r6-roster': {
+      provider_id: 'r6-roster', base_url: baseUrl, api: 'openai-chat-completions', network: true,
+      credential_ref: 'env:R6_ROSTER_KEY',
+    }}, profiles: {local: {
+      provider: 'r6-roster', model: 'r6-local', workspace, system_prompt: 'R6 roster fixture',
+      timeout_ms: 15000, max_output: 1024,
+    }}}));
     const database = join(directory, 'harness.sqlite');
     const store = new Store(database);
     try {
       store.put('fixture:rust-r4-recovery-team', 'default');
+      store.put('active-profile', 'local');
+      store.put('conversation-permission', 'read-only');
+      store.put('agent-library:sample:1', sampleAgent);
       new Ledger(store, {teamId: 'default', participants: ['sample']});
       new SqliteDispatch(store);
     } finally { store.close(); }

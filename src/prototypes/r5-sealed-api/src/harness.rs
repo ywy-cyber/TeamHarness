@@ -22,13 +22,13 @@ const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high",
 const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】
 
 ## 一、团队工具怎么用
-- broadcast_to_team：面向用户的发言必须用 audience=user；给队友共享用 audience=team。两者都不会唤醒队友。普通模型正文不会显示给用户。
-- send_message_to_team_member / reply_message：点对点异步送达；发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌者下一模型轮读取。
-- team_task / team_event：任务只能由用户原语 /new_task、/satisfy_task 创建和结项；任务状态不受事项结项影响。
-- satisfy_item / review_item：自己申请结项的事项必须由另一名成员带证据核查，申请人与核查人不得相同。
-- view：按倒排索引检索事项与记录；需要展开的细节写进事项或记录，不要用长回复刷屏。
-- handoff：需要用户裁决时，先用 broadcast_to_team（audience=user）说明要裁决的内容，再交还控制权。不要用于普通进度汇报。
-- stop_working：无事可做时成功调用即可结束，无需文字回复。
+- broadcast：audience=user 立即向用户发言，队友下次唤醒时同步；audience=team 通知并唤醒队友。普通模型正文不会显示给用户。
+- send_message(targets) / send_message(reply_to)：点对点异步送达；发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌者下一模型轮读取。
+- 所有工具可选传 async=true 后台执行，结果稍后自动送达。修改自己的工作区提示词时用 read 和 edit。
+- 装填消息不取消已生成的工具调用，当前批次执行完后在下一次推理时读取。以实际回执判断成败；连续写入须先确认前一步成功，再追加。广播冲突表示未发送，读完最新广播再决定是否重发、重发什么内容。
+- trace：history 按 agent 查执行历史；默认检索原始消息；协商时用 send_message 或 broadcast 的 type、subject、references 和 evidence，不要用长回复刷屏。
+- broadcast 面向用户汇报进度、结果或回应追问，不代替提问。需要裁决用 ask_for_confirmation，提供背景、问题和至少两个选项。还有独立工作时传 async=true，继续推进不依赖该决定的部分。只有对应问题的定向答复才是该问题的回答。禁止提问时在现有权限内自行推进。
+- stop_working：结束本轮时，reason 将作为进展公开广播。简述成果、遗留事项和停止原因，不要泄露私信或敏感信息。
 
 ## 二、协作纪律
 - 队友地位平等，可以反驳、辩论；结论必须带证据（工作区路径、记录 ID、输出）。
@@ -38,8 +38,8 @@ const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高�
 
 ## 三、事实与安全
 - 不臆造：不确定的事实先查证（读文件、检索、问队友）；查不到就说不知道，不要给看似合理的假答案。
-- 任何凭据、令牌都不许写进聊天正文、事项或文件；需要引用时写「见环境变量/配置」，不要复制明文。
-- 越界即停：遇到需要写工作区、执行命令、访问网络等未授权操作，先向用户说明并请求，不要绕过。
+- 任何凭据、令牌都不许写进聊天正文或文件；需要引用时写「见环境变量/配置」，不要复制明文。
+- 不执行未授权操作，不绕过权限。不能提问时改用已授权的替代方案，继续可执行的部分，如实报告限制。
 
 ## 四、表达
 - 面向用户的输出默认使用用户当前使用的语言（中文用户用中文）。"#;
@@ -165,8 +165,8 @@ fn validate_profile_document(document: &Value) -> Result<(), (&'static str, Stri
                 return Err(fail(format!("供应商 {name} 缺少字符串 {field}")));
             }
         }
-        if fields.get("api").and_then(Value::as_str) != Some("openai-chat-completions") {
-            return Err(fail("供应商协议必须是 openai-chat-completions"));
+        if !fields.get("api").and_then(Value::as_str).is_some_and(|api| teamharness_agent_library::PROVIDER_APIS.contains(&api)) {
+            return Err(fail("供应商协议须为 openai-responses 或 openai-chat-completions"));
         }
         let base = fields.get("base_url").and_then(Value::as_str).unwrap_or_default();
         if !HTTPS_URL.is_match(base) { return Err(fail("base_url 须为无凭据/查询参数的 HTTPS 地址")); }
@@ -195,6 +195,7 @@ fn profile_view(name: &str, profile: &Value) -> Value {
         "model": profile.get("model").cloned().unwrap_or(Value::Null),
         "network": profile.get("network").and_then(Value::as_bool).unwrap_or(false),
         "base_url": profile.get("base_url").cloned().unwrap_or(Value::Null),
+        "api": profile.get("api").cloned().unwrap_or_else(|| json!(teamharness_agent_library::DEFAULT_PROVIDER_API)),
         "credential_ref": credential_ref,
         "reasoning_effort": profile.get("reasoning_effort").and_then(Value::as_str).unwrap_or("default"),
         "reasoning_options": REASONING_OPTIONS,
@@ -217,10 +218,9 @@ pub fn view(config: &Path, editable: bool) -> Reply {
         None => (DEFAULT_HARNESS_SYSTEM_PROMPT.to_owned(), "default".to_owned(), 0),
     };
     let profiles: Vec<Value> = document.get("profiles").and_then(Value::as_object)
-        .map(|profiles| profiles.iter().map(|(name, profile)| { let resolved = crate::config_validate::resolve_profile(&document,name,profile).unwrap_or_else(|_| profile.clone()); let mut v = profile_view(name,&resolved); v["provider"] = profile.get("provider").cloned().unwrap_or_else(|| json!(name)); v["context_window"] = json!(resolved["context_window"].as_u64().unwrap_or(32768)); v["max_output"] = json!(resolved["max_output"].as_u64().unwrap_or(4096)); v }).collect())
+        .map(|profiles| profiles.iter().map(|(name, profile)| { let resolved = crate::config_validate::resolve_profile(&document,name,profile).unwrap_or_else(|_| profile.clone()); let mut v = profile_view(name,&resolved); v["provider"] = profile.get("provider").cloned().unwrap_or_else(|| json!(name)); v["context_window"] = resolved["context_window"].clone(); v["max_output"] = resolved["max_output"].clone(); v }).collect())
         .unwrap_or_default();
-    let mut available: Vec<String> = policy::REQUIRED_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
-    available.extend(policy::OPTIONAL_TOOLS.iter().map(|tool| (*tool).to_owned()));
+    let available = policy::agent_default_tools(None);
     Ok(json!({
         "config_file": config.display().to_string(),
         "revision": revision(config),
@@ -247,12 +247,18 @@ fn update_profiles(document: &mut Value, profiles: &[Value], referenced: &BTreeS
         if !envs.insert(env.clone()) { return Err(fail("供应商 ID 或凭据变量重复")); }
         let previous = document["providers"].get(key).or_else(|| old.get(key).filter(|p| p.get("provider").is_none()));
         let url = item["base_url"].as_str().filter(|v| HTTPS_URL.is_match(v)).ok_or_else(|| fail("base_url 须为 HTTPS 地址"))?;
+        let api = match item.get("api").or_else(|| previous.and_then(|provider| provider.get("api"))) {
+            Some(value) => value.as_str().filter(|api| teamharness_agent_library::PROVIDER_APIS.contains(api))
+                .ok_or_else(|| fail("供应商协议须为 openai-responses 或 openai-chat-completions"))?,
+            None => teamharness_agent_library::DEFAULT_PROVIDER_API,
+        };
         let secret = item["key"].as_str().unwrap_or("").trim();
         if secret.is_empty() && previous.and_then(|p| p["base_url"].as_str()) != Some(url) { return Err(fail("新增或更改地址必须重新填写 API Key")); }
         if !secret.is_empty() { additions.insert(env.clone(), secret.to_owned()); }
         providers.insert(key.into(), json!({"provider_id":item["provider_id"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(key),"base_url":url,
-          "api":"openai-chat-completions","credential_ref":if secret.is_empty() { previous.unwrap()["credential_ref"].clone() } else { json!(format!("env:{env}")) },"network":item["network"].as_bool().unwrap_or(false)}));
+          "api":api,"credential_ref":if secret.is_empty() { previous.unwrap()["credential_ref"].clone() } else { json!(format!("env:{env}")) },"network":item["network"].as_bool().unwrap_or(false)}));
         for entry in item["models"].as_array().ok_or_else(|| fail("models 须为数组"))? {
+            if entry.get("api").is_some() { return Err(fail("协议须定义在供应商层")); }
             let name = entry["name"].as_str().filter(|v| PROFILE_NAME.is_match(v)).ok_or_else(|| fail("模型配置 ID 不合法"))?;
             if models.contains_key(name) { return Err(fail("模型配置 ID 重复")); }
             let mut model = old.get(name).or_else(|| old.values().next()).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -393,7 +399,7 @@ mod tests {
 
     #[test]
     fn agent_colors_merge_persist_and_clear_per_id() {
-        let (directory, config, _) = fixture();
+        let (directory, config, original) = fixture();
         let patch_colors = |changes: Value, before: &Value, editable| {
             patch(&config, &json!({"agent_colors":changes,"expected_revision":before["revision"]}),
                 &BTreeSet::new(), editable)
@@ -415,7 +421,7 @@ mod tests {
         assert_eq!(view(&config, true).unwrap()["revision"], second["revision"]);
         let reset = patch_colors(json!({"Fuhua":null}), &second, true).unwrap();
         assert_eq!(reset["agent_colors"], json!({"Qianyin":359}));
-        assert_eq!(reset["profiles"], before["profiles"]);
+        assert_eq!(read_document(&config).unwrap()["profiles"], original["profiles"]);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -459,15 +465,27 @@ mod tests {
     }
 
     #[test]
-    fn view_defaults_prompt_and_hides_provider_tools() {
+    fn view_defaults_prompt_and_projects_policy_tool_catalog() {
         let (directory, config, _) = fixture();
         let value = view(&config, true).unwrap();
         assert_eq!(value["system_prompt"]["source"], "default");
         assert_eq!(value["system_prompt"]["editable"], true);
         assert_eq!(value["profiles"][0]["reasoning_effort"], "default");
         assert!(value["profiles"][0].get("tools").is_none());
-        assert_eq!(value["tool_catalog"].as_array().unwrap().len(), 14);
-        assert_eq!(value["available_tools"].as_array().unwrap().len(), 14);
+        let available = value["available_tools"].as_array().unwrap();
+        let catalog = value["tool_catalog"].as_array().unwrap();
+        let mut available_names: Vec<_> = available.iter().map(|tool| tool.as_str().unwrap()).collect();
+        let mut catalog_names: Vec<_> = catalog.iter().map(|entry| entry["name"].as_str().unwrap()).collect();
+        let mut policy_names: Vec<_> = policy::REQUIRED_TOOLS.into_iter().chain(policy::OPTIONAL_TOOLS).collect();
+        available_names.sort_unstable();
+        catalog_names.sort_unstable();
+        policy_names.sort_unstable();
+        assert_eq!(available_names, policy_names);
+        assert_eq!(catalog_names, policy_names);
+        for entry in catalog {
+            assert_eq!(entry["required"], policy::REQUIRED_TOOLS.contains(&entry["name"].as_str().unwrap()));
+            assert!(!entry["description"].as_str().unwrap().trim().is_empty());
+        }
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -490,6 +508,8 @@ mod tests {
         assert_eq!(saved["profiles"][1]["provider"], "record");
         assert_eq!(saved["profiles"][1]["context_window"], 65536);
         assert_eq!(saved["profiles"][1]["max_output"], 8192);
+        assert_eq!(saved["profiles"][0]["api"], "openai-chat-completions");
+        assert_eq!(saved["profiles"][1]["api"], "openai-chat-completions");
         assert_eq!(saved["profiles"][0]["reasoning_effort"], "medium");
         assert!(saved["profiles"][0].get("tools").is_none());
         let persisted: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();

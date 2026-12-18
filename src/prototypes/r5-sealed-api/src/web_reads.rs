@@ -6,7 +6,7 @@ use teamharness_permission_policy as policy;
 
 type Failure = (&'static str, String);
 
-pub fn session_catalog(config: &Path, online_presets: Option<&Value>, root: &Database) -> Reply {
+pub fn session_catalog(config: &Path, online_presets: Option<&Value>, root: &Database, gate: policy::Gate) -> Reply {
     let mut sessions = read_json(root, "SELECT value FROM records WHERE substr(key,1,13)='conversation:' ORDER BY key")?;
     sessions.retain(|record| record.get("archived_at").is_none_or(Value::is_null));
     sessions.sort_by_key(|record| std::cmp::Reverse(record["created_at"].as_i64().unwrap_or(0)));
@@ -16,7 +16,7 @@ pub fn session_catalog(config: &Path, online_presets: Option<&Value>, root: &Dat
     let default_workspace = std::env::current_dir().ok()
         .map(|path| Value::String(path.display().to_string()))
         .unwrap_or(Value::Null);
-    Ok(json!({"sessions":sessions,"presets":presets,"default_workspace":default_workspace}))
+    Ok(json!({"sessions":sessions,"presets":presets,"default_workspace":default_workspace,"available_modes":policy::available_modes(gate)}))
 }
 
 pub fn session_record(root: &Database, id: &str) -> Reply {
@@ -74,10 +74,7 @@ pub fn permission(db: &Database, _config: &Path, gate: policy::Gate) -> Reply {
     });
     let mode = gate.effective(stored_mode.unwrap_or(policy::DEFAULT_MODE));
     let mut payload = policy::modes_payload(mode, gate, &[], None);
-    let valid = stored_mode.is_some_and(|saved| payload["available_modes"].as_array()
-        .is_some_and(|modes| modes.iter().any(|option| {
-            option["mode"].as_str() == Some(saved.as_str()) && option["available"] == json!(true)
-        })));
+    let valid = stored_mode.is_some_and(|saved| gate.admits(saved).is_ok());
     payload["mode"] = json!(if valid { stored_mode.map(policy::Mode::as_str).unwrap_or("invalid") } else { "invalid" });
     payload["valid"] = json!(valid);
     payload["stored_mode"] = json!(stored_text);
@@ -94,15 +91,18 @@ pub fn permission(db: &Database, _config: &Path, gate: policy::Gate) -> Reply {
     Ok(payload)
 }
 
-fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value), Failure> {
+fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value, Value), Failure> {
     let key = format!("context-history:agent:{agent}");
     let has_table = !read_json(db, "SELECT json(1) FROM sqlite_master
         WHERE type='table' AND name='context_log_meta'")?.is_empty();
     if has_table {
         let rows = read_json(db, &format!("SELECT json_object('checkpoints',coalesce(checkpoint_count,0),
-            'last_at',checkpoint_at) FROM context_log_meta WHERE history_key={}", text_literal(&key)))?;
+            'last_at',checkpoint_at,'last_auto_at',(SELECT json_extract(payload,'$.automaticAt')
+                FROM context_log_entry WHERE history_key=context_log_meta.history_key AND type='compaction'
+                AND json_type(payload,'$.automaticAt')='integer' ORDER BY seq DESC LIMIT 1))
+            FROM context_log_meta WHERE history_key={}", text_literal(&key)))?;
         if let Some(row) = rows.first() {
-            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone()));
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), row["last_auto_at"].clone()));
         }
     } else {
         let rows = read_json(db, &format!("SELECT json_object(
@@ -112,10 +112,10 @@ fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value), Failu
                 WHERE json_extract(value,'$.type')='compaction' ORDER BY CAST(key AS INTEGER) DESC LIMIT 1))
             FROM records WHERE key={}", text_literal(&key)))?;
         if let Some(row) = rows.first() {
-            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone()));
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), Value::Null));
         }
     }
-    Ok((0, Value::Null))
+    Ok((0, Value::Null, Value::Null))
 }
 
 /// 给 state.agents 补上 Node 现役的 compaction 状态投影（开关与检查点计数）。
@@ -135,38 +135,105 @@ pub fn state_compaction(state: &mut Value, session_db: &Database, root_db: &Data
     for agent in agents {
         let Some(name) = agent["agent"].as_str() else { continue; };
         let profile = libraries.get(name).and_then(|record| record["profile"].as_str())
-            .and_then(|profile| document["profiles"][profile].as_object());
-        let enabled = profile.and_then(|settings| settings.get("compaction"))
-            .and_then(|compaction| compaction.as_object())
-            .is_some_and(|compaction| compaction.get("enabled").and_then(Value::as_bool).unwrap_or(true));
-        let (checkpoints, last_at) = context_checkpoints(session_db, name)?;
-        agent["compaction"] = json!({"enabled":enabled, "checkpoints":checkpoints, "last_at":last_at});
+            .and_then(|profile| crate::config_validate::resolve_profile(&document, profile, &document["profiles"][profile]).ok());
+        let (checkpoints, last_at, last_auto_at) = context_checkpoints(session_db, name)?;
+        if let Some(profile) = &profile {
+            agent["context_budget"] = json!({"window":profile["context_window"], "max_output":profile["max_output"]});
+        }
+        agent["compaction"] = json!({"enabled":profile.is_some(),
+            "checkpoints":checkpoints, "last_at":last_at, "last_auto_at":last_auto_at});
     }
     Ok(())
 }
 
-/// 某成员在当前会话下的聊天记录投影：共享流中它可见的 200 条消息 + 最近一轮运行过程。
+const TRANSCRIPT_CHAT_LIMIT: usize = 200;
+
+fn transcript_visibility(team: &str, agent: &str) -> String {
+    let team = text_literal(team);
+    let member = text_literal(agent);
+    format!("team_id={team} AND (source={member} OR kind='user' OR EXISTS (
+        SELECT 1 FROM json_each(ledger_message.targets) WHERE type='text' AND value={member}))")
+}
+
+fn transcript_runs(db: &Database, agent: &str, before: Option<(i64, i64)>) -> Result<(Vec<Value>, Option<String>), Failure> {
+    let prefix = text_literal(&format!("agent-transcript:{agent}:"));
+    let boundary = before.map(|(dispatch, sequence)| format!("AND (dispatch, sequence) < ({dispatch}, {sequence})"))
+        .unwrap_or_default();
+    let live = read_json(db, &format!("WITH history AS (
+        SELECT value, json_extract(value,'$.dispatch') AS dispatch, json_extract(value,'$.sequence') AS sequence
+        FROM records WHERE key >= {prefix} AND key < ({prefix} || char(127))), newest AS (
+        SELECT * FROM history WHERE dispatch > 0 AND sequence > 0 {boundary}
+        ORDER BY dispatch DESC, sequence DESC LIMIT 129), budget AS (
+        SELECT *, count(*) OVER () AS available,
+            row_number() OVER (ORDER BY dispatch DESC, sequence DESC) AS position,
+            coalesce(sum(length(CAST(value AS BLOB))) OVER
+                (ORDER BY dispatch DESC, sequence DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS bytes
+        FROM newest) SELECT json_object('dispatch', dispatch, 'sequence', sequence,
+            'entries', json_extract(value,'$.entries'), 'older', position < available)
+        FROM budget WHERE position <= 128 AND bytes < 524288 ORDER BY dispatch, sequence"))?;
+    let older = live.first().filter(|entry| entry["older"] == 1)
+        .map(|entry| format!("{}.{}", entry["dispatch"], entry["sequence"]));
+    let mut runs = Vec::new();
+    let mut dispatch = None;
+    for mut entry in live {
+        let next = entry["dispatch"].as_i64();
+        if next != dispatch {
+            runs.push(json!({"dispatch":next,"entries":[]}));
+            dispatch = next;
+        }
+        let sequence = entry["sequence"].clone();
+        if let (Some(group), Some(entries)) = (runs.last_mut(), entry["entries"].as_array_mut()) {
+            for (position, item) in entries.iter_mut().enumerate() {
+                if item.is_object() {
+                    item["frame"] = sequence.clone();
+                    item["position"] = json!(position);
+                }
+            }
+            if let Some(items) = group["entries"].as_array_mut() { items.append(entries); }
+        }
+    }
+    Ok((runs, older))
+}
+
+fn transcript_messages(db: &Database, agent: &str, runs: &[Value]) -> Result<Vec<Value>, Failure> {
+    let visibility = transcript_visibility(crate::state::roster_team(db, true)?, agent);
+    let ids = runs.iter().flat_map(|run| run["entries"].as_array().into_iter().flatten())
+        .filter_map(|entry| entry["message_id"].as_str()).collect::<Vec<_>>();
+    let selection = if ids.is_empty() {
+        format!("ORDER BY seq DESC LIMIT {TRANSCRIPT_CHAT_LIMIT}")
+    } else {
+        format!("AND id IN (SELECT value FROM json_each({}))", text_literal(&json!(ids).to_string()))
+    };
+    read_json(db, &format!("SELECT json_object('kind',kind,'seq',seq,'id',id,'at',created_at,
+        'from',nullif(source,'user'),'to',json(targets),'text',body,'reply_to',reply_to,'points',json(points),'external_id',external_id)
+        FROM (SELECT * FROM ledger_message WHERE {visibility} {selection}) ORDER BY seq ASC"))
+}
+
+pub fn agent_transcript_history(db: &Database, agent: &str, before: &str) -> Reply {
+    require_member(db, agent)?;
+    let number = |value: &str| value.parse::<i64>().ok().filter(|number| *number > 0 && value == number.to_string());
+    let (dispatch, sequence) = before.split_once('.').and_then(|(dispatch, sequence)|
+        Some((number(dispatch)?, number(sequence)?)))
+        .ok_or(("invalid_query", "无效的 Agent 聊天记录游标".into()))?;
+    let (runs, older) = transcript_runs(db, agent, Some((dispatch, sequence)))?;
+    let conversation = transcript_messages(db, agent, &runs)?;
+    let mut page = json!({"agent":agent,"runs":runs,"older_cursor":older});
+    if !conversation.is_empty() {
+        page["conversation"] = Value::Array(conversation);
+    }
+    Ok(page)
+}
+
 pub fn agent_transcript(db: &Database, agent: &str) -> Reply {
     require_member(db, agent)?;
-    let visible = read_json(db, "SELECT json_object('kind',kind,'seq',seq,'source',source,
-        'targets',json(targets),'body',body) FROM (SELECT kind,seq,source,targets,body
-        FROM ledger_message ORDER BY seq DESC LIMIT 200) ORDER BY seq ASC")?;
-    let conversation: Vec<Value> = visible.into_iter().filter(|message| {
-        message["source"].as_str() == Some(agent) || message["kind"].as_str() == Some("user")
-            || message["targets"].as_array().is_some_and(|targets| {
-                targets.iter().any(|target| target.as_str() == Some(agent))
-            })
-    }).map(|message| json!({
-        "kind": message["kind"], "seq": message["seq"],
-        "from": if message["source"].as_str() == Some("user") { Value::Null } else { message["source"].clone() },
-        "to": message["targets"], "text": message["body"],
-    })).collect();
     let team = crate::state::roster_team(db, true)?;
     let state = read_json(db, &format!("SELECT json_object('chat_cursor',coalesce(chat_cursor,0),
         'inbox_cursor',coalesce(inbox_cursor,0)) FROM ledger_agent_state
         WHERE team_id={} AND agent={}", text_literal(team), text_literal(agent)))?
         .pop().unwrap_or_else(|| json!({"chat_cursor":0, "inbox_cursor":0}));
     let broadcast = record(db, &format!("team-broadcast-seen:{agent}"))?.and_then(|value| value.as_i64()).unwrap_or(0);
+    let (runs, older) = transcript_runs(db, agent, None)?;
+    let conversation = transcript_messages(db, agent, &runs)?;
     let mut sessions = read_json(db, "SELECT value FROM records WHERE substr(key,1,8)='session:'")?;
     sessions.sort_by_key(|session| std::cmp::Reverse(session["created_at"].as_i64().unwrap_or(0)));
     let session = sessions.into_iter().find(|session| session["actor"].as_str() == Some(agent));
@@ -186,9 +253,54 @@ pub fn agent_transcript(db: &Database, agent: &str) -> Reply {
             }
         }
     }
-    Ok(json!({"agent":agent, "session":session_id,
+    Ok(json!({"agent":agent, "session":session_id, "runs":runs, "older_cursor":older,
         "cursors":{"chat":state["chat_cursor"], "inbox":state["inbox_cursor"], "broadcast":broadcast},
         "conversation":conversation, "last_run":last_run}))
+}
+
+pub fn agent_transcript_monitor(db: &Database, agent: &str) -> Reply {
+    require_member(db, agent)?;
+    let team = crate::state::roster_team(db, true)?;
+    let visibility = transcript_visibility(team, agent);
+    let chat = read_json(db, &format!("SELECT json_object('count',count(*),'last',max(seq))
+        FROM (SELECT seq FROM ledger_message WHERE {visibility} ORDER BY seq DESC LIMIT {TRANSCRIPT_CHAT_LIMIT})"))?
+        .pop().ok_or_else(|| storage("missing transcript monitor count".to_owned()))?;
+    let prefix = text_literal(&format!("agent-transcript:{agent}:"));
+    let mut rows = read_json(db, &format!("WITH newest AS (
+        SELECT value,json_extract(value,'$.dispatch') AS dispatch,json_extract(value,'$.sequence') AS sequence
+        FROM records WHERE key >= {prefix} AND key < ({prefix} || char(127))
+        ORDER BY dispatch DESC, sequence DESC LIMIT 24
+    ), items AS (
+        SELECT dispatch,sequence,entry.key AS position,entry.value->>'$.kind' AS kind,
+            entry.value->>'$.name' AS name,
+            CASE WHEN entry.value->>'$.kind' IN ('thinking','text') AND json_type(entry.value,'$.text')='text'
+                THEN length(CAST(entry.value->>'$.text' AS BLOB)) END AS text_bytes,
+            CASE WHEN entry.value->>'$.status' IN ('ok','error','skipped','queued') THEN entry.value->>'$.status' END AS status,
+            CASE WHEN entry.value->>'$.kind'='tool_result' AND entry.value->>'$.status'='error'
+                THEN coalesce(entry.value->>'$.code', CASE WHEN length(entry.value->>'$.text')<=24
+                    THEN entry.value->>'$.text' END)
+            END AS code
+        FROM newest,json_each(newest.value,'$.entries') AS entry
+        WHERE dispatch=(SELECT max(dispatch) FROM newest) AND entry.type='object'
+            AND entry.value->>'$.kind' IN ('thinking','text','tool','tool_result')
+        ORDER BY sequence DESC,position DESC LIMIT 24
+    ) SELECT json_object('run',dispatch,'sequence',sequence,'kind',kind,'name',name,'status',status,'code',code,'text_bytes',text_bytes)
+        FROM items ORDER BY sequence,position"))?;
+    let run = rows.last().map(|row| row["run"].clone()).unwrap_or(Value::Null);
+    for row in &mut rows {
+        row.as_object_mut().expect("monitor entry object").remove("run");
+        let valid_name = row["name"].as_str().is_some_and(|name| !name.is_empty() && name.len() <= 64 &&
+            name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)));
+        let valid_code = matches!(row["code"].as_str(),
+            Some("arguments" | "audit" | "control_stop" | "edit_mismatch" | "exec_denied" | "exec_failed" | "invalid_tool_arguments" |
+                "not_found" | "not_text" | "output_limit" | "path" | "prompt_target_missing" | "runtime_busy" |
+                "sandbox_unavailable" | "tool_failed" | "tool_permission" | "tool_timeout" | "unknown"));
+        let entry = row.as_object_mut().expect("monitor entry object");
+        if !valid_name { entry.remove("name"); }
+        if !valid_code { entry.remove("code"); }
+        if entry["text_bytes"].is_null() { entry.remove("text_bytes"); }
+    }
+    Ok(json!({"agent":agent,"conversation_count":chat["count"],"last_message":chat["last"],"run":run,"entries":rows}))
 }
 
 pub fn role(db: &Database, agent: &str) -> Reply {

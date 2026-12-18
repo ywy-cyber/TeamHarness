@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use teamharness_permission_policy::OPTIONAL_TOOLS;
 
 pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、personal_prompt、reasoning_effort、agents_md 或 revision";
 pub const DENIED_TOOL: &str = "permission: 只能选择 Agent 默认工具中已注册的可选工具";
@@ -8,7 +9,7 @@ pub const CONFLICT: &str = "conflict: 成员配置已改变，请重新打开配
 const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high", "max"];
 
 /// 校验并生成新的成员覆盖。工具的装载范围只由 Agent 版本默认值/可用工具决定，
-/// 会话权限不参与这里的选择；写入校验只禁止 bash、必需核心工具与不可用项。
+/// 会话权限不参与这里的选择；写入只允许已注册且未受限的可选工具。
 /// 同时允许保存会话成员的个人提示词与思考强度，revision 用于乐观并发。
 pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value) -> Result<Value, &'static str> {
     let fields = patch.as_object().filter(|fields| !fields.is_empty()).ok_or(INVALID_PATCH)?;
@@ -23,7 +24,7 @@ pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value)
     let fixed = tool_names(&projection["core_tools"])?;
     let unsupported = tool_names(&projection["unsupported_tools"])?;
     let restricted = tool_names(&projection["restricted_tools"])?;
-    let blocked = |name: &str| name == "bash" || fixed.contains(name) || unsupported.contains(name)
+    let blocked = |name: &str| !OPTIONAL_TOOLS.contains(&name) || fixed.contains(name) || unsupported.contains(name)
         || restricted.contains(name);
     if defaults.iter().any(|name| blocked(name)) || available.iter().any(|name| blocked(name) || !defaults.contains(name)) {
         return Err(UNAVAILABLE);
@@ -44,7 +45,7 @@ pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value)
         } else {
             let allowed = tool_names(&projection["available_skills"])?;
             let names = teamharness_agent_library::skills::parse(requested).map_err(|_| INVALID_PATCH)?;
-            if names.iter().any(|n| !allowed.contains(n.as_str())) {
+            if names.iter().any(|name| !allowed.contains(name.as_str())) {
                 return Err("permission: 只能选择该 Agent 已授权的技能");
             }
             next_fields.insert("skills".into(), requested.clone());
@@ -105,30 +106,28 @@ mod tests {
     use super::*;
 
     fn projection() -> Value {
-        json!({"availability":"configured", "available_tools":["read","write","edit","exec"],
-            "defaults":{"tools":["read","write","edit","exec"]}, "tools":["read"],
-            "core_tools":["stop_working","broadcast_to_team"],"unsupported_tools":[],"restricted_tools":[]})
+        json!({"availability":"configured", "available_tools":["read","write","edit","bash"],
+            "defaults":{"tools":["read","write","edit","bash"]}, "tools":["read"],
+            "core_tools":["stop_working","send_message"],"unsupported_tools":[],"restricted_tools":[]})
     }
 
     #[test]
-    fn skills_override_narrows_or_inherits() {
+    fn session_skills_are_a_subset_or_inherited() {
         let mut projected = projection();
-        projected["available_skills"] = json!(["sample"]);
-        for names in [json!(["other"]), json!(["sample","sample"]), json!("sample")] {
-            assert!(next_override(None, &projected, &json!({"skills":names})).is_err());
-        }
-        let empty = next_override(None, &projected, &json!({"skills":[]})).unwrap();
-        assert_eq!(empty, json!({"skills":[]}));
-        assert_eq!(next_override(Some(&empty), &projected, &json!({"skills":null})), Ok(json!({})));
+        projected["available_skills"] = json!(["search","fetch"]);
+        let selected = json!({"skills":["fetch"]});
+        assert_eq!(next_override(None, &projected, &selected), Ok(selected.clone()));
+        assert!(next_override(None, &projected, &json!({"skills":["other"]})).is_err());
+        assert_eq!(next_override(Some(&selected), &projected, &json!({"skills":null})), Ok(json!({})));
     }
 
     #[test]
     fn allows_optional_tools_prompt_reasoning_and_preserves_unrelated_overrides() {
         let projected = projection();
         let current = json!({"agents_md":"old", "workspaceReadTools":true, "tools":["read"], "revision":2});
-        assert_eq!(next_override(Some(&current), &projected, &json!({"tools":["write","edit","exec"],
+        assert_eq!(next_override(Some(&current), &projected, &json!({"tools":["write","edit","bash"],
             "personal_prompt":"会话级提示词", "reasoning_effort":"medium", "revision":2})),
-            Ok(json!({"agents_md":"old","workspaceReadTools":true,"tools":["write","edit","exec"],
+            Ok(json!({"agents_md":"old","workspaceReadTools":true,"tools":["write","edit","bash"],
                 "revision":2,"personal_prompt":"会话级提示词","reasoning_effort":"medium"})));
         assert_eq!(next_override(Some(&current), &projected, &json!({"tools":null})), Ok(json!({"agents_md":"old","revision":2})));
         assert_eq!(next_override(None, &projected, &json!({"tools":[]})), Ok(json!({"tools":[]})));
@@ -137,7 +136,7 @@ mod tests {
     #[test]
     fn rejects_unknown_required_duplicate_and_inconsistent_tools() {
         let mut projected = projection();
-        for tools in [json!(["bash"]), json!(["write","write"]), json!(["stop_working"]),
+        for tools in [json!(["exec"]), json!(["write","write"]), json!(["stop_working"]),
             json!(["read","unknown"]), json!([true])] {
             assert_eq!(next_override(None, &projected, &json!({"tools":tools})), Err(DENIED_TOOL));
         }
@@ -145,9 +144,9 @@ mod tests {
         assert_eq!(next_override(Some(&json!({"revision":1})), &projected, &json!({"reasoning_effort":"high","revision":2})), Err(CONFLICT));
         assert_eq!(next_override(None, &projected, &json!({"reasoning_effort":"turbo"})), Err("config: 思考程度必须是 default/off/low/medium/high/max 之一"));
         projected["defaults"]["tools"] = json!(["read","write"]);
-        projected["available_tools"] = json!(["read","exec"]);
+        projected["available_tools"] = json!(["read","bash"]);
         assert_eq!(next_override(None, &projected, &json!({"tools":null})), Err(UNAVAILABLE));
-        projected["defaults"]["tools"] = json!(["bash"]);
+        projected["defaults"]["tools"] = json!(["exec"]);
         assert_eq!(next_override(None, &projected, &json!({"tools":null})), Err(UNAVAILABLE));
         projected["availability"] = json!("offline");
         assert_eq!(next_override(None, &projected, &json!({"tools":[]})), Err(UNAVAILABLE));

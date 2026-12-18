@@ -10,13 +10,12 @@
 
 use crate::{Host, now, session_config, sqlite::{Database, Value::{Integer, Text}}};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, env, fs, path::PathBuf};
+use std::{collections::BTreeSet, env, path::PathBuf};
 use teamharness_sqlite_new_task::Transaction;
 
 const CONFIG_ENV: &str = "TEAMHARNESS_CANDIDATE_PROVIDER_CONFIG";
 
 pub struct Catalog {
-    presets: BTreeSet<String>,
     library: BTreeSet<String>,
 }
 
@@ -57,14 +56,6 @@ fn with_catalog<T>(host: &Host<'_>, action: impl FnOnce(&Database) -> Result<T, 
     }
 }
 
-fn preset_names(host: &Host<'_>) -> Result<BTreeSet<String>, String> {
-    let Some(path) = config_path(host) else { return Ok(BTreeSet::new()) };
-    let Ok(raw) = fs::read(&path) else { return Ok(BTreeSet::new()) };
-    let Ok(document) = serde_json::from_slice::<Value>(&raw) else { return Ok(BTreeSet::new()) };
-    Ok(document.get("agent_presets").and_then(Value::as_object)
-        .map(|presets| presets.keys().cloned().collect()).unwrap_or_default())
-}
-
 fn library_names(host: &Host<'_>) -> Result<BTreeSet<String>, String> {
     with_catalog(host, |db| {
         let raw = db.text(c"SELECT json_group_array(json(value)) FROM
@@ -88,7 +79,7 @@ pub fn latest_library(host: &Host<'_>, agent: &str) -> Result<Option<Value>, Str
 
 impl Catalog {
     pub fn load(host: &Host<'_>) -> Result<Self, String> {
-        Ok(Self { presets: preset_names(host)?, library: library_names(host)? })
+        Ok(Self { library: library_names(host)? })
     }
 
     pub fn valid(&self, _host: &Host<'_>, agent: &str) -> Result<bool, String> {

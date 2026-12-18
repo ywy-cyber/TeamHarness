@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {piAgentKernel} from '../src/application/agent.mjs';
 import {createToolGate} from '../src/prototypes/team-runtime-tool-gate/index.mjs';
-import {callReply, settingsFor} from './accept.mjs';
+import {callReply, settingsFor} from './fixtures/chat-completions.mjs';
 
 const scope = {id: 11, generation: 7};
 const probe = {...scope, name: 'fixture_probe', callId: 'probe', args: {}};

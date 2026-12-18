@@ -1,5 +1,5 @@
-use crate::{GENERATION, Host, audit, chat, emit, event_review, new_task, now, permission, session_config,
-    sqlite::Value::{Integer, Text}, workspace_prompt};
+use crate::{Host, audit, chat, emit, commands, now, permission, session_config,
+    sqlite::Value::Text, workspace_prompt};
 use serde_json::{Value, json};
 use teamharness_permission_policy as policy;
 #[path = "agent_library_write.rs"]
@@ -28,7 +28,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             | "patch_conversation_config" | "migrate_conversation_config" | "stop"
             | "audit_log" | "workspace_prompt_versions" | "workspace_prompt_version"
             | "rollback_workspace_prompt") => true,
-        Some("goal" | "chat" | "manual_run" | "new_task" | "satisfy_task" | "event" | "add_agent" | "remove_agent"
+        Some("goal" | "chat" | "manual_run" | "add_agent" | "remove_agent"
             | "list_agent" | "help") => host.operations_pi.is_some(),
         _ => false,
     }
@@ -38,32 +38,29 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
         match parsed["op"].as_str() {
             Some("manual_run") => host.kickoff(&parsed["body"]),
             Some("goal") => {
-                let receipt = crate::goals::admit(host, parsed["text"].as_str().unwrap_or_default());
+                let receipt = crate::goals::admit(host, &commands::redact(parsed["text"].as_str().unwrap_or_default()));
                 refresh = receipt.as_ref().is_ok_and(|r| r["changed"] == true);
                 receipt
             }
             Some("chat") => match parsed["text"].as_str() {
-                Some(text) => match crate::members::reconcile(host) {
+                Some(text) if parsed.get("run").is_none_or(Value::is_boolean) => match crate::members::reconcile(host) {
                     Ok(_) => {
-                        let receipt = chat::admit(&host.db, host.team(), host.generation, now(), text);
-                        refresh = receipt.is_ok();
+                        let run = parsed["run"].as_bool().unwrap_or(true);
+                        let receipt = chat::admit(&host.db, host.team(), host.generation, now(), text, run);
+                        refresh = run && receipt.is_ok();
                         receipt
                     }
                     Err(error) => Err(format!("config: 成员对账失败: {error}")),
                 },
+                Some(_) => Err("expected boolean run".into()),
                 None => Err("expected chat text".into()),
             },
-            Some("new_task" | "satisfy_task" | "event") => {
-                let receipt = new_task::admit(host, &parsed);
-                refresh = receipt.as_ref().is_ok_and(|value| value["replayed"] != true);
-                receipt
-            }
             Some("add_agent" | "remove_agent") => {
-                let receipt = new_task::admit(host, &parsed);
+                let receipt = commands::admit(host, &parsed);
                 refresh = receipt.is_ok();
                 receipt
             }
-            Some("list_agent" | "help") => new_task::admit(host, &parsed),
+            Some("list_agent" | "help") => commands::admit(host, &parsed),
             Some("permission_state") => permission::state(host),
             Some("restrict_permission") => {
                 let patch = &parsed["patch"];
@@ -200,11 +197,6 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             Some("set_conversation_config") => session_config::set(host, &parsed["config"]),
             Some("patch_conversation_config") => session_config::patch(host, &parsed["patch"]),
             Some("migrate_conversation_config") => session_config::migrate(host),
-            Some("fixture_event_review") => {
-                let receipt = review(host, &parsed);
-                refresh = receipt.as_ref().is_ok_and(|value| value.get("result").is_some());
-                receipt
-            }
             // P7：审计流与 workspace 提示词版本的读入口（HTTP 侧只是这些 op 的薄投影）。
             Some("audit_log") => audit::list(&host.db, host.session(),
                 parsed["after"].as_i64().unwrap_or(0), parsed["limit"].as_u64().unwrap_or(100))
@@ -306,83 +298,3 @@ fn publish_conversation(host: &Host<'_>, record: &Value) -> Result<Value, String
     })
 }
 
-fn review(host: &Host<'_>, frame: &Value) -> Result<Value, String> {
-    let deny = || "invalid fixture review control frame".to_owned();
-    let dispatch = frame["dispatch_id"].as_i64().filter(|id| host.children.contains_key(id)).ok_or_else(deny)?;
-    if frame["generation"].as_i64() != Some(host.generation)
-        || frame.as_object().ok_or_else(deny)?.keys().any(|key|
-            !matches!(key.as_str(), "op" | "request_id" | "dispatch_id" | "generation" | "args")) {
-        return Err(deny());
-    }
-    let args = &frame["args"];
-    let action = args["action"].as_str().ok_or_else(deny)?;
-    transact_review(host, dispatch, action, args, true).map_err(|error|
-        if error == "arguments" { deny() } else { error })
-}
-
-pub(super) fn worker_review(host: &Host<'_>, dispatch: i64, name: &str, args: &Value) -> Result<Value, String> {
-    let action = match name {
-        "satisfy_item" => "request",
-        "review_item" => "decide",
-        _ => return Err("tool_permission".into()),
-    };
-    let receipt = transact_review(host, dispatch, action, args, false)?;
-    if let Some(result) = receipt.get("result") {
-        Ok(result.clone())
-    } else {
-        Err(receipt["error"]["code"].as_str().unwrap_or("tool_failed").to_owned())
-    }
-}
-
-fn transact_review(host: &Host<'_>, dispatch: i64, action: &str, args: &Value, fixture: bool) -> Result<Value, String> {
-    let deny = || "arguments".to_owned();
-    let evidence = args["evidence"].as_str().filter(|value| value.len() <= 2048).ok_or_else(deny)?;
-    if evidence.contains('\0') || args["action"] != action {
-        return Err(deny());
-    }
-    let fields = match action {
-        "request" if args["event_id"].is_string() && args["reviewer"].is_string()
-            && args.get("wait_for_review").is_none_or(Value::is_boolean) =>
-            &["action", "event_id", "reviewer", "evidence", "wait_for_review"][..],
-        "decide" if args["review_id"].is_string() && args["passed"].is_boolean() =>
-            &["action", "review_id", "passed", "evidence"][..],
-        _ => return Err(deny()),
-    };
-    if args.as_object().ok_or_else(deny)?.keys().any(|key| !fields.contains(&key.as_str())) {
-        return Err(deny());
-    }
-    let at = now();
-    let input = json!({"op":action,"args":args,"now":at,"deadline":at + 120_000});
-    let bind = || {
-        if host.db.integer(GENERATION, &[])?.unwrap_or(0) != host.generation {
-            return Err("control_stop".into());
-        }
-        host.db.text(c"SELECT d.agent FROM team_dispatch d JOIN ledger_roster r
-            ON r.team_id=? AND r.agent=d.agent AND r.active=1
-            WHERE d.id=? AND d.generation=? AND d.claimant_pid=? AND d.status='claimed'",
-            &[Text(host.team()), Integer(dispatch), Integer(host.generation), Integer(host.owner)])
-            .map_err(|_| if fixture { "no current host-bound actor" } else { "control_stop" }.into())
-    };
-    let persist = |wake: &Value| {
-        if !fixture && action == "request" && args["wait_for_review"] != false {
-            host.db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at)
-                SELECT ?,agent,'waiting',? FROM team_dispatch WHERE id=?
-                ON CONFLICT(team_id,agent) DO UPDATE SET state='waiting',updated_at=excluded.updated_at",
-                &[Text(host.team()), Integer(at), Integer(dispatch)])?;
-        }
-        let target = wake["targets"][0].as_str().ok_or("missing wake target")?;
-        if host.db.integer(c"SELECT 1 FROM ledger_roster WHERE team_id=? AND agent=? AND active=1",
-            &[Text(host.team()), Text(target)])? == Some(1) && !crate::reception::blocked(&host.db, target)? {
-            let mut context = wake["context"].clone();
-            if !fixture { context["replyMode"] = json!("peer_message"); }
-            host.db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES(?,?,?,'pending')",
-                &[Integer(host.generation), Text(target), Text(&context.to_string())])?;
-            if host.db.integer(c"SELECT changes()", &[])? != Some(1) {
-                return Err("fixture review wake was not persisted".into());
-            }
-        }
-        Ok(())
-    };
-    if fixture { event_review::transact(&host.db, host.team(), &input, bind, persist) }
-    else { event_review::transact_bound(&host.db, host.team(), &input, bind, persist) }
-}

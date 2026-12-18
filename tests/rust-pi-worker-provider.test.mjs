@@ -12,7 +12,6 @@ import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {candidateProvider, providerConfigEnv} from '../src/prototypes/team-runtime-host/provider-settings.mjs';
-import {settingsFor} from './accept.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = mkdtempSync(path.join(root, 'tmp/g82-provider-'));
@@ -55,7 +54,10 @@ async function handle(request, response) {
   assert.equal(body.stream, true);
   assert.equal(body.model, 'selected-model');
   assert.deepEqual(body.tools.map(tool => tool.function.name), ['fixture_probe', 'fixture_stop']);
-  const prompt = body.messages.find(message => message.role === 'user').content;
+  const prompt = ['stream a tool', 'cancel open SSE', 'provider HTTP error', 'unfinished SSE', 'broken provider transport', 'provider SSE error']
+    .find(text => body.messages.some(message => message.role === 'user' &&
+      typeof message.content === 'string' && message.content.trimEnd().endsWith(text)));
+  assert(prompt, 'fixture prompt missing from provider request');
   providerCalls.push({prompt, body});
   if (prompt === 'provider HTTP error') {
     response.writeHead(403).end(proof);
@@ -81,6 +83,14 @@ async function handle(request, response) {
     response.end(frame({tool_calls: [{index: 0, function: {arguments: '}'}}]}, 'tool_calls'));
     return;
   }
+  if (prompt === 'broken provider transport') {
+    response.destroy();
+    return;
+  }
+  if (prompt === 'provider SSE error') {
+    response.end(`data: ${JSON.stringify({error: {message: responseMarker}})}\n\n`);
+    return;
+  }
   if (reply) {
     assert.equal(reply.tool_call_id, 'call-fixture_probe');
     assert.equal(reply.content, 'fixture-ok');
@@ -99,11 +109,15 @@ test.after(async () => {
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
 });
-const profile = {...settingsFor(directory), provider_id: 'loopback', timeout_ms: 5000,
+const provider = {provider_id: 'loopback', api: 'openai-chat-completions',
   base_url: `https://127.0.0.1:${server.address().port}/v1`, credential_ref: `env:${credential}`};
-writeFileSync(configFile, JSON.stringify({active: 'offline', agent_presets: {A: 'selected'}, profiles: {
-  offline: {...profile, model: 'offline-model', network: false},
-  selected: {...profile, model: 'selected-model', network: true},
+const profile = {workspace: directory, system_prompt: 'fixture', timeout_ms: 5000};
+writeFileSync(configFile, JSON.stringify({active: 'offline', providers: {
+  online: {...provider, network: true},
+  offline: {...provider, network: false},
+}, profiles: {
+  offline: {...profile, provider: 'offline', model: 'offline-model'},
+  selected: {...profile, provider: 'online', model: 'selected-model'},
 }}));
 
 function start(t, prompt, {active = 'selected', enabled = true, suppliedKey = true} = {}) {
@@ -113,6 +127,8 @@ function start(t, prompt, {active = 'selected', enabled = true, suppliedKey = tr
     store.put('fixture:rust-r4-recovery-team', 'fixture');
     store.put('control:run-generation', 7);
     store.put('active-profile', active);
+    store.put('conversation-permission', 'read-only');
+    store.put('agent-library:A:1', {id: 'A', version: 1, profile: 'selected', prompt: 'fixture'});
     new Ledger(store, {teamId: 'fixture', participants: ['A']});
     new SqliteDispatch(store).enqueue(7, 'A', {prompt});
   } finally { store.close(); }
@@ -134,13 +150,14 @@ function start(t, prompt, {active = 'selected', enabled = true, suppliedKey = tr
   createInterface({input: child.stdout}).on('line', line => frames.push(JSON.parse(line)));
   child.stderr.on('data', chunk => { stderr += chunk; });
   return {frames, send: line => child.stdin.write(`${line}\n`), async event(kind) {
-    for (let attempt = 0; attempt < 350; attempt++) {
+    const polls = prompt === 'broken provider transport' && kind === 'needs_check' ? 3000 : 350;
+    for (let attempt = 0; attempt < polls; attempt++) {
       const result = frames.find(candidate => candidate.event === kind);
       if (result) return result;
       if (child.exitCode !== null) break;
       await sleep(15);
     }
-    assert.fail(`missing ${kind} (${frames.map(candidate => candidate.event).join(', ')})`);
+    assert.fail(`missing ${kind} (${frames.map(candidate => candidate.event).join(', ')}): ${stderr}`);
   }, async quit() {
     child.stdin.write('quit\n');
     assert.deepEqual(await exited, [0, null]);
@@ -176,11 +193,16 @@ test('hard stop closes active SSE and does not execute a partial tool', async t 
   await run.quit();
 });
 
-test('HTTP errors and incomplete SSE leave a needs_check ticket and no partial tool', async t => {
-  for (const prompt of ['provider HTTP error', 'unfinished SSE']) {
+test('provider failures have distinct safe reasons and never dispatch a partial tool', async t => {
+  for (const [prompt, reason] of [['provider HTTP error', 'http_403'], ['unfinished SSE', 'provider_protocol_error'],
+    ['broken provider transport', 'provider_transport_error'], ['provider SSE error', 'provider_in_band_error']]) {
     const run = start(t, prompt);
     await run.event('needs_check');
-    assert.equal((await run.event('pi_outcome')).status, 'error');
+    const outcome = await run.event('pi_outcome');
+    assert.equal(outcome.status, 'error');
+    assert.equal(outcome.reason, reason);
+    assert.equal(providerCalls.filter(call => call.prompt === prompt).length,
+      reason === 'provider_transport_error' ? 6 : 1);
     assert(!run.frames.some(frame => frame.event === 'pi_tool'));
     await run.quit();
   }
@@ -197,15 +219,9 @@ test('worker requires explicit opt-in, enabled profile, and referenced credentia
   await missing.event('needs_check');
   await missing.quit();
   assert.equal(providerCalls.length, before);
-  assert.equal(candidateProvider(configFile, {agent: 'A', saved: true}).model, 'selected-model');
-  // 预设优先于 active-profile：预设本身离线时仍然拒绝，不再借 active 旁路运行。
-  const offlineConfig = path.join(directory, 'offline-profiles.json');
-  writeFileSync(offlineConfig, JSON.stringify({active: 'offline', agent_presets: {A: 'offline'}, profiles: {
-    offline: {...profile, model: 'offline-model', network: false},
-  }}));
-  assert.throws(() => candidateProvider(offlineConfig, {agent: 'A', saved: true}), {code: 'network_denied'});
-  // 预设收敛为样例：saved 成员查不到预设且没有库内记录/绑定时，显式 unknown_member，不再回退 active。
-  assert.throws(() => candidateProvider(configFile, {agent: 'B', saved: true}), {code: 'unknown_member'});
-  assert.throws(() => candidateProvider(configFile, {agent: 'A', saved: true, role: {profile: 'offline'}}),
+  const member = {agent: 'A', saved: true, libraryIds: ['A']};
+  assert.equal(candidateProvider(configFile, {...member, role: {profile: 'selected'}}).model, 'selected-model');
+  assert.throws(() => candidateProvider(configFile, {...member, agent: 'B'}), {code: 'unknown_member'});
+  assert.throws(() => candidateProvider(configFile, {...member, activeProfile: 'selected', role: {profile: 'offline'}}),
     {code: 'network_denied'});
 });

@@ -7,13 +7,10 @@ import {createInterface} from 'node:readline';
 import test from 'node:test';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
-import {Runtime} from '../src/application/runtime.mjs';
-import {TeamService} from '../src/application/team-service.mjs';
 import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {Trace} from '../src/infrastructure/trace.mjs';
-import {settingsFor} from './accept.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const work = mkdtempSync(join(root, 'tmp/g116-members-'));
@@ -26,7 +23,6 @@ const built = ['r5-sealed-api', 'team-runtime-host', 'sqlite-manual-dispatch'].m
   assert.equal(result.status, 0, result.stderr);
   return join(target, 'debug', `teamharness-${crate}`);
 });
-process.env.TEAMHARNESS_COMMAND_PARSER = 'js';
 const [front, host, worker] = built;
 const teamId = 'fixture';
 const participants = ['A', 'B'];
@@ -48,19 +44,16 @@ function fixture(name, pending = false) {
     for (const marker of ['rust-r4-candidate', 'rust-manual-dispatch', 'r5-runtime-writer']) store.put(`fixture:${marker}`, true);
     store.put('fixture:rust-r4-recovery-team', teamId);
     store.put('control:run-generation', 7);
+    store.put('conversation-permission', 'read-only');
+    for (const [id, profile] of Object.entries(config.agent_presets)) {
+      store.put(`agent-library:${id}:1`, {id, version: 1, profile, prompt: `Test ${id}`});
+    }
     participants.forEach(agent => ledger.addAgent(agent));
     const dispatches = new SqliteDispatch(store);
     if (pending) dispatches.enqueue(7, 'A', {});
     new Trace(store).initialize();
   });
   return {file, inspect};
-}
-
-function stripClock(input) {
-  if (Array.isArray(input)) return input.map(stripClock);
-  if (!input || typeof input !== 'object') return input;
-  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key,
-    /^(at|created_at|joined_at|updated_at)$/.test(key) && typeof value === 'number' ? 'clock' : stripClock(value)]));
 }
 
 function projection(fix) {
@@ -111,25 +104,28 @@ function launch(context, database) {
   };
 }
 
-test('member commands match Node receipts and SQLite projection and restore the roster on reopen', {timeout: 20000}, async context => {
-  const left = fixture('node');
+test('member commands return the current roster and persist changes across reopen', {timeout: 20000}, async context => {
   const right = fixture('rust');
   const candidate = launch(context, right.file);
-  const store = new Store(left.file);
-  context.after(() => store.close());
-  const ledger = new Ledger(store, {teamId});
-  const baseline = new TeamService({store, ledger, runtime: new Runtime(store), participants,
-    settingsOf: () => settingsFor(work),
-    settingsForAgent: agent => config.profiles[config.agent_presets[agent]],
-    transport: () => assert.fail('model forbidden')});
-  for (const text of ['/help', '/list_agent', '/add_agent @C', '/list_agent', '/remove_agent @B', '/list_agent']) {
-    const node = await baseline.command(text);
+  const commands = [
+    ['/help', 'help'], ['/list_agent', 'list_agent', ['A', 'B']],
+    ['/add_agent @C', 'add_agent', ['A', 'B', 'C'], ['C']], ['/list_agent', 'list_agent', ['A', 'B', 'C']],
+    ['/remove_agent @B', 'remove_agent', ['A', 'C'], ['B']], ['/list_agent', 'list_agent', ['A', 'C']],
+  ];
+  for (const [text, kind, roster, agents] of commands) {
     const rust = await candidate.command(text);
     assert.equal(rust.status, 200, JSON.stringify(rust.body));
-    assert.deepEqual(stripClock(rust.body), stripClock(node));
+    assert.equal(rust.body.kind, kind);
+    assert.equal(rust.body.dispatched, false);
+    assert.equal(rust.body.deferred, false);
+    assert.deepEqual(rust.body.stopped, []);
+    if (roster) assert.deepEqual(rust.body.participants, roster);
+    if (agents) assert.deepEqual(rust.body.agents, agents);
+    else assert.match(rust.body.help, kind === 'help' ? /\/list_agent/ : /当前会话成员/);
   }
-  assert.deepEqual(stripClock(projection(right)), stripClock(projection(left)));
   const before = projection(right);
+  assert.deepEqual(before.roster.map(member => member.agent).sort(), ['A', 'B', 'C']);
+  assert.deepEqual(before.dispatches, []);
   const {body: settings, status} = await candidate.request('conversations');
   assert.equal(status, 200, JSON.stringify(settings));
   assert.equal(settings.presets.find(agent => agent.id === 'C').model, 'fixture/extra');
@@ -232,7 +228,7 @@ test('saved conversation membership is local and bound to the configured preset 
   const right = fixture('saved');
   const before = projection(right);
   const candidate = launch(context, right.file);
-  const created = await candidate.request('conversations', {title: '合成成员会话', agents: ['B']});
+  const created = await candidate.request('conversations', {title: '合成成员会话', agents: ['B'], permission_mode: 'read-only'});
   assert.equal(created.status, 200, JSON.stringify(created.body));
   const saved = `conversations/${created.body.id}`;
   const added = await candidate.request(`${saved}/chat`, '/add_agent @C');

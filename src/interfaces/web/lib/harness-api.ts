@@ -1,54 +1,33 @@
-
-export interface Task {
-  id: string;
-  title: string;
-  goal: string;
-  acceptance: string;
-  status: string;
-  owner: string;
-  priority: number;
-  revision: number;
-  created_at: number;
-  close_evidence?: string | null;
-}
-
-export interface LedgerEvent {
-  id: string;
-  title: string;
-  spec: string;
-  kind: string;
-  status: string;
-  assignee: string[];
-  task_id?: string | null;
-  revision: number;
-}
-
 export interface MessagePoint {
   id: string;
   text: string;
 }
 
 export interface DirectMessage {
+  goal_ids?: string[];
   id: string;
+  seq?: number;
+  external_id?: string | null;
   kind: string;
   source: string;
   targets: string[];
   created_at: number;
-  task_id?: string | null;
-  event_id?: string | null;
+  reply_to?: string | null;
   points?: MessagePoint[];
   body: string;
 }
 
 export interface StreamEntry {
   seq: number;
+  ref_id?: string;
   kind: string;
   source?: string;
   at: number;
   summary: string;
   payload?: {
     help?: string;
-    message?: {body?: string; targets?: string[]};
+    message_id?: string;
+    message?: Pick<Partial<DirectMessage>, "id" | "body" | "targets" | "points" | "reply_to" | "external_id">;
     /** 旧形状把 targets 放在 payload 顶层；新形状在 payload.message 里。 */
     targets?: string[];
     /** 点对点（direct_exchange）的读投影把正文放在顶层，供前端生成摘要。 */
@@ -57,13 +36,15 @@ export interface StreamEntry {
 }
 
 export interface AgentState {
+  active_tool?: string | null;
   agent: string;
   state: string;
   chat_cursor: number;
   inbox_cursor: number;
   can_run?: boolean;
   blocked?: boolean;
-  compaction?: {enabled: boolean; checkpoints: number; last_at: string | null; busy: boolean};
+  compaction?: {enabled: boolean; checkpoints: number; last_at: string | null; last_auto_at?: number | null; busy?: boolean};
+  context_budget?: {window: number; max_output: number};
 }
 
 // 契约的权威定义在 contracts/*.schema.json，类型由 scripts/generate-contract-types.mjs 生成。
@@ -94,21 +75,24 @@ export type AgentVersion = AgentVersionView;
 export type AgentLibrary = {versions: AgentVersionView[]; profiles: string[]};
 export type AgentPreset = SessionPreset;
 
-/** 该成员在当前会话下的上下文快照（只读预览，不触发模型）。 */
-export interface AgentMessage {
-  role: string;
-  content?: unknown;
-  timestamp?: number;
-  teamChatSeq?: number;
-  teamBroadcastSeq?: number;
-}
 /** Agent 视角的聊天记录：它看到的共享流 + 它发出的消息 + 最近一轮思考。 */
 export interface TranscriptEntry {
+  external_id?: string | null;
+  message_id?: string;
+  frame?: number;
+  position?: number;
+  id?: string;
+  at?: number;
+  points?: MessagePoint[];
+  reply_to?: string | null;
   kind: string;
   seq?: number;
   from?: string | null;
   to?: string[];
   name?: string;
+  call_ref?: number;
+  job_id?: string;
+  status?: "ok" | "error" | "skipped" | "queued";
   text: string;
 }
 export interface AgentTranscript {
@@ -117,31 +101,20 @@ export interface AgentTranscript {
   cursors: {chat: number; inbox: number; broadcast: number};
   conversation: TranscriptEntry[];
   last_run: TranscriptEntry[];
+  runs?: TranscriptRun[];
+  older_cursor?: string | null;
 }
-const isAgentTranscript = (value: unknown): value is AgentTranscript => {
+type TranscriptRun = {dispatch: number; entries: TranscriptEntry[]};
+export type AgentTranscriptPage = {agent: string; runs: TranscriptRun[]; older_cursor: string | null; conversation?: TranscriptEntry[]};
+
+export const isAgentTranscript = (value: unknown): value is AgentTranscript => {
   const transcript = value as AgentTranscript | null;
   return !!transcript && typeof transcript === "object" && typeof transcript.agent === "string" &&
     Array.isArray(transcript.conversation) && Array.isArray(transcript.last_run);
 };
-export interface AgentContext {
-  agent: string;
-  session: string | null;
-  system_prompt: string;
-  model: {provider_id?: string; model?: string; network?: boolean};
-  tools: string[];
-  cursors: {chat: number; inbox: number; broadcast: number};
-  role_messages: AgentMessage[];
-  preloaded: AgentMessage[];
-  messages: AgentMessage[];
-}
-const isAgentContext = (value: unknown): value is AgentContext => {
-  const context = value as AgentContext | null;
-  return !!context && typeof context === "object" && typeof context.agent === "string" &&
-    typeof context.system_prompt === "string" && Array.isArray(context.messages) &&
-    Array.isArray(context.tools);
-};
 
 /** Harness 层配置：system prompt 与模型供应商（凭据只给引用名）。 */
+export type ProviderApi = AgentModel["api"];
 export interface HarnessProfileView {
   provider?: string;
   context_window?: number;
@@ -151,6 +124,7 @@ export interface HarnessProfileView {
   model?: string;
   network?: boolean;
   base_url?: string;
+  api?: ProviderApi;
   credential_ref?: string;
   key_present?: boolean;
   /** 模型绑定的默认思考强度；成员会话配置未覆盖时使用。 */
@@ -161,7 +135,7 @@ export interface HarnessModelDraft {
   name: string; model: string; context_window: number; max_output: number; reasoning_effort: string;
 }
 export interface HarnessProfileDraft {
-  name: string; provider_id: string; base_url: string; network: boolean; key: string; models: HarnessModelDraft[];
+  name: string; provider_id: string; base_url: string; api: ProviderApi; network: boolean; key: string; models: HarnessModelDraft[];
 }
 export type ToolEntry = import("./contracts.generated").MemberTool;
 export interface HarnessConfig {
@@ -195,33 +169,6 @@ export function harnessApi() {
 }
 
 
-export interface MemberRole { agent_ref?: AgentRef | null; workspace_prompt: string | null; workspace_prompt_available: boolean }
-/** 会话层不再绑定版本：只允许清除旧的 workspace prompt 指定。 */
-export type MemberRolePatch = { workspace_prompt?: null };
-/** `GET …/config` 的逐成员文件记录；字段全部可选，缺字段按降级处理。 */
-export interface ConversationConfigFile {
-  agent: string;
-  filename?: string | null;
-  available?: boolean;
-  chars?: number;
-  reason?: string | null;
-  message?: string | null;
-}
-/** 旧 Node 服务没有该端点；新契约的只读会话配置投影。 */
-export interface ConversationConfig {
-  session?: string;
-  source?: string;
-  personal_prompt_text?: Record<string, string>;
-  agents?: string[];
-  roster?: string[];
-  consistent?: boolean;
-  workspace_prompt?: Record<string, string> | null;
-  workspace_prompt_text?: Record<string, string> | null;
-  workspace_prompt_errors?: Record<string, {error?: string; message?: string} | string> | null;
-  files?: ConversationConfigFile[];
-  /** 会话绑定的工作区绝对路径；旧服务不返回该字段。 */
-  workspace?: string | null;
-}
 export interface MemberTools {
   skills?: string[];
   available_skills?: string[];
@@ -245,6 +192,7 @@ export interface MemberTools {
 }
 
 export interface ConversationCatalog {
+  available_modes: PermissionModeOption[];
   sessions: Conversation[];
   presets: AgentPreset[];
   /** 后端若在列表接口里给出默认工作区（工程根），新建会话弹窗用它预填；缺省即留空。 */
@@ -259,30 +207,37 @@ export interface ConversationCreateResult {
   workspaceApplied: boolean;
 }
 
-export interface TaskGoal {
+export interface Goal {
+  non_blocking?: boolean;
   id: string;
-  task_id: string;
+  objective: string;
   agents: string[];
   status: "running" | "paused" | "blocked" | "completed" | "cancelled" | "limit";
   round: number;
-  max_rounds: number;
+  max_rounds: number | null;
+  member_status?: Record<string, "pending" | "running" | "waiting" | "reported" | "done" | "exhausted" | "blocked">;
   reason?: string | null;
 }
 
-export const goalLabels: Record<TaskGoal["status"], string> = {
+export function goalRoundLabel(goal: Goal) {
+  return goal.max_rounds === null ? `第 ${goal.round} 轮` : `${goal.round}/${goal.max_rounds} 轮`;
+}
+
+export const goalLabels: Record<Goal["status"], string> = {
   running: "执行中", paused: "暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消", limit: "达到轮次上限",
 };
 
 export interface HarnessState {
-  goals?: TaskGoal[];
+  questions_disabled?: boolean;
+  questions?: Array<{id: string; agent: string; goal: string; background: string; question: string;
+    options: string[]; answer?: string; automatic?: boolean; created_at: number}>;
+  goals?: Goal[];
   permission?: {valid: boolean; mode: string};
   concurrency?: number;
   /** 每成员上下文占用估算（tokens/window/percent）；旧服务没有该字段。 */
-  context_usage?: Record<string, {tokens: number; window: number; percent: number}>;
+  context_usage?: Record<string, {tokens: number | null; window: number; percent: number | null}>;
   can_run: boolean;
   participants: string[];
-  tasks: Task[];
-  events: LedgerEvent[];
   messages: DirectMessage[];
   stream: StreamEntry[];
   agents: AgentState[];
@@ -291,7 +246,6 @@ export interface HarnessState {
   queued: Array<[string, unknown]>;
   /** 会话级运行状态与待核对派发（旧服务可能不返回）。 */
   run_status?: "ready" | "offline" | "missing_credential" | "invalid_config";
-  reviews?: unknown[];
   dispatch_needs_check?: unknown[];
 }
 
@@ -315,7 +269,7 @@ export interface SearchResult {
 
 export interface ChatResult {
   kind?: string;
-  goals?: TaskGoal[];
+  goals?: Goal[];
   deferred: boolean;
 }
 
@@ -331,11 +285,10 @@ function chatReceipt(value: unknown, text: string): value is ChatResult {
   if (!command) return !("kind" in value) && "message" in value && hasReceiptId(value.message);
   if (!("kind" in value) || value.kind !== command) return false;
   if (command === "goal") return "goals" in value && Array.isArray(value.goals) && value.goals.every(goal =>
-    hasReceiptId(goal) && typeof goal.task_id === "string" && stringList(goal.agents) &&
-    Object.hasOwn(goalLabels, goal.status) && Number.isInteger(goal.round) && Number.isInteger(goal.max_rounds));
-  return command !== "new_task" || (
-    "task" in value && hasReceiptId(value.task) && "message" in value && hasReceiptId(value.message)
-  );
+    hasReceiptId(goal) && typeof goal.objective === "string" && stringList(goal.agents) &&
+    Object.hasOwn(goalLabels, goal.status) && Number.isInteger(goal.round) &&
+    (goal.max_rounds === null || Number.isInteger(goal.max_rounds)));
+  return true;
 }
 
 class HarnessRequestError extends Error {
@@ -435,38 +388,6 @@ function isAgentVersion(value: unknown): value is AgentVersion {
   return true;
 }
 
-function isConversationConfigFile(value: unknown): value is ConversationConfigFile {
-  if (value === null || typeof value !== "object") return false;
-  const file = value as Record<string, unknown>;
-  return typeof file.agent === "string" && file.agent.length > 0 &&
-    (!("filename" in file) || file.filename === null || file.filename === undefined || typeof file.filename === "string") &&
-    (!("available" in file) || typeof file.available === "boolean") &&
-    (!("chars" in file) || typeof file.chars === "number") &&
-    (!("reason" in file) || file.reason === null || file.reason === undefined || typeof file.reason === "string") &&
-    (!("message" in file) || file.message === null || file.message === undefined || typeof file.message === "string");
-}
-
-function isTextRecord(value: unknown): value is Record<string, string> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) &&
-    Object.values(value as Record<string, unknown>).every((entry) => typeof entry === "string");
-}
-
-function isConversationConfig(value: unknown): value is ConversationConfig {
-  if (value === null || typeof value !== "object") return false;
-  const config = value as Record<string, unknown>;
-  // `files` 是新端点的必备块；其余块缺了就降级，不整块判无效。
-  if (!("files" in config) || !Array.isArray(config.files) || !config.files.every(isConversationConfigFile)) return false;
-  if ("workspace_prompt_text" in config && config.workspace_prompt_text !== null &&
-      config.workspace_prompt_text !== undefined && !isTextRecord(config.workspace_prompt_text)) return false;
-  if ("workspace_prompt" in config && config.workspace_prompt !== null &&
-      config.workspace_prompt !== undefined && !isTextRecord(config.workspace_prompt)) return false;
-  if ("agents" in config && config.agents !== undefined && !stringList(config.agents)) return false;
-  if ("roster" in config && config.roster !== undefined && !stringList(config.roster)) return false;
-  if ("workspace" in config && config.workspace !== null && config.workspace !== undefined &&
-      typeof config.workspace !== "string") return false;
-  return true;
-}
-
 function isPermissionModeOption(value: unknown): value is PermissionModeOption {
   if (value === null || typeof value !== "object") return false;
   const option = value as Record<string, unknown>;
@@ -481,15 +402,13 @@ function isSessionPermission(value: unknown): value is SessionPermission {
   const record = value as Record<string, unknown>;
   if (typeof record.mode !== "string" || record.mode.length === 0) return false;
   if (!Array.isArray(record.available_modes)) return false;
-  // 旧契约是字符串数组，新契约是对象数组；两种都放行，未知形状降级为不可用。
-  if (!record.available_modes.every((item) => typeof item === "string" || isPermissionModeOption(item))) return false;
+  if (!record.available_modes.length || !record.available_modes.every(isPermissionModeOption)) return false;
   if ("approval_policy" in record && record.approval_policy !== undefined &&
       record.approval_policy !== null && typeof record.approval_policy !== "string") return false;
   return true;
 }
 
 const libraryPath = "v2/agent-library";
-/** 带模型字段的新形状；旧服务不认识该参数时回退旧接口。 */
 const canonicalLibraryPath = `${libraryPath}?schema=canonical`;
 const invalidLibrary = "Agent 版本库响应无效";
 const isAgentLibrary = (value: unknown): value is AgentLibrary =>
@@ -497,20 +416,9 @@ const isAgentLibrary = (value: unknown): value is AgentLibrary =>
   Array.isArray(value.versions) && value.versions.every(isAgentVersion) &&
   "profiles" in value && stringList(value.profiles);
 
-async function listAgentLibrary(signal: AbortSignal) {
-  try {
-    return await request<AgentLibrary>(canonicalLibraryPath, {signal, cache: "no-store"},
-      isAgentLibrary, invalidLibrary, invalidLibrary);
-  } catch (reason) {
-    if (signal.aborted) throw reason;
-    // canonical 不可用（旧服务拒绝该参数 / 形状不符）→ 回退旧形状；缺 model 由展示层降级。
-    return request<AgentLibrary>(libraryPath, {signal, cache: "no-store"},
-      isAgentLibrary, invalidLibrary, invalidLibrary);
-  }
-}
-
 export const agentLibrary = {
-  list: (signal: AbortSignal) => listAgentLibrary(signal),
+  list: (signal: AbortSignal) => request<AgentLibrary>(canonicalLibraryPath, {signal, cache: "no-store"},
+    isAgentLibrary, invalidLibrary, invalidLibrary),
   create: (draft: AgentDraft) => request<AgentVersion>(libraryPath,
     {method: "POST", body: JSON.stringify(draft)}, isAgentVersion, invalidLibrary, invalidLibrary),
 };
@@ -532,51 +440,40 @@ export const conversations = {
 export function conversationApi(sessionId: string) {
   const prefix = `v2/conversations/${encodeURIComponent(sessionId)}`;
   const memberTools = (agent: string) => `${prefix}/agents/${encodeURIComponent(agent)}/settings`;
-  const role = (agent: string, init: RequestInit) => request<MemberRole>(
-    `${prefix}/agents/${encodeURIComponent(agent)}/role`, init,
-    // `agent_ref` 属于 harness 层；新契约可能不再返回该字段，缺省即按空处理。
-    (value) => !!value && typeof value === "object" &&
-      (!("agent_ref" in value) || value.agent_ref === null || value.agent_ref === undefined ||
-        isAgentRef(value.agent_ref)) && "workspace_prompt" in value &&
-      (value.workspace_prompt === null || typeof value.workspace_prompt === "string") &&
-      "workspace_prompt_available" in value && typeof value.workspace_prompt_available === "boolean",
-    "成员绑定响应无效", "成员绑定响应无效");
   const permission = (init: RequestInit) => request<SessionPermission>(`${prefix}/permission`, init,
     isSessionPermission, "会话权限回执不完整", "会话权限回执不是有效 JSON");
   return {
     state: (signal?: AbortSignal) => request<HarnessState>(`${prefix}/state`,
       signal ? {signal, cache: "no-store"} : {cache: "no-store"}),
     permission: (signal: AbortSignal) => permission({signal, cache: "no-store"}),
-    /** 新旧契约共用的切档入口；旧服务只接受 read-only。 */
     setMode: (mode: string) => permission({method: "PATCH", body: JSON.stringify({mode})}),
-    /** 会话级并发上限；旧服务没有该字段，调用方需按缺失降级。 */
     setConcurrency: (concurrency: number) => permission({method: "PATCH", body: JSON.stringify({concurrency})}),
-    memberRole: (agent: string, signal: AbortSignal) => role(agent, {signal, cache: "no-store"}),
-    /** 只读会话配置投影；旧服务没有该端点（404），调用方必须按缺失降级。 */
-    config: (signal: AbortSignal) => request<ConversationConfig>(`${prefix}/config`,
-      {signal, cache: "no-store"}, isConversationConfig, "会话配置响应无效", "会话配置响应不是有效 JSON"),
     memberTools: (agent: string, signal: AbortSignal) => request<MemberTools>(
       memberTools(agent), {signal, cache: "no-store"},
       (value) => isMemberTools(value) && (value.writable !== true || isWritableMemberTools(value)),
       "成员工具响应无效", "成员工具响应无效"),
-    updateMemberSkills: (agent: string, skills: string[] | null, revision: number | undefined, signal: AbortSignal) =>
-      request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify({skills, revision}), signal},
-        value => isWritableMemberTools(value) && stringList(value.skills), "成员技能保存回执无效", "成员技能保存回执无效"),
     updateMemberTools: (agent: string, tools: string[], signal: AbortSignal) => request<MemberTools>(
       memberTools(agent), {method: "PATCH", body: JSON.stringify({tools}), signal},
       isWritableMemberTools, "成员工具保存回执无效", "成员工具保存回执无效"),
+    updateMemberSkills: (agent: string, skills: string[] | null, revision: number | undefined, signal: AbortSignal) =>
+      request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify({skills, revision}), signal},
+        value => isWritableMemberTools(value) && stringList(value.skills), "成员技能保存回执无效", "成员技能保存回执无效"),
     updateMemberWorkspace: (agent: string, patch: {personal_prompt?: string | null; reasoning_effort?: string | null; revision?: number}) =>
       request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify(patch)}),
-    updateMemberRole: (agent: string, patch: MemberRolePatch) =>
-      role(agent, {method: "PATCH", body: JSON.stringify(patch)}),
     /** 该成员在当前会话下的聊天记录（它视角的共享流 + 最近一轮过程）。 */
     transcript: (agent: string, signal: AbortSignal) => request<AgentTranscript>(
       `${prefix}/agents/${encodeURIComponent(agent)}/transcript`, {signal, cache: "no-store"},
       isAgentTranscript, "聊天记录响应无效", "聊天记录响应不是有效 JSON"),
-    /** 该成员在当前会话下的真实上下文（只读预览，不触发模型）。 */
-    context: (agent: string, signal: AbortSignal) => request<AgentContext>(
-      `${prefix}/agents/${encodeURIComponent(agent)}/context`, {signal, cache: "no-store"},
-      isAgentContext, "上下文响应无效", "上下文响应不是有效 JSON"),
+    transcriptHistory: (agent: string, before: string, signal: AbortSignal) => request<AgentTranscriptPage>(
+      `${prefix}/agents/${encodeURIComponent(agent)}/transcript?before=${encodeURIComponent(before)}`, {signal, cache: "no-store"},
+      value => {
+        const page = value as AgentTranscriptPage | null;
+        return page?.agent === agent && Array.isArray(page.runs) &&
+          page.runs.every(run => Number.isSafeInteger(run?.dispatch) && Array.isArray(run?.entries)) &&
+          (page.older_cursor === null ||
+            (typeof page.older_cursor === "string" && /^[1-9]\d*\.[1-9]\d*$/.test(page.older_cursor) && page.older_cursor !== before));
+      }, "历史记录响应无效", "历史记录响应不是有效 JSON"),
+    transcriptStream: (agent: string) => new EventSource(`/api/${prefix}/agents/${encodeURIComponent(agent)}/transcript?stream=delta`),
     trace: (signal: AbortSignal) => request<ConversationTrace>(`${prefix}/trace?recent=1&limit=200`, {signal}),
     chat: (text: string, requestId?: string) =>
       request<ChatResult>(`${prefix}/chat`, {
@@ -597,11 +494,6 @@ export function conversationApi(sessionId: string) {
         method: "PATCH",
         body: JSON.stringify({blocked}),
       }),
-    run: (agent: string) =>
-      request<unknown>(`${prefix}/run`, {
-        method: "POST",
-        body: JSON.stringify({agent}),
-      }),
     view: (query: string, include_session: string[]) =>
       request<SearchResult>(`${prefix}/view`, {
         method: "POST",
@@ -610,45 +502,26 @@ export function conversationApi(sessionId: string) {
   };
 }
 
-/** 新契约的单档条目（`available_modes` 的对象形状）；字段缺失按降级处理。 */
-export interface PermissionModeOption {
+interface PermissionModeOption {
   mode: string;
   available?: boolean;
   reason?: string;
   tools?: string[];
 }
 
-export interface DeniedTool {
-  tool: string;
-  code?: string;
-  reason?: string;
-}
-
-/**
- * 会话权限回执的两种契约：
- * - 旧（现役 Node）：`{mode: "legacy" | "read-only", available_modes: string[]}`
- * - 新（Rust 候选）：`{mode, default_mode, available_modes: PermissionModeOption[],
- *   granted_tools, denied_tools, approval_policy, exec}`
- */
 export interface SessionPermission {
   mode: string;
   valid?: boolean;
-  /** 会话级并发上限；旧服务没有该字段。 */
   concurrency?: number;
   concurrency_range?: [number, number];
-  available_modes: string[] | PermissionModeOption[];
+  available_modes: PermissionModeOption[];
   default_mode?: string;
-  granted_tools?: string[];
-  denied_tools?: DeniedTool[];
   approval_policy?: string;
-  exec?: string;
+  bash?: "disabled" | "sandbox_required" | "local";
 }
 
 export const COMMAND_LABELS: Record<string, string> = {
   goal: "目标指令已处理",
-  new_task: "任务已建立",
-  satisfy_task: "任务已结项",
-  event: "事项已建立",
   add_agent: "Agent 已加入",
   remove_agent: "Agent 已移出",
   list_agent: "成员列表已写入对话",
@@ -721,7 +594,6 @@ export function streamLabel({kind, source}: Pick<StreamEntry, "kind" | "source">
   if (kind === "system") return "系统";
   if (kind === "direct_exchange") return "点对点";
   if (kind === "team_broadcast") return `${source ?? "Agent"} · 群聊发言`;
-  if (kind === "handoff") return `${source ?? "Agent"} → ${HUMAN_LABEL}`;
   if (source === "user") return "工作流";
   return source ?? "Harness";
 }
@@ -729,9 +601,6 @@ export function streamLabel({kind, source}: Pick<StreamEntry, "kind" | "source">
 export function streamSummary({kind, source, summary}: Pick<StreamEntry, "kind" | "source" | "summary">) {
   if (source !== "user") return summary;
   if (kind === "user") return summary === "user 在群聊发言" ? "群聊发言" : summary;
-  if (kind.startsWith("task_") || kind.startsWith("event_")) {
-    return summary.replace(/^user /, "");
-  }
   if (kind === "agent_added" || kind === "agent_removed") {
     return summary.replace(/^用户把 /, "");
   }

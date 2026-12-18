@@ -1,4 +1,4 @@
-#[path = "../../sqlite-grant-transaction/src/sqlite.rs"]
+#[path = "../../sqlite-new-task/src/sqlite.rs"]
 mod sqlite;
 mod claim;
 

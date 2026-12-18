@@ -74,20 +74,15 @@ fn pin_workspace(path: &Path) -> Result<String, Failure> {
 
 pub fn tool_catalog() -> Value {
     let entries = [
-        ("broadcast_to_team", "向团队广播消息，或向用户汇报进展。"),
-        ("send_message_to_team_member", "向指定团队成员发送消息。"),
-        ("reply_message", "回复发给自己的点对点消息，正文不进入群聊。"),
-        ("handoff", "把控制权交还用户并说明原因，不用于普通进度汇报。"),
-        ("stop_working", "结束本轮工作并说明原因。"),
-        ("team_task", "读取或更新任务，只有用户可创建和结项。"),
-        ("team_event", "创建、读取或更新事项与计划。"),
-        ("satisfy_item", "申请事项结项，指定另一名 Agent 核查。"),
-        ("review_item", "审查事项并给出结论。"),
-        ("view", "检索团队记录与会话信息。"),
+        ("broadcast", "向用户发言（不唤醒队友）或通知团队（唤醒队友）。"),
+        ("send_message", "私信或回复成员。"),
+        ("stop_working", "结束当前运行或交还控制权。"),
+        ("trace", "检索团队记录及成员执行历史。"),
+        ("ask_for_confirmation", "向用户提交背景、问题及备选方案，等待裁决。"),
         ("read", "读取允许访问的文件。"),
         ("write", "创建或覆盖文件。"),
         ("edit", "精确修改文件内容。"),
-        ("exec", "执行命令；受平台与调用时策略约束。"),
+        ("bash", "运行 Bash 命令；只读禁止，工作区档要求沙箱，全权档使用本地执行。"),
     ];
     let required = |name: &str| policy::REQUIRED_TOOLS.contains(&name);
     json!(entries.iter().map(|(name, description)| json!({
@@ -102,9 +97,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 
 /// 成员工具投影：不调用 Node。默认工具来自 Agent 版本（未指定时全部可选），
 /// 会话成员设置只收窄可选工具；会话权限不删减清单，执行时再拒绝。
-/// `_node` 保留参数只为兼容调用点，投影本身不再需要 Node。
-pub fn project_member_tools(_node: &Path, config: &Path, scope: Value, _workspace_read: bool)
-    -> Result<Value, Failure> {
+pub fn project_member_tools(config: &Path, scope: Value) -> Result<Value, Failure> {
     let document: Value = serde_json::from_slice(&fs::read(config).map_err(storage)?).map_err(storage)?;
     let actor = scope["actor"].as_str().ok_or_else(|| storage("member tool projection missing actor"))?;
     let Some(version) = scope.get("agentVersion").filter(|value| !value.is_null()) else {
@@ -148,9 +141,9 @@ pub fn project_member_tools(_node: &Path, config: &Path, scope: Value, _workspac
         "agent": actor,
         "revision": revision,
         "tools": tools,
-        "available_skills": available_skills,
         "skills": skills,
-        "skills_inherited": member_settings.is_none_or(|s| s.get("skills").is_none()),
+        "available_skills": available_skills,
+        "skills_inherited": scope["memberSettings"]["skills"].is_null(),
         "available_tools": defaults,
         "core_tools": policy::REQUIRED_TOOLS,
         "required_tools": policy::REQUIRED_TOOLS,
@@ -232,18 +225,18 @@ mod tests {
         fs::write(&path, json!({"providers":{"ds":{"network":true}},"profiles":{"deepseek":{"provider":"ds","tools":["read"]}}}).to_string()).unwrap();
         let scope = json!({"actor":"A","saved":true,"permissionMode":"read-only",
             "agentVersion":{"id":"A","version":1,"profile":"deepseek"},"roleProfile":"deepseek"});
-        let result = project_member_tools(Path::new(""), &path, scope.clone(), true).unwrap();
-        assert_eq!(result["tools"], json!(["read", "write", "edit", "exec"]));
-        assert_eq!(result["available_tools"], json!(["read", "write", "edit", "exec"]));
+        let result = project_member_tools(&path, scope.clone()).unwrap();
+        assert_eq!(result["tools"], json!(["read", "write", "edit", "bash"]));
+        assert_eq!(result["available_tools"], json!(["read", "write", "edit", "bash"]));
         assert_eq!(result["core_tools"], json!(policy::REQUIRED_TOOLS));
         assert_eq!(result["restricted_tools"], json!([]));
 
         let mut narrowed = scope.clone();
         narrowed["memberSettings"] = json!({"tools":["read"],"personal_prompt":"会话级提示词",
             "reasoning_effort":"medium","revision":2});
-        let result = project_member_tools(Path::new(""), &path, narrowed, true).unwrap();
+        let result = project_member_tools(&path, narrowed).unwrap();
         assert_eq!(result["tools"], json!(["read"]));
-        assert_eq!(result["available_tools"], json!(["read", "write", "edit", "exec"]));
+        assert_eq!(result["available_tools"], json!(["read", "write", "edit", "bash"]));
         assert_eq!(result["personal_prompt"], "会话级提示词");
         assert_eq!(result["personal_prompt_inherited"], false);
         assert_eq!(result["reasoning_effort"], "medium");
@@ -252,10 +245,10 @@ mod tests {
         assert_eq!(result["revision"], 2);
 
         let mut explicit = scope;
-        explicit["agentVersion"]["tools"] = json!(["read", "exec"]);
-        let result = project_member_tools(Path::new(""), &path, explicit, true).unwrap();
-        assert_eq!(result["tools"], json!(["read", "exec"]));
-        assert_eq!(result["available_tools"], json!(["read", "exec"]));
+        explicit["agentVersion"]["tools"] = json!(["read", "bash"]);
+        let result = project_member_tools(&path, explicit).unwrap();
+        assert_eq!(result["tools"], json!(["read", "bash"]));
+        assert_eq!(result["available_tools"], json!(["read", "bash"]));
         let _ = fs::remove_file(path);
     }
 }

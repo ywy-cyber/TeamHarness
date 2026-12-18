@@ -4,7 +4,7 @@
 >
 > 已定口径（老板确认）：这套体系**只有 Web 前端操控**，不需要用户配置 CLI；将来若要命令行，会建在**新 API** 上，不复活旧路由。因此旧入口**书面退役**：不逐条兼容、不复活。验收统一按 R0–R6 阶段门判，存量目标不逐条复核。
 >
-> 依据：`docs/rust-legacy-read-contract.md`（42 项对照 / 33 处不等价）、`docs/rust-baseline.md` §5、`docs/rust-cutover-gates.md`、`docs/rust-cli-cutover.md`；Node 行为按 `src/application/api.mjs`、`src/interfaces/http/server.mjs`、`src/interfaces/cli/main.mjs`、`src/interfaces/legacy-web/app.js` 静态核对；逐项状态见 `tmp/p1-retire/retirement-table.md`。
+> 依据：`docs/rust-legacy-read-contract.md`（42 项对照 / 33 处不等价）、`docs/rust-baseline.md` §5、`docs/rust-cutover-gates.md` 和 G125 历史入口盘点；逐项状态见 `tmp/p1-retire/retirement-table.md`。
 >
 > 边界：只新增文档，不改 `src/**`、`tests/**`、`configs/**`、正式库与黑板；不启停服务、不联网、不读凭据、不执行 git；**没有重跑差分**。本文所有"候选现状"都引自既有 G158 记录，不是本轮实测。
 

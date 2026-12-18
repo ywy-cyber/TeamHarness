@@ -22,6 +22,9 @@ pub fn apply(command: &mut Command, config: Option<&Path>) {
             command.env(name, value);
         }
     }
+    if std::env::var_os("TEAMHARNESS_FROZEN_RUNTIME").is_some() {
+        command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+    }
 }
 
 #[cfg(test)]

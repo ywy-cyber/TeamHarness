@@ -90,8 +90,8 @@ mod tests {
     }
 
     fn projection() -> Value {
-        json!({"availability":"configured","tools":["team_task"],"available_tools":["team_task"],
-            "defaults":{"tools":["team_task"]},"core_tools":["stop_working"],"unsupported_tools":[],"restricted_tools":[]})
+        json!({"availability":"configured","tools":["read","bash"],"available_tools":["read","bash"],
+            "defaults":{"tools":["read","bash"]},"core_tools":["stop_working"],"unsupported_tools":[],"restricted_tools":[]})
     }
 
     fn scope() -> Value {
@@ -103,17 +103,17 @@ mod tests {
         let (_fixture, db) = fixture();
         let mut scope = scope();
         let projection = projection();
-        let request = json!({"tools":[]});
+        let request = json!({"tools":["bash"]});
         let change = |scope: &Value| apply(&db, "fixture", "A", 12, AuthorizedPatch {generation:7, scope, projection:&projection, request:&request});
         assert_eq!(change(&scope), Ok(true));
-        assert_eq!(stored(&db, "agent-settings:A").unwrap(), json!({"tools":[],"revision":1}));
+        assert_eq!(stored(&db, "agent-settings:A").unwrap(), json!({"tools":["bash"],"revision":1}));
         assert_eq!(stored(&db, "session:a").unwrap()["status"], "interrupted");
         assert_eq!(stored(&db, "session:b").unwrap()["status"], "running");
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='A' AND status='discarded'", &[]), Ok(Some(2)));
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='B' AND status='claimed'", &[]), Ok(Some(1)));
         assert_eq!(db.integer(c"SELECT count(*) FROM ledger_agent_wait WHERE agent='A'", &[]), Ok(Some(0)));
         assert!(change(&scope).is_err());
-        scope["memberSettings"] = json!({"tools":[],"revision":1});
+        scope["memberSettings"] = json!({"tools":["bash"],"revision":1});
         db.run(c"INSERT INTO team_dispatch VALUES ('A','claimed')", &[]).unwrap();
         assert_eq!(change(&scope), Ok(false));
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='A' AND status='claimed'", &[]), Ok(Some(1)));
@@ -127,10 +127,10 @@ mod tests {
         let run = |generation, scope: &Value, request: &Value| apply(&db, "fixture", "A", 12,
             AuthorizedPatch {generation, scope, projection:&projection, request});
         assert!(run(6, &scope, &json!({"tools":[]})).is_err());
-        scope["memberSettings"] = json!({"tools":["team_task"]});
+        scope["memberSettings"] = json!({"tools":["read"]});
         assert!(run(7, &scope, &json!({"tools":[]})).is_err());
         scope["memberSettings"] = Value::Null;
-        assert!(run(7, &scope, &json!({"tools":["bash"]})).is_err());
+        assert!(run(7, &scope, &json!({"tools":["exec"]})).is_err());
         db.run(c"CREATE TRIGGER abort_revocation BEFORE UPDATE ON team_dispatch BEGIN SELECT raise(abort,'test failure'); END", &[]).unwrap();
         assert!(run(7, &scope, &json!({"tools":[]})).is_err());
         assert_eq!(stored(&db, "agent-settings:A").unwrap(), Value::Null);

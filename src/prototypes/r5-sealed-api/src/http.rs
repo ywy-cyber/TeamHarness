@@ -1,18 +1,116 @@
 use super::{api, open, storage};
 use serde_json::json;
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::Path,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 const BODY_MAX: usize = 100_000;
 const HEAD_MAX: u64 = 16_384;
 const MAX_PENDING: usize = 64;
+const MAX_TRANSCRIPT_STREAMS: usize = 8;
+const TRANSCRIPT_WRITE_BATCH: usize = 64 * 1024;
+const TRANSCRIPT_STALL: Duration = Duration::from_secs(5);
 pub type Wait = Box<dyn Fn() -> Option<super::Reply>>;
 type Pending = (TcpStream, Instant, Wait);
+struct TranscriptStream {
+    stream: TcpStream,
+    endpoint: String,
+    delta: bool,
+    previous: Rc<str>,
+    output: Option<Rc<[u8]>>,
+    offset: usize,
+    last_progress: Instant,
+}
+
+impl TranscriptStream {
+    fn connected(&self) -> bool {
+        match self.stream.peek(&mut [0]) {
+            Ok(bytes) => bytes != 0,
+            Err(error) => matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        }
+    }
+
+    fn queue(&mut self, output: Rc<[u8]>) {
+        self.output = Some(output);
+        self.offset = 0;
+        self.last_progress = Instant::now();
+    }
+
+    fn flush(&mut self) -> bool {
+        let Some(output) = self.output.as_ref() else { return true; };
+        let end = (self.offset + TRANSCRIPT_WRITE_BATCH).min(output.len());
+        match self.stream.write(&output[self.offset..end]) {
+            Ok(0) => false,
+            Ok(written) => {
+                self.offset += written;
+                self.last_progress = Instant::now();
+                if self.offset == output.len() {
+                    self.output = None;
+                    self.offset = 0;
+                }
+                true
+            }
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
+                self.last_progress.elapsed() < TRANSCRIPT_STALL,
+            Err(_) => false,
+        }
+    }
+}
+
+struct TranscriptProjection {
+    snapshot: Rc<str>,
+    frame: Option<Rc<[u8]>>,
+    delta: Option<(Rc<str>, Rc<[u8]>)>,
+}
+
+impl TranscriptProjection {
+    fn full_frame(&mut self) -> Rc<[u8]> {
+        self.frame.get_or_insert_with(|| format!("data: {}\n\n", self.snapshot).into_bytes().into()).clone()
+    }
+
+    fn next_frame(&mut self, previous: &Rc<str>, delta: bool) -> Rc<[u8]> {
+        if !delta { return self.full_frame(); }
+        if let Some((base, frame)) = &self.delta
+            && base == previous
+        {
+            return frame.clone();
+        }
+        let change = transcript_delta(previous, &self.snapshot);
+        let frame = if change.len() < self.snapshot.len() + "data: \n\n".len() {
+            change.into_bytes().into()
+        } else {
+            self.full_frame()
+        };
+        self.delta = Some((previous.clone(), frame.clone()));
+        frame
+    }
+}
+
+fn transcript_delta(previous: &str, current: &str) -> String {
+    let mut prefix = previous.bytes().zip(current.bytes()).take_while(|(left, right)| left == right).count();
+    while !previous.is_char_boundary(prefix) || !current.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = previous[prefix..].bytes().rev().zip(current[prefix..].bytes().rev())
+        .take_while(|(left, right)| left == right).count();
+    while !previous.is_char_boundary(previous.len() - suffix) || !current.is_char_boundary(current.len() - suffix) {
+        suffix -= 1;
+    }
+    let patch = json!({
+        "base": previous.encode_utf16().count(),
+        "prefix": previous[..prefix].encode_utf16().count(),
+        "suffix": previous[previous.len() - suffix..].encode_utf16().count(),
+        "text": &current[prefix..current.len() - suffix],
+    });
+    format!("event: patch\ndata: {patch}\n\n")
+}
+
 const API_HEADERS: &[(&str, &str)] = &[
     ("Cache-Control", "no-store"),
     ("X-Content-Type-Options", "nosniff"),
@@ -30,6 +128,7 @@ fn response(stream: &mut TcpStream, status: u16, kind: &str, headers: &[(&str, &
         404 => "Not Found",
         410 => "Gone",
         413 => "Content Too Large",
+        503 => "Service Unavailable",
         _ => "Bad Request",
     };
     write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())?;
@@ -186,6 +285,7 @@ fn api_response(stream: &mut TcpStream, reply: super::Reply) -> io::Result<()> {
 }
 
 fn handle(directory: &Path, web: &Path, host: &str, mut stream: TcpStream, pending: &mut Vec<Pending>,
+    transcripts: &mut Vec<TranscriptStream>,
     apply: &mut impl FnMut(&str, &str, serde_json::Value, &mut Option<Wait>) -> super::Reply) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -251,6 +351,26 @@ fn handle(directory: &Path, web: &Path, host: &str, mut stream: TcpStream, pendi
         }
         let mut wait = None;
         let reply = apply(method, endpoint, body, &mut wait);
+        let transcript_endpoint = endpoint.strip_suffix("?stream=delta").unwrap_or(endpoint);
+        if *method == "GET" && transcript_endpoint.ends_with("/transcript")
+            && headers.get("accept").is_some_and(|accept| accept == "text/event-stream")
+            && let Ok(value) = &reply
+        {
+            if transcripts.len() >= MAX_TRANSCRIPT_STREAMS {
+                transcripts.retain(TranscriptStream::connected);
+                if transcripts.len() >= MAX_TRANSCRIPT_STREAMS {
+                    return error(&mut stream, 503, "runtime_busy", "正在查看的 Agent 聊天流过多", API_HEADERS);
+                }
+            }
+            stream.set_nonblocking(true)?;
+            let snapshot = value.to_string();
+            let output = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\ndata: {snapshot}\n\n").into_bytes();
+            let mut transcript = TranscriptStream {stream, endpoint: transcript_endpoint.to_string(),
+                delta: *endpoint != transcript_endpoint, previous: snapshot.into(),
+                output: Some(output.into()), offset: 0, last_progress: Instant::now()};
+            if transcript.flush() { transcripts.push(transcript); }
+            return Ok(());
+        }
         if let (true, Some(wait)) = (reply.is_ok(), wait) {
             pending.push((stream, Instant::now() + Duration::from_secs(300), wait));
             return Ok(());
@@ -261,8 +381,12 @@ fn handle(directory: &Path, web: &Path, host: &str, mut stream: TcpStream, pendi
         if let Some((body, kind)) = asset(directory, web, endpoint) {
             return response(&mut stream, 200, kind, STATIC_HEADERS, &body);
         }
+        if request_path(endpoint) == "/" {
+            return response(&mut stream, 404, "text/plain; charset=utf-8", &[],
+                "前端入口不可用。请检查静态导出目录，或执行：pnpm --dir src/interfaces/web build".as_bytes());
+        }
     }
-    response(&mut stream, 404, "text/plain; charset=utf-8", &[], "前端尚未构建。请先执行：pnpm --dir src/interfaces/web build".as_bytes())
+    response(&mut stream, 404, "text/plain; charset=utf-8", &[], "页面或静态资源不存在。".as_bytes())
 }
 
 pub fn serve_sealed(directory: &Path) -> Result<(), (&'static str, String)> {
@@ -301,7 +425,38 @@ pub fn serve_bound(
     stdout.flush().map_err(storage)?;
     drop(stdout);
     let mut pending: Vec<Pending> = Vec::new();
+    let mut transcripts = Vec::new();
+    let mut transcript_tick = Instant::now();
+    let mut heartbeat = Instant::now();
     while !shutdown() {
+        let tick = Instant::now();
+        if tick >= transcript_tick {
+            let pulse = tick >= heartbeat;
+            let mut projections = HashMap::new();
+            transcripts.retain_mut(|transcript: &mut TranscriptStream| {
+                if !transcript.connected() { return false; }
+                if transcript.output.is_some() { return true; }
+                let projection = projections.entry(transcript.endpoint.clone()).or_insert_with(|| {
+                    apply("GET", &transcript.endpoint, json!({}), &mut None).ok()
+                        .map(|value| TranscriptProjection {snapshot: value.to_string().into(), frame: None, delta: None})
+                });
+                match projection {
+                    Some(current) => {
+                        if current.snapshot != transcript.previous {
+                            transcript.queue(current.next_frame(&transcript.previous, transcript.delta));
+                            transcript.previous = current.snapshot.clone();
+                        } else if pulse {
+                            transcript.queue(Rc::from(&b": keepalive\n\n"[..]));
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            });
+            transcript_tick = tick + Duration::from_millis(500);
+            if pulse { heartbeat = tick + Duration::from_secs(10); }
+        }
+        transcripts.retain_mut(TranscriptStream::flush);
         pending.retain_mut(|(stream, deadline, wait)| {
             let reply = wait().or_else(|| (Instant::now() >= *deadline).then(|| {
                 Err(("runtime_outcome_unknown", "等待手动运行结果超时".into()))
@@ -313,11 +468,11 @@ pub fn serve_bound(
                 true
             }
         });
-        listener.set_nonblocking(interruptible || !pending.is_empty()).map_err(storage)?;
+        listener.set_nonblocking(interruptible || !pending.is_empty() || !transcripts.is_empty()).map_err(storage)?;
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).map_err(storage)?;
-                let _ = handle(directory, web, &address.to_string(), stream, &mut pending, &mut apply);
+                let _ = handle(directory, web, &address.to_string(), stream, &mut pending, &mut transcripts, &mut apply);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock =>
                 std::thread::sleep(Duration::from_millis(10)),
@@ -334,6 +489,248 @@ mod tests {
     use serde_json::json;
     use std::cell::Cell;
     use std::thread;
+
+    #[test]
+    fn transcript_sends_changes_on_the_same_http_connection() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let listener = bind_loopback(0).expect("loopback listener");
+        let address = listener.local_addr().expect("local address");
+        let changed = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_changed = changed.clone();
+        let server_shutdown = shutdown.clone();
+        let service = thread::spawn(move || {
+            serve_bound(Path::new("/nonexistent"), Path::new("/nonexistent"), listener,
+                |_, _, _, _| Ok(json!({"updated":server_changed.load(Ordering::Relaxed)})),
+                || server_shutdown.load(Ordering::Relaxed), true)
+        });
+        let mut connection = TcpStream::connect(address).expect("connect to transcript");
+        connection.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+        write!(connection, "GET /api/v2/conversations/default/agents/A/transcript HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n")
+            .expect("request transcript stream");
+        let mut reader = BufReader::new(connection);
+        let mut line = String::new();
+        let mut content_type = false;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).expect("read stream header"), 0);
+            if line == "\r\n" { break; }
+            content_type |= line == "Content-Type: text/event-stream\r\n";
+        }
+        assert!(content_type);
+        for expected in [false, true] {
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).expect("read stream event"), 0);
+                if line.starts_with("data: ") { break; }
+            }
+            assert_eq!(line, format!("data: {{\"updated\":{expected}}}\n"));
+            changed.store(true, Ordering::Relaxed);
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        service.join().expect("join server").expect("stop server");
+    }
+
+    #[test]
+    fn transcript_subscribers_share_one_projection_per_endpoint_and_tick() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let listener = bind_loopback(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let updating = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_updating = updating.clone();
+        let server_shutdown = shutdown.clone();
+        let service = thread::spawn(move || {
+            let mut revision = 0;
+            serve_bound(Path::new("/nonexistent"), Path::new("/nonexistent"), listener,
+                |_, endpoint, _, _| {
+                    if server_updating.load(Ordering::Relaxed) { revision += 1; }
+                    let agent = endpoint.split('/').nth_back(1).unwrap();
+                    Ok(json!({"agent":agent,"revision":revision}))
+                },
+                || server_shutdown.load(Ordering::Relaxed), true)
+        });
+        let read_frame = |reader: &mut BufReader<TcpStream>| -> serde_json::Value {
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(data) = line.strip_prefix("data: ") {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+        };
+        let open = |agent: &str| {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(client, "GET /api/v2/conversations/default/agents/{agent}/transcript HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n").unwrap();
+            let mut reader = BufReader::new(client);
+            assert_eq!(read_frame(&mut reader), json!({"agent":agent,"revision":0}));
+            reader
+        };
+        let mut first = open("A");
+        let mut second = open("A");
+        let mut other = open("B");
+        updating.store(true, Ordering::Relaxed);
+        let frames = [read_frame(&mut first), read_frame(&mut second), read_frame(&mut other)];
+        shutdown.store(true, Ordering::Relaxed);
+        service.join().unwrap().unwrap();
+        assert_eq!(frames, [json!({"agent":"A","revision":1}),
+            json!({"agent":"A","revision":1}), json!({"agent":"B","revision":2})]);
+    }
+
+    #[test]
+    fn transcript_delta_reconstructs_unicode_and_reconnect_starts_with_full_snapshot() {
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+        let listener = bind_loopback(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stage = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_stage = stage.clone();
+        let server_shutdown = shutdown.clone();
+        let large = "前😀".repeat(1_000);
+        let texts = [
+            format!("{large}🙂\n结尾"),
+            format!("{large}🙃字\n结尾"),
+            "改写".repeat(2_000),
+        ].map(|text| json!({"text":text}).to_string());
+        let server_texts = texts.clone();
+        let service = thread::spawn(move || {
+            serve_bound(Path::new("/nonexistent"), Path::new("/nonexistent"), listener,
+                |_, _, _, _| Ok(serde_json::from_str(&server_texts[server_stage.load(Ordering::Relaxed)]).unwrap()),
+                || server_shutdown.load(Ordering::Relaxed), true)
+        });
+        let open = |query: &str| {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(client, "GET /api/v2/conversations/default/agents/A/transcript{query} HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n").unwrap();
+            BufReader::new(client)
+        };
+        let next = |reader: &mut BufReader<TcpStream>| {
+            let mut event = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(name) = line.strip_prefix("event: ") { event = name.trim_end().to_string(); }
+                if let Some(data) = line.strip_prefix("data: ") { return (event, data.trim_end().to_string()); }
+            }
+        };
+        let full = |index: usize| (String::new(), texts[index].clone());
+        let mut delta = open("?stream=delta");
+        let mut legacy = open("");
+        assert_eq!(next(&mut delta), full(0));
+        assert_eq!(next(&mut legacy), full(0));
+        stage.store(1, Ordering::Relaxed);
+        let (event, data) = next(&mut delta);
+        assert_eq!(event, "patch");
+        let patch: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let old: Vec<u16> = texts[0].encode_utf16().collect();
+        assert_eq!(patch["base"].as_u64().unwrap() as usize, old.len());
+        let prefix = patch["prefix"].as_u64().unwrap() as usize;
+        let suffix = patch["suffix"].as_u64().unwrap() as usize;
+        let merged = old[..prefix].iter().copied()
+            .chain(patch["text"].as_str().unwrap().encode_utf16())
+            .chain(old[old.len() - suffix..].iter().copied()).collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&merged).unwrap(), texts[1]);
+        assert!(data.len() < texts[1].len() / 20);
+        assert_eq!(next(&mut legacy), full(1));
+        assert_eq!(next(&mut open("?stream=delta")), full(1));
+        stage.store(2, Ordering::Relaxed);
+        assert_eq!(next(&mut delta), full(2));
+        shutdown.store(true, Ordering::Relaxed);
+        service.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_paused_reader_can_resume_a_transcript_larger_than_the_socket_buffer() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+
+        let listener = bind_loopback(0).expect("loopback listener");
+        let address = listener.local_addr().expect("local address").to_string();
+        let initial = Arc::new("样".repeat(3_000_000));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_initial = initial.clone();
+        let server_shutdown = shutdown.clone();
+        let (transcript_requested, requested) = mpsc::sync_channel(1);
+        let service = thread::spawn(move || {
+            let mut first = true;
+            serve_bound(Path::new("/nonexistent"), Path::new("/nonexistent"), listener,
+                |_, endpoint, _, _| {
+                    if endpoint.ends_with("/transcript") {
+                        if std::mem::take(&mut first) { transcript_requested.send(()).unwrap(); }
+                        Ok(json!({"text":server_initial.as_str()}))
+                    } else {
+                        Ok(json!({"ready":true}))
+                    }
+                },
+                || server_shutdown.load(Ordering::Relaxed), true)
+        });
+        let mut client = TcpStream::connect(&address).expect("transcript client");
+        client.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        write!(client, "GET /api/v2/conversations/default/agents/A/transcript HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n").unwrap();
+        requested.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut other = TcpStream::connect(&address).expect("ordinary API client");
+        other.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(other, "GET /api/v2/state HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        other.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert!(reply.ends_with(r#"{"ready":true}"#));
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if let Some(data) = line.strip_prefix("data: ") {
+                let value: serde_json::Value = serde_json::from_str(data).unwrap();
+                assert_eq!(value["text"].as_str(), Some(initial.as_str()));
+                break;
+            }
+        }
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "\n");
+        shutdown.store(true, Ordering::Relaxed);
+        service.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn closing_agent_views_releases_transcript_slots_without_waiting_for_heartbeat() {
+        let listener = bind_loopback(0).expect("loopback listener");
+        let address = listener.local_addr().expect("local address").to_string();
+        let mut transcripts = Vec::new();
+        let mut pending = Vec::new();
+        let mut apply = |_: &str, _: &str, _: serde_json::Value, _: &mut Option<Wait>| Ok(json!({}));
+        let mut open = |agent: &str| {
+            let mut connection = TcpStream::connect(&address).expect("connect to transcript");
+            connection.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+            write!(connection, "GET /api/v2/conversations/default/agents/{agent}/transcript HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n")
+                .expect("request transcript stream");
+            let (stream, _) = listener.accept().expect("accept transcript connection");
+            handle(Path::new("/nonexistent"), Path::new("/nonexistent"), &address, stream,
+                &mut pending, &mut transcripts, &mut apply).expect("handle transcript request");
+            let mut reader = BufReader::new(connection);
+            let mut status = String::new();
+            reader.read_line(&mut status).expect("read transcript status");
+            (status, reader)
+        };
+        let mut active = Vec::new();
+        for _ in 0..MAX_TRANSCRIPT_STREAMS {
+            let (status, reader) = open("A");
+            assert!(status.starts_with("HTTP/1.1 200 "));
+            active.push(reader);
+        }
+        assert!(open("B").0.starts_with("HTTP/1.1 503 "));
+        for _ in 0..12 {
+            active.pop().unwrap().get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+            let (status, reader) = open("B");
+            assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+            active.push(reader);
+        }
+    }
 
     struct Raw {
         status: u16,
@@ -392,7 +789,7 @@ mod tests {
         };
         let mut pending = Vec::new();
         handle(Path::new("/nonexistent"), Path::new("/nonexistent/web"), &address, stream,
-            &mut pending, &mut apply).expect("handle");
+            &mut pending, &mut Vec::new(), &mut apply).expect("handle");
         let bytes = client.join().expect("client thread");
         let split = bytes.windows(4).position(|window| window == b"\r\n\r\n").expect("header terminator");
         let head = std::str::from_utf8(&bytes[..split]).expect("utf-8 head");
@@ -560,6 +957,18 @@ mod tests {
             assert_eq!(raw.text(), "{\"error\":\"not_found\",\"message\":\"未实现的API方法或路径\"}", "{target}");
             assert_eq!(raw.calls, 1, "未知路径仍应进入业务分发：{target}");
             assert_eq!(raw.header("content-type"), Some("application/json; charset=utf-8"));
+        }
+    }
+
+    #[test]
+    fn only_a_missing_homepage_suggests_checking_the_web_export() {
+        let home = exchange("GET", "/?session=fixture", None);
+        assert_eq!(home.status, 404);
+        assert!(home.text().contains("请检查静态导出目录"));
+        for target in ["/health", "/not-a-page", "/_next/static/stale.js"] {
+            let missing = exchange("GET", target, None);
+            assert_eq!(missing.status, 404, "{target}");
+            assert_eq!(missing.text(), "页面或静态资源不存在。", "{target}");
         }
     }
 

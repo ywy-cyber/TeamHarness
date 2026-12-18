@@ -1,6 +1,6 @@
 use crate::Host;
 use serde_json::{Value, json};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn run(host: &Host<'_>, agent: &str, command: &str, instructions: Value) -> Result<Value, String> {
     let node = host.node.ok_or("network: 当前没有 Pi 执行器")?;
@@ -9,9 +9,8 @@ fn run(host: &Host<'_>, agent: &str, command: &str, instructions: Value) -> Resu
     let root = scope.identity["root"].as_str()
         .ok_or("provider_config: 缺少根目录身份")?;
     let instructions = serde_json::to_string(&instructions).map_err(|error| error.to_string())?;
-    let mut process = Command::new(node);
-    process.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("context-worker.mjs"))
-        .arg(host.fixture)
+    let mut process = crate::node_worker(node, "context-worker.mjs")?;
+    process.arg(host.fixture)
         .arg(root)
         .arg(&scope.config)
         .arg(host.session())

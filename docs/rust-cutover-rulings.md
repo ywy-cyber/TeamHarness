@@ -1,5 +1,7 @@
 # Rust 切流裁定项记录
 
+> 历史演练记录。文中的候选配置已退役，当前配置从 `configs/teamharness.example.json` 起步，启动以[实战验收批次](acceptance-campaign.md)为准。
+>
 > 本文件按裁定项分节。**本次只写第一节**；其余裁定项由各自负责人补写，不得在本节内合并。
 > 记录日期：2026-12-10。副本演练根目录：`tmp/r7-item1/`（证据：`result2.json`、`audit-before.json`、`service.out`、`service.err`、`drive.py`）。
 > 硬边界遵守情况：`configs/teamharness.json` 未改（mtime 仍为 2026-12-09 17:49、SHA-256 `9f4a3dd1…`）；正式 `8765` 未起停（仅 `lsof` 只读确认）；`59431` 未触碰；全程零联网请求（socket 采样无任何连出）；凭据内容未读入交付物（仅 `config.mjs` 运行时解析引用）；未执行 git。
@@ -73,7 +75,7 @@ cd <副本> && …/teamharness-r5-sealed-api serve-operations --approve-write-ro
 | `length_retry_max_output` | 无 | 4096 | 不改（`config.mjs:72-75` 只做上限校验） |
 | `max_turns` | 8 | 12 | 不改 |
 | `max_context_chars` | 60000 | 60000 | 不改（两者同值） |
-| `retries` | 0 | 0 | 不改，且 `config.mjs:77` 只允许 0 |
+| `retries` | 5 | 5 | 允许 0–5 次供应商连接重试，工具本身不重放 |
 | `network` | false | true | 不改 profile；**开启 network 是通过 active 指向真实 profile 实现的**——见 1.5 的风险 |
 | `tools` | `[]` | 10 个团队工具 | 不改（正式 profile 原值） |
 

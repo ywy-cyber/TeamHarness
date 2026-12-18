@@ -9,8 +9,9 @@ import test from 'node:test';
 import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
+import {rustBinaries} from './fixtures/rust-binaries.mjs';
 
-const binary = name => join(process.env.RUST_HOST_REVIEW_BIN_DIR, `teamharness-${name}`);
+const binary = rustBinaries(['r5-sealed-api', 'team-runtime-host', 'sqlite-manual-dispatch'], process.env.RUST_HOST_REVIEW_BIN_DIR);
 
 function launch(context, executable, args, env = process.env) {
   const processHandle = spawn(executable, args, {env, stdio: ['pipe', 'pipe', 'pipe']});
@@ -41,7 +42,8 @@ function launch(context, executable, args, env = process.env) {
   return {lines, waitFor, input: processHandle.stdin, closed};
 }
 
-test('G63 uses host claim identity and wakes after commit on the public-state database', {timeout: 20000}, async context => {
+for (const alreadyObserved of [false, true]) {
+test(`G63 review wakes after commit unless the worker already saw the verdict (${alreadyObserved})`, {timeout: 20000}, async context => {
   const temp = mkdtempSync(fileURLToPath(new URL('../tmp/g78-', import.meta.url)));
   const runtime = join(temp, 'fixture.r5-runtime');
   mkdirSync(runtime);
@@ -57,7 +59,10 @@ test('G63 uses host claim identity and wakes after commit on the public-state da
     }
     store.put('fixture:rust-r4-recovery-team', 'fixture');
     store.put('control:run-generation', 7);
-    for (const agent of ['A', 'B', 'C']) ledger.addAgent(agent);
+    for (const agent of ['A', 'B', 'C']) {
+      ledger.addAgent(agent);
+      store.put(`agent-library:${agent}:1`, {id: agent, version: 1, profile: 'fixture', prompt: 'fixture'});
+    }
     const task = ledger.createTask({title: 'fixture', goal: 'fixture', acceptance: 'fixture', owner: 'A',
       grantId: ledger.issueGrant({kind: 'new_task', message: 'fixture'}).id});
     const item = ledger.createEvent({title: 'review fixture', taskId: task.id, createdBy: 'A'});
@@ -96,7 +101,10 @@ test('G63 uses host claim identity and wakes after commit on the public-state da
   assert.equal(requested.result.result.review.requester, 'A');
   const reviewer = use((ledger, store) => {
     assert.equal(ledger.getReview('R-0001').verdict, 'pending');
-    return store.database.prepare("SELECT id FROM team_dispatch WHERE agent='B'").get().id;
+    const wake = store.database.prepare("SELECT id,context FROM team_dispatch WHERE agent='B'").get();
+    const reviewSeq = store.database.prepare("SELECT seq FROM stream WHERE kind='review_requested' AND ref_id='R-0001'").get().seq;
+    assert.deepEqual(JSON.parse(wake.context), {eventId: item.id, taskId: task.id, chatSeq: reviewSeq});
+    return wake.id;
   });
   const started = await host.waitFor(frame => frame.event === 'started' && frame.id === reviewer);
   assert(host.lines.indexOf(started) > host.lines.indexOf(requested));
@@ -107,14 +115,25 @@ test('G63 uses host claim identity and wakes after commit on the public-state da
   const approved = await call(reviewer, decision);
   assert.equal(approved.result.result.event.status, 'done');
   assert.equal(approved.result.result.review.reviewer, 'B');
-  use((ledger, store) => {
+  const decisionWake = use((ledger, store) => {
     assert.equal(ledger.agentWait('A'), undefined);
-    const wake = store.database.prepare("SELECT context,status FROM team_dispatch WHERE agent='A' ORDER BY id DESC").get();
+    const wake = store.database.prepare("SELECT id,context,status FROM team_dispatch WHERE agent='A' ORDER BY id DESC").get();
     assert.equal(wake.status, 'pending');
-    assert.deepEqual(JSON.parse(wake.context), {eventId: item.id, taskId: task.id});
+    const reviewSeq = store.database.prepare("SELECT seq FROM stream WHERE kind='review_result' AND ref_id='R-0001'").get().seq;
+    assert.deepEqual(JSON.parse(wake.context), {eventId: item.id, taskId: task.id, chatSeq: reviewSeq});
+    // Reproduce a recipient already in flight when the verdict is written. Its
+    // successful Pi receipt persists a chat cursor including the review row.
+    if (alreadyObserved) store.database.prepare("UPDATE ledger_agent_state SET chat_cursor=? WHERE team_id='fixture' AND agent='A'").run(reviewSeq);
+    return wake.id;
   });
   host.input.write('release ' + requester + '\n');
-  await host.waitFor(frame => frame.event === 'started' && frame.id > reviewer);
+  if (alreadyObserved) {
+    await host.waitFor(() => use((_, store) => store.database.prepare(
+      "SELECT status FROM team_dispatch WHERE id=?").get(decisionWake).status) === 'finished');
+    assert(!host.lines.some(frame => frame.event === 'started' && frame.id === decisionWake));
+  } else {
+    await host.waitFor(frame => frame.event === 'started' && frame.id === decisionWake);
+  }
   host.input.write('stop\n');
   await host.waitFor(frame => frame.event === 'stopped');
   host.input.end();
@@ -148,3 +167,4 @@ test('G63 uses host claim identity and wakes after commit on the public-state da
   });
   rmSync(temp, {recursive: true, force: true});
 });
+}

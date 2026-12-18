@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { conversationApi, type HarnessState, type SearchResult } from "@/lib/harness-api";
+import { conversationApi, type HarnessState } from "@/lib/harness-api";
 
 const REFRESH_TIMEOUT_MS = 8000;
 
@@ -60,10 +60,11 @@ export function useHarness(sessionId: string) {
     }
   }, [api]);
 
+  const busy = Boolean(state?.running.length || state?.queued.length);
   useEffect(() => {
     // 放到定时器里触发，避免在 effect 体内同步调用 setState（react-hooks/set-state-in-effect）。
     const initial = setTimeout(() => void refresh(true), 0);
-    const timer = setInterval(() => void refresh(), 2500);
+    const timer = setInterval(() => void refresh(), busy ? 700 : 2500);
     return () => {
       clearTimeout(initial);
       clearInterval(timer);
@@ -72,7 +73,7 @@ export function useHarness(sessionId: string) {
       inflight.current = false;
       request?.abort();
     };
-  }, [refresh]);
+  }, [refresh, busy]);
 
   const send = useCallback(
     async (text: string, requestId?: string) => {
@@ -103,11 +104,5 @@ export function useHarness(sessionId: string) {
     return result;
   }, [api, refresh]);
 
-  const search = useCallback(
-    (query: string, include_session: string[]): Promise<SearchResult> =>
-      api.view(query, include_session),
-    [api],
-  );
-
-  return { state, connected, error, refresh, send, stop, setReception, compactAgent, search };
+  return { state, connected, error, refresh, send, stop, setReception, compactAgent };
 }

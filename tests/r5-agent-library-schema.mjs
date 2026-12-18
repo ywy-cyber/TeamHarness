@@ -21,12 +21,13 @@ const projectedEndpoint = `${endpoint}?schema=canonical`;
 const work = fs.mkdtempSync(path.join(root, 'tmp/p4-agent-library-'));
 const runtime = path.join(work, 'isolated.r5-runtime');
 const database = path.join(runtime, 'root.manual-dispatch-fixture.sqlite');
-const profileConfig = {
-  provider_id: 'fixture', base_url: 'https://example.invalid/v1', api: 'openai-chat-completions',
-  model: 'fixture-model', credential_ref: 'env:P4_TEST_KEY', system_prompt: 'fixture system',
-  workspace: work, network: false, tools: [],
+const config = {
+  active: 'fixture',
+  providers: {fixture: {provider_id: 'fixture', base_url: 'https://example.invalid/v1', api: 'openai-chat-completions',
+    credential_ref: 'env:P4_TEST_KEY', network: false}},
+  profiles: {fixture: {provider: 'fixture', model: 'fixture-model',
+    system_prompt: 'fixture system', workspace: work}},
 };
-const config = {active: 'fixture', agent_presets: {A: 'fixture'}, profiles: {fixture: profileConfig}};
 
 const model = {
   provider_id: 'fixture', base_url: 'https://example.invalid/v1', api: 'openai-chat-completions',
@@ -125,14 +126,9 @@ try {
     assert.deepEqual(versionsOf(raw.body, 'new-agent'), [firstCanonical]);
     console.log('① canonical write/read:', JSON.stringify(firstCanonical));
 
-    // ② 旧 {profile,prompt} 记录读回后投影成新形状；旧写入仍可用。
-    const legacyWrite = await request(address, 'POST',
-      {body: {id: 'old-write', profile: 'fixture', prompt: '旧写入口'}});
-    assert.equal(legacyWrite.status, 200);
-    assert.deepEqual(legacyWrite.body, {id: 'old-write', version: 1, profile: 'fixture', prompt: '旧写入口'});
-    assert.deepEqual(versionsOf((await request(address, 'GET')).body, 'old-write'), [legacyWrite.body]);
+    // ② 旧 {profile,prompt} 记录读回后投影成新形状。
     const projected = await request(address, 'GET', {pathname: projectedEndpoint});
-    assert.equal(projected.status, 200);
+    assert.equal(projected.status, 200, JSON.stringify(projected.body));
     const [legacy] = versionsOf(projected.body, 'legacy');
     assert.equal(legacy.personal_prompt, '历史个人提示词');
     assert.equal(legacy.profile, 'fixture');

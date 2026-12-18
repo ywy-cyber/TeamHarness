@@ -1,8 +1,7 @@
 # P7：写工具真正放开、三档拉开、审计流、workspace 提示词版本化与自我反省
 
-> 状态：**已在 Rust 候选中实现并通过离线自足验收**（`tests/p7-write-tools-and-self-review.mjs`）。
-> 现役 Node 应用目录、`configs/teamharness.json`、正式 `8765`、验收台 `59431` 全部未参与。
-> 本文只描述 Rust 候选；`docs/harness-permissions.md` 已同步同一口径（§1.1 解释器矩阵）。
+> 本文记录历史 P7 候选验收。旧 `exec` 白名单及其测试已退役，当前 Shell 权限见 [三档权限](harness-permissions.md)。P7 脚本仅保留写文件、审计和提示词版本等宿主回归。
+> 本文记录的旧候选验收未使用正式配置或端口。
 
 ## 0. 结论先行
 
@@ -13,10 +12,10 @@
 - **full-access 有操作员闸门**：默认关闭。只有宿主被显式启用（启动参数 `--enable-full-access`
   或环境变量 `TEAMHARNESS_ENABLE_FULL_ACCESS=1`）时才 `available:true`；否则 `available:false`、
   原因码 `operator_not_enabled`，且切档直接被拒、实际执行档回落到 `workspace-write`。
-- **审计流**：`write`/`edit`/`exec`/`update_workspace_prompt`/`self_review` 的每一次尝试（**含被拒绝**）
+- **审计流**：`write`/`edit`/`bash`/`self_review` 的每一次尝试（**含被拒绝**）
   都写一行 `audit_event`，字段 `{session, agent, mode, tool, target, bytes, decision, reason, ts}`；
   读入口 `GET /api/v2/conversations/:id/audit`（宿主 control op `audit_log` 的薄投影）。
-- **workspace 提示词可被模型自己改，且版本化**：工具 `update_workspace_prompt`；只能改本会话为
+- **workspace 提示词可被模型自己改，且版本化**：工具 `edit`；只能改本会话为
   **本 Agent** 声明的那个文件；每次改动追加一版（v1、v2…），可按版本读回、可回滚，
   回滚也是追加新版本（append-only，不删行）。
 - **自我反省**：工具 `self_review`，把结构化反省追加成 workspace 提示词文件的**新版本**，
@@ -29,8 +28,8 @@
 | 档位 | 写路径 | exec | 工具集 |
 |---|---|---|---|
 | `read-only` | 禁止（`write`/`edit`/两个提示词工具都不授予） | 禁止 | 只读工具 |
-| `workspace-write` | 仅工作区根内；绝对路径、`..`、符号链接、硬链接、越界全拒（`workspace_write.rs`） | 默认白名单 4 条：`/bin/pwd`、`/bin/echo`、`/usr/bin/true`、`/usr/bin/false` | 写工具 |
-| `full-access`（别名 `danger-full-access`） | 根外路径可写（`full_access.rs`：父目录必须存在、叶子 `O_NOFOLLOW`、多硬链接拒、单文件 ≤20000 字节） | 任意**绝对路径**命令，不再查白名单；**解释器放开**（`bash -c`、`env … bash -c` 可用）；`-c`/`--command` 在**非解释器**命令上仍 `exec_denied`；stdin 恒 `/dev/null`、不开 pty、5 秒超时、输出 ≤20KB | 写工具 |
+| `workspace-write` | 仅工作区根内；`write` 可逐段创建缺少的父目录，`edit` 仅修改已有文件。绝对路径、`..`、符号链接、多硬链接、越界全拒（`workspace_write.rs`） | 默认白名单 4 条：`/bin/pwd`、`/bin/echo`、`/usr/bin/true`、`/usr/bin/false` | 写工具 |
+| `full-access`（别名 `danger-full-access`） | 根外路径可写（`full_access.rs`：父目录必须存在、叶子 `O_NOFOLLOW`、多硬链接拒） | 任意**绝对路径**命令，不再查白名单；**解释器放开**（`bash -c`、`env … bash -c` 可用）；`-c`/`--command` 在**非解释器**命令上仍 `exec_denied`；stdin 恒 `/dev/null`、不开 pty、5 秒超时、输出 ≤20KB | 写工具 |
 
 - 落点对照：
   - 档位判定/准入/`available_modes`/exec 策略：`src/prototypes/permission-policy/src/lib.rs`（唯一实现）
@@ -40,6 +39,7 @@
 - `full-access` 的根外写只经 `full_access` 一个模块；宿主的其它写路径仍走工作区根 fd，不会因为
   档位放开而绕过路径校验。
 - `read` 工具仍只在工作区根内（本任务未放开读根外；如需放开是下一件事）。
+- 普通 `read`、`write`、`edit` 共用 **256 KiB 单文件 UTF-8 字节上限**；`edit` 的原文件和结果都受限。此限制与命令输出及提示词专用上限独立。只有 `workspace-write` 档的 `write` 创建缺少的父目录；不保证失败时回滚已创建的空目录。
 
 ### 1.1 操作员闸门
 
@@ -81,7 +81,7 @@
 - 大小上限沿用 `agents_md`：**10000 字符（UTF-16 计）**，超限 `output_limit`。
 - 版本表：`workspace_prompt_version(id, version, session, agent, filename, content, kind, reason, ts)`，
   唯一索引 `(session, agent, filename, version)`，**append-only**。
-- 工具 `update_workspace_prompt`（入参 `{content, reason}`）：整篇替换本 Agent 的那个文件，
+- 工具 `edit`（入参 `{path, old, replacement}`）：精确替换本 Agent 的那个文件，
   返回 `{applied, version, filename, kind:"update", chars, bytes, diff}`。
 - 按版本读回 / 回滚（宿主 control op，HTTP 是薄投影）：
 
@@ -112,7 +112,7 @@
 
 `self_review` 不是"有写权限就能写"：它必须先把反省落到一个**已声明的目标文件**。判定链
 （`src/prototypes/team-runtime-host/src/workspace_prompt.rs::filename`，`self_review` 与
-`update_workspace_prompt` 共用）：
+`edit` 共用）：
 
 1. 档位先决定工具是否被授予：`read-only` 不授予；`workspace-write` / `full-access`
    仍要求 profile 或成员设置显式列出 `self_review`（`chat_tools.rs::authorize_tool`）。
@@ -127,7 +127,6 @@
 结论：**workspace-write 下 `self_review` 确实必须先声明提示词文件**。旧实现把"没声明"也报成
 `tool_permission`，会让模型/前端把它误读成"档位不够、没法写"；现在拆成
 `prompt_target_missing`（还没声明目标），保留 `tool_permission` 表示"声明了但不允许"。
-前端 `session-admin.tsx` 的错误码标签已补 `prompt_target_missing`。
 
 ## 5. 语义 A：profile 是启用清单
 
@@ -137,7 +136,7 @@
 - `workspace-write`/`full-access` 档**仍需 profile（或成员设置）显式列出**它们，
   否则不会出现在 `granted_tools` 与模型可见工具表里。
 - 现役 `configs/teamharness.json` 的 profile 只授了团队工具，因此**这份配置下不发放新工具**；
-  要在某个 profile 上启用，需由操作员把 `update_workspace_prompt`、`self_review` 加进该 profile 的
+  要在某个 profile 上启用，需由操作员把 `edit`、`self_review` 加进该 profile 的
   `tools`（或成员设置）。这是语义 A 的正确表现，不是缺陷。
 
 ## 6. 模型可见工具表
@@ -145,7 +144,7 @@
 `team-runtime-host/chat-tools.mjs` 增加了两个工具定义（仍需 `grantedTools` 授过才出现）：
 
 ```text
-update_workspace_prompt {content, reason}
+edit {path, old, replacement}
 self_review            {observations[], prompt_rules[], reason}
 ```
 
@@ -266,7 +265,7 @@ full-access 放行）：
 
 ### 9.3 拒绝也落审计
 
-- 工具类拒绝（`write`/`edit`/`exec`/`update_workspace_prompt`/`self_review`）原本就在
+- 工具类拒绝（`write`/`edit`/`bash`/`self_review`）原本就在
   `chat_tools::audited` 里落 `denied` 行；本次未改。
 - **切档被拒**补审计：`control.rs` 的 `restrict_permission` 在 `permission::restrict` 返回
   `Err` 时写一条 `audit_event`，`tool="permission"`、`agent="user"`、`mode=当前生效档`、
@@ -317,7 +316,7 @@ full-access 放行）：
 修复口径（分工明确）：
 
 - **拒绝本身是可恢复的工具结果**：`chat-tools.mjs` 对 `self_review` /
-  `update_workspace_prompt` 的 `prompt_target_missing`、`tool_permission`、`path`、
+  `edit` 的 `prompt_target_missing`、`tool_permission`、`path`、
   `output_limit`、`arguments` 标记 `recoverable:true`；只有 `audit` 失败仍不可恢复。
 - **显式收尾优先于"未原地重试"**：`agent.mjs::runAgent` 先判定 `terminalTool`
   （`stop_working` 成功），再算 `toolFailed`；Agent 在拒绝后向用户说明并显式收尾时，
@@ -329,7 +328,7 @@ full-access 放行）：
 
 验收台重建后实测：A 的四条 `exec`（`ls -la`/`ls .`/`git log -1 --oneline`/`git --version`）
 全部 `denied`，reason 是 `arguments`（另有白名单外 `tool_permission`）；A 随后仍成功
-`broadcast_to_team`（speech）与 `handoff`，但派发再次进 `needs_check`。
+`send_message`（speech）与 `handoff`，但派发再次进 `needs_check`。
 
 根因不是 `exec` 不可恢复：`chat-tools.mjs` 早已把 `read/write/edit/exec` 的错误标
 `recoverable:true`。真正的断点在"recoverable 被当成必须原地重试"：
@@ -361,8 +360,8 @@ full-access 放行）：
 的失败"也当成"未知需人工"，从而卡死后续派发。现在分流为：
 
 - worker 在 stdout 发 `pi_outcome {status, reason}`；宿主记录 `PiReceipt::Failed`。
-- 该派发若已有**宿主可见副作用**（`write`/`edit`/`exec`/`update_workspace_prompt`/
-  `self_review`/`broadcast_to_team`/`handoff`/点对点/团队账务工具成功过一次），
+- 该派发若已有**宿主可见副作用**（`write`/`edit`/`bash`/
+  `self_review`/`send_message`/`handoff`/点对点/团队账务工具成功过一次），
   宿主把派发置 `finished`，Agent 状态置 `error`，并写一条 `stream(kind='system')`：
   `{"agent","error":<reason>,"status","dispatch_id","session"}`。
 - 只有**没有任何副作用**的失败（首次 provider 失败、未落任何工具/消息）仍进
@@ -370,7 +369,7 @@ full-access 放行）：
 - `pi-worker` 的 `reason` 从笼统 `pi_failed` 改为 kernel 错误码（`http_500`、`tool_error`、
   `output_limit`、`turn_limit`、`malformed_tool_arguments` 等），宿主只取冒号前代码，
   不落正文或凭据。
-- `broadcast_to_team` / `handoff` 的参数/正文校验失败也在副作用之前，同样标 `advisory`：
+- `send_message` / `handoff` 的参数/正文校验失败也在副作用之前，同样标 `advisory`：
   模型可以修正重试或直接说明收尾，不再因一次发言参数错误把整轮判失败。
 
 worker 是**按派发**起的（`start_worker(id)`），不是按宿主复用；同一 conversation 宿主

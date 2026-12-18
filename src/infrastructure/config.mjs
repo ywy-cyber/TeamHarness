@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 export class HarnessError extends Error {
-  constructor(code, message) {
-    super(message);
+  constructor(code, message, options) {
+    super(message, options);
     this.code = code;
   }
 }
@@ -12,6 +12,12 @@ export class HarnessError extends Error {
 export function ensure(condition, code, message) {
   if (!condition) throw new HarnessError(code, message);
 }
+
+export const DEFAULT_PROVIDER_API = 'openai-responses';
+export const DEFAULT_CONTEXT_WINDOW = 1_048_576;
+export const DEFAULT_MAX_OUTPUT = 131_072;
+export const isProviderApi = api => api === DEFAULT_PROVIDER_API || api === 'openai-chat-completions';
+export const isPermissionMode = mode => ['read-only', 'workspace-write', 'full-access'].includes(mode);
 
 const fields = new Set(['provider_id', 'base_url', 'api', 'model', 'credential_ref', 'system_prompt',
   'context_window', 'workspace', 'timeout_ms', 'max_output', 'length_retry_max_output', 'max_turns', 'max_context_chars',
@@ -23,7 +29,7 @@ const baizhiEndpoint = 'https://ai-api-gateway.app.baizhi.cloud/api/openai';
 const knownSecrets = new Set();
 
 /** 解析出的真实密钥登记进脱敏表，保证任何出口都能按值精确替换。 */
-export function registerSecret(value) {
+function registerSecret(value) {
   if (typeof value === 'string' && value.trim().length >= 8) knownSecrets.add(value.trim());
 }
 
@@ -64,51 +70,58 @@ export function config(input, project = {}, explicit = {}) {
   }
   for (const field of Object.keys(project)) ensure(projectFields.has(field), 'permission', `项目覆盖禁止修改 ${field}`);
   const result = {...input, ...project, ...explicit};
-  if (result.permission_mode !== undefined) ensure(['read-only', 'workspace-write', 'full-access'].includes(result.permission_mode),
+  // Legacy input is tolerated, but it must not affect execution or live config snapshots.
+  delete result.max_turns;
+  if (result.permission_mode !== undefined) ensure(isPermissionMode(result.permission_mode),
     'invalid_config', '未知会话权限档位，禁止执行');
   if (result.reasoning_effort !== undefined) ensure(['default', 'off', 'low', 'medium', 'high', 'max'].includes(result.reasoning_effort),
     'config', '思考程度必须是已声明档位');
   for (const field of ['provider_id', 'base_url', 'model', 'credential_ref', 'system_prompt', 'workspace']) {
     ensure(typeof result[field] === 'string' && result[field].length > 0, 'config', `缺少字符串 ${field}`);
   }
-  ensure(result.api === 'openai-chat-completions', 'protocol', '仅支持显式 openai-chat-completions');
+  if (result.api === undefined) result.api = DEFAULT_PROVIDER_API;
+  ensure(isProviderApi(result.api),
+    'protocol', '供应商协议须为 openai-responses 或 openai-chat-completions');
   let endpoint;
   try { endpoint = new URL(result.base_url); } catch { throw new HarnessError('config', '非法 base_url'); }
   ensure(endpoint.protocol === 'https:' && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash,
     'config', 'base_url 必须是无凭据/查询参数的 HTTPS URL');
   ensure(envReference.test(result.credential_ref) || isBaizhiCredential(result), 'credential',
     '凭据须引用 env:变量名，或使用百智云官方端点专用的 auth_tokens 引用');
-  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', 1024, 262144],
-    ['max_turns', 8, 100], ['max_context_chars', result.context_window ? Math.min(result.context_window * 6, 12000000) : 60000, 12000000]]) {
-    result[field] ??= fallback;
+  const compactionInput = result.compaction === undefined ? {} : result.compaction;
+  ensure(compactionInput && typeof compactionInput === 'object' && !Array.isArray(compactionInput) &&
+    Object.keys(compactionInput).every(key => ['enabled', 'contextWindow', 'reserveTokens', 'keepRecentTokens'].includes(key)),
+  'config', 'compaction 须为明确的压缩配置对象');
+  ensure(compactionInput.enabled === undefined || typeof compactionInput.enabled === 'boolean',
+    'config', 'compaction.enabled 须为布尔值');
+  if (result.context_window === undefined) {
+    result.context_window = compactionInput.contextWindow === undefined ? DEFAULT_CONTEXT_WINDOW : compactionInput.contextWindow;
+  }
+  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', DEFAULT_MAX_OUTPUT, 262144],
+    ['max_context_chars', Math.min(result.context_window * 6, 12000000), 12000000]]) {
+    if (result[field] === undefined) result[field] = fallback;
     ensure(Number.isInteger(result[field]) && result[field] > 0 && result[field] <= ceiling, 'config', `非法 ${field}`);
   }
-  if (result.context_window !== undefined) ensure(Number.isInteger(result.context_window) &&
+  ensure(Number.isInteger(result.context_window) &&
     result.context_window <= 2_000_000 && result.context_window > result.max_output,
     'config', 'context_window 必须大于 max_output 且不超过 2000000');
+  ensure(compactionInput.contextWindow === undefined || compactionInput.contextWindow === result.context_window,
+    'config', 'compaction.contextWindow 必须与模型上下文窗口一致');
   if (result.length_retry_max_output !== undefined) {
     ensure(Number.isInteger(result.length_retry_max_output) && result.length_retry_max_output > 0 &&
       result.length_retry_max_output <= 262144, 'config', '非法 length_retry_max_output');
   }
-  if (result.compaction !== undefined) {
-    const value = result.compaction;
-    ensure(value && typeof value === 'object' && !Array.isArray(value) &&
-      Object.keys(value).every(key => ['enabled', 'contextWindow', 'reserveTokens', 'keepRecentTokens'].includes(key)),
-    'config', 'compaction 须为明确的压缩配置对象');
-    const compaction = {enabled: true, reserveTokens: 16384, keepRecentTokens: 20000, ...value};
-    ensure(typeof compaction.enabled === 'boolean', 'config', 'compaction.enabled 须为布尔值');
-    for (const field of ['contextWindow', 'reserveTokens', 'keepRecentTokens']) {
-      ensure(Number.isInteger(compaction[field]) && compaction[field] > 0 && compaction[field] <= 2000000,
-        'config', `非法 compaction.${field}`);
-    }
-    ensure(compaction.reserveTokens + compaction.keepRecentTokens < compaction.contextWindow,
-      'config', '压缩保留量与预留量之和必须小于上下文窗口');
-    ensure(!compaction.enabled || compaction.reserveTokens >= result.max_output,
-      'config', '自动压缩预留 token 不能小于 max_output');
-    result.compaction = compaction;
-  }
-  result.retries ??= 0;
-  ensure(result.retries === 0, 'config', '第一版不自动重试');
+  const {context_window: contextWindow, max_output: output} = result;
+  const reserveTokens = compactionInput.reserveTokens === undefined
+    ? output + Math.min(16384, Math.floor((contextWindow - output) / 4)) : compactionInput.reserveTokens;
+  const keepRecentTokens = compactionInput.keepRecentTokens === undefined
+    ? Math.min(20000, contextWindow - reserveTokens - 1) : compactionInput.keepRecentTokens;
+  ensure(Number.isInteger(reserveTokens) && reserveTokens >= output && Number.isInteger(keepRecentTokens) &&
+    keepRecentTokens > 0 && reserveTokens + keepRecentTokens < contextWindow,
+  'config', '自动压缩预留量须不少于输出上限，且与近期保留量之和小于上下文窗口');
+  result.compaction = {enabled: true, contextWindow, reserveTokens, keepRecentTokens};
+  result.retries ??= 5;
+  ensure(Number.isInteger(result.retries) && result.retries >= 0 && result.retries <= 5, 'config', 'retries 须为 0–5 的整数');
   result.network ??= false;
   ensure(typeof result.network === 'boolean', 'config', 'network 须为布尔值');
   result.tools ??= [];

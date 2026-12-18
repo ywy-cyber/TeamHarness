@@ -15,7 +15,7 @@ fn greeting(text: &str) -> bool {
         "good afternoon" | "good evening")
 }
 
-pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> Result<Value, String> {
+pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run: bool) -> Result<Value, String> {
     let body = body.trim();
     if body.is_empty() || body.starts_with('/') || body.encode_utf16().count() > 20_000 {
         return Err("expected nonempty ordinary chat up to 20000 UTF-16 units".into());
@@ -44,13 +44,9 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> 
             (SELECT agent FROM ledger_roster WHERE team_id=? AND active=1 ORDER BY agent)", &[Text(team)])?;
         let agents: Vec<String> = serde_json::from_str(&targets).map_err(|error| error.to_string())?;
         if agents.is_empty() { return Err("empty roster".into()); }
-        let dispatch_agents: Vec<String> = serde_json::from_str(&db.text(
-            c"SELECT json_group_array(agent) FROM (SELECT agent FROM ledger_roster
-                WHERE team_id=? AND active=1 AND NOT EXISTS (SELECT 1 FROM records
-                    WHERE key='agent-reception:'||agent AND json_extract(value,'$.blocked')=1)
-                ORDER BY agent)", &[Text(team)])?).map_err(|error| error.to_string())?;
         let everyone = mentions.iter().any(|name| name == "all");
-        let interrupted: Vec<_> = agents.iter().filter(|agent| everyone || mentions.contains(&agent.to_lowercase())).collect();
+        let interrupted: Vec<_> = agents.iter()
+            .filter(|agent| run && (everyone || mentions.contains(&agent.to_lowercase()))).collect();
         let global_stop = interrupted.len() == agents.len();
         let generation = if global_stop {
             expected.checked_add(1).filter(|value| *value <= MAX_SAFE).ok_or("generation overflow")?
@@ -69,7 +65,7 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> 
         let message = json!({"seq":message_seq,"id":id,"team_id":team,"kind":"user","source":"user",
             "targets":agents,"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":body,
             "created_at":now,"external_id":null});
-        let payload = json!({"message":message,"task":null,"event":null}).to_string();
+        let payload = json!({"message":message,"deferred":!run,"interruptedAgents":interrupted}).to_string();
         let summary = "user 在群聊发言";
         let indexed = format!("user\n{id}\nuser\n{}\n{body}\n{summary}", agents.join(" "));
         db.run(c"INSERT INTO stream(team_id,kind,ref_id,source,summary,index_text,payload,at)
@@ -100,10 +96,12 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str) -> 
                     &[Text(team), Text(agent), Integer(now)])?;
             }
         }
-        let context = json!({"chatSeq":seq,"replyMode":mode}).to_string();
-        for agent in &dispatch_agents {
-            db.run(c"INSERT INTO team_dispatch(generation,agent,context,status) VALUES (?,?,?,'pending')",
-                &[Integer(generation), Text(agent), Text(&context)])?;
+        if run {
+            for agent in &agents {
+                let delivery = if interrupted.contains(&agent) { crate::delivery::Delivery::Interrupt }
+                    else { crate::delivery::Delivery::Preload };
+                crate::delivery::enqueue(db, generation, agent, delivery, json!({"chatSeq":seq,"replyMode":mode}))?;
+            }
         }
         Ok(json!({"event":"chat_accepted","generation":generation,"chatSeq":seq,
             "message":message,"interruptedAgents":interrupted}))

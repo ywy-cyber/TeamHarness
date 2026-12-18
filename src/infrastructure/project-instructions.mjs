@@ -6,7 +6,7 @@ import {config, ensure, HarnessError} from './config.mjs';
 const candidates = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD'];
 const maxChars = 10000;
 
-export function validateAgentsMarkdown(value) {
+function validateAgentsMarkdown(value) {
   ensure(typeof value === 'string' && value.length <= maxChars, 'instructions',
     'agents_md 须为不超过 10000 字符的字符串');
   return value;
@@ -46,22 +46,12 @@ async function findInstructions(workspace, filenames) {
   }
 }
 
-export async function workspaceAgentsMarkdown(workspace) {
-  return (await findInstructions(workspace, candidates))?.value ?? '';
-}
-
-export async function loadInstructions(settings, selector, {optional = false, agentsMarkdown} = {}) {
-  ensure(['PROJECT.md', 'MEMORY.md', 'pi-context'].includes(selector), 'instructions',
-    '只加载明确的项目说明、pi-context 或已确认经验文件');
-  const found = selector === 'pi-context' && agentsMarkdown !== undefined ?
+export async function loadProjectInstructions(settings, agentsMarkdown) {
+  const found = agentsMarkdown !== undefined ?
     {filename: 'AGENTS.md', value: validateAgentsMarkdown(agentsMarkdown)} :
-    await findInstructions(settings.workspace, selector === 'pi-context' ? candidates : [selector]);
-  if (found) {
-    const {filename, value} = found;
-    const text = selector === 'pi-context' ?
-      `\n\n工作区指令（${filename}，项目级约定，以宿主指令和运行权限为准）：\n${value}` : `\n${value}`;
-    return config({...settings, system_prompt: `${settings.system_prompt}${text}`});
-  }
-  if (optional) return settings;
-  throw new HarnessError('instructions', `工作区内未找到 ${selector} 说明`);
+    await findInstructions(settings.workspace, candidates);
+  if (!found) return settings;
+  const {filename, value} = found;
+  const text = `\n\n工作区指令（${filename}，项目级约定，以宿主指令和运行权限为准）：\n${value}`;
+  return config({...settings, system_prompt: `${settings.system_prompt}${text}`});
 }

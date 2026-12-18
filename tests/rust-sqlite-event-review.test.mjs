@@ -5,11 +5,12 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
-import {ledgerTools} from '../src/application/ledger-tools.mjs';
 import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
+import {rustBinaries} from './fixtures/rust-binaries.mjs';
 
-const executable = process.env.RUST_SQLITE_EVENT_REVIEW;
+const executable = process.env.RUST_SQLITE_EVENT_REVIEW
+  ?? rustBinaries(['sqlite-event-review'])('sqlite-event-review');
 const participants = ['A', 'B', 'C'];
 const marker = 'fixture:rust-event-review';
 const now = 10000;
@@ -55,18 +56,6 @@ function state(path) {
   });
 }
 
-async function nodeTool(ledger, store, input) {
-  const notifications = [];
-  const tool = ledgerTools(ledger, {actor: input.actor, participants,
-    commit: write => store.transaction(write), waitDeadline: () => input.deadline,
-    onMessage: (targets, context) => notifications.push({targets, context})})
-    .find(tool => tool.name === (input.op === 'request' ? 'satisfy_item' : 'review_item'));
-  const response = await tool.execute('fixture-call', input.args);
-  if (response.details.ok) return {result: JSON.parse(response.content[0].text), notify: notifications[0]};
-  const {code} = response.details;
-  return {error: {code, message: response.content[0].text.slice(code.length + 2)}};
-}
-
 function run(path, input, error) {
   const child = spawnSync(executable, [path], {input: JSON.stringify(input), encoding: 'utf8', timeout: 8000});
   assert.ifError(child.error);
@@ -80,27 +69,19 @@ function run(path, input, error) {
   return JSON.parse(child.stdout);
 }
 
-test('Rust applies the G59 plan and Node reopens the same ledger and FTS projections', async context => {
+test('Rust review transitions persist to the ledger and FTS without changing the task', context => {
   assert(executable);
   context.mock.method(Date, 'now', () => now);
   const rust = fixture(context, {mounted: true});
-  const node = fixture(context, {mounted: true});
   const steps = [request(rust.event.id), request(rust.event.id), decide('R-0001', true, 'C'),
     decide('R-0001', false), {...request(rust.event.id), args: {...request(rust.event.id).args, wait_for_review: false}},
     decide('R-0002', true), request(rust.event.id)];
+  const outcomes = ['pending', 'review_pending', 'permission', 'rejected', 'pending', 'passed', 'event'];
   for (const [index, step] of steps.entries()) {
     const before = state(rust.path);
     const actual = run(rust.path, step);
-    const store = new Store(node.path);
-    let expected;
-    try {
-      expected = await nodeTool(new Ledger(store), store, step);
-    } finally {
-      store.close();
-    }
-    assert.deepEqual(actual, expected, `step ${index + 1} outcome`);
+    assert.equal(actual.error?.code ?? actual.result?.review.verdict, outcomes[index], `step ${index + 1} outcome`);
     const after = state(rust.path);
-    assert.deepEqual(after, state(node.path), `step ${index + 1} Node reopen`);
     if (actual.error) assert.deepEqual(after, before);
     assert.deepEqual(after.ledger_task, before.ledger_task);
   }
@@ -173,14 +154,7 @@ test('a waiting Rust writer observes Node commits made while it awaits BEGIN IMM
   assert.equal(reopened.ledger_counter.find(row => row.name === 'R').value, 1);
   assert.equal(reopened.stream.filter(row => row.kind === 'review_requested').length, 1);
   assert.equal(run(path, decide('R-0001', false, 'C')).result.event.status, 'working');
-  const reopenedStore = new Store(path);
-  try {
-    const reopenedLedger = new Ledger(reopenedStore);
-    const requested = await nodeTool(reopenedLedger, reopenedStore, request(event.id));
-    assert.equal(requested.result.review.id, 'R-0002');
-    assert.equal((await nodeTool(reopenedLedger, reopenedStore, decide('R-0002', true))).result.event.status, 'done');
-  } finally {
-    reopenedStore.close();
-  }
+  assert.equal(run(path, request(event.id)).result.review.id, 'R-0002');
+  assert.equal(run(path, decide('R-0002', true)).result.event.status, 'done');
   assert.deepEqual(state(path).ledger_review.map(row => row.verdict), ['rejected', 'passed']);
 });

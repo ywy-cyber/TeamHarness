@@ -23,7 +23,7 @@
       "properties": {
         "provider_id": { "type": "string" },
         "base_url": { "type": "string" },
-        "api": { "enum": ["openai-chat-completions"] },
+        "api": { "enum": ["openai-responses", "openai-chat-completions"] },
         "credential_ref": { "type": "string" },
         "network": { "type": "boolean" },
         "name": { "type": "string" }

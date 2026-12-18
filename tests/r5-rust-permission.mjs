@@ -4,8 +4,7 @@
 // Rust 宿主 `restrict_permission` 的 control 响应与库内事实；不拿现役 Node 的权限实现当 oracle
 // （旧两态 `legacy` / `read-only` 已由 Rust `permission-policy` 取代）。
 //
-// 与 tests/p3-permission-tiers.mjs 的分工：P3 管三档 × 工具授予、available_modes 真枚举、
-// 切档废止 claim/在途 worker、read-only 零副作用与工作区越界；本文件管 PATCH 严格性
+// 本文件验证 PATCH 严格性
 // （含 `danger-full-access` 别名）、同档幂等、代次失配 `control_stop`、写失败整事务回滚、
 // 切档事务在库内的落地效果（派发废止 / 会话打断 / 等待清理）与存储值往返。
 //
@@ -35,7 +34,7 @@ const cargo = process.env.CARGO || path.join(os.homedir(), '.cargo/bin/cargo');
 const hostBinary = path.join(build, 'debug/teamharness-team-runtime-host');
 const workerBinary = path.join(build, 'debug/teamharness-sqlite-manual-dispatch');
 const modes = ['read-only', 'workspace-write', 'full-access'];
-const toolset = ['read', 'write', 'edit', 'exec', 'team_task', 'view', 'bash'];
+const toolset = ['read', 'write', 'edit', 'team_task', 'trace', 'bash'];
 const hosted = [];
 
 function sh(command, args, options = {}) {
@@ -63,6 +62,9 @@ function fixture(name = 'fixture') {
     store.put('control:run-generation', 7);
     store.put('fixture:rust-r4-tool-policy:A', {tools: toolset});
     store.put('fixture:rust-r4-tool-policy:B', {tools: toolset});
+    for (const agent of ['A', 'B']) {
+      store.put(`agent-library:${agent}:1`, {id: agent, version: 1, profile: 'local', personal_prompt: ''});
+    }
     new SqliteDispatch(store);
     new Ledger(store, {teamId: 'fixture', participants: ['A', 'B']});
     for (const [id, status] of [['default', 'running'], ['task-1', 'pause_requested'],
@@ -198,7 +200,7 @@ try {
   assert.equal(initial.mode_clamped, false);
   assert.equal(initial.default_mode, 'workspace-write');
   assert.equal(initial.approval_policy, 'not_implemented');
-  assert.equal(initial.exec, 'whitelist');
+  assert.equal(initial.bash, 'sandbox_required');
   assert.deepEqual(initial.available_modes.map(entry => entry.mode), modes);
   // 闸门开启（--enable-full-access）：三档全部可选，full-access 不再带 operator_not_enabled。
   assert.equal(initial.full_access.enabled, true);
@@ -213,7 +215,7 @@ try {
   }
   assert.equal(initial.available_modes[2].mode, 'full-access');
   assert.equal(initial.available_modes[2].code, 'available');
-  assert.deepEqual(initial.granted_tools, ['read', 'write', 'edit', 'exec', 'team_task', 'view']);
+  assert.deepEqual(initial.granted_tools, toolset);
   assert(!initial.available_modes.some(entry => entry.mode === 'legacy'));
 
   // ② PATCH 严格性：只认三档字面量且必须恰好一个 mode 字段；旧两态 legacy 已被取代。
@@ -235,8 +237,7 @@ try {
   assert.equal(alias.result.changed, true);
   assert.equal(alias.result.event, 'permission_restricted');
   assert.equal(alias.result.generation, 8);
-  // 闸门已开：别名落地后 exec 不再是白名单，宿主自报 full-access enabled。
-  assert.equal(alias.result.exec, 'unrestricted');
+  assert.equal(alias.result.bash, 'local');
   assert.equal(alias.result.full_access.enabled, true);
   assert.equal(alias.result.available_modes[2].available, true);
   assert.equal(snapshot(file).permission, '"full-access"');
@@ -296,9 +297,9 @@ try {
   assert.equal(cutover.result.mode, 'read-only');
   assert.equal(cutover.result.changed, true);
   assert.equal(cutover.result.generation, 9);
-  assert.deepEqual(cutover.result.granted_tools, ['read', 'team_task', 'view']);
+  assert.deepEqual(cutover.result.granted_tools, ['read', 'team_task', 'trace']);
   assert.deepEqual(cutover.result.denied_tools.filter(entry => entry.code === 'mode').map(entry => entry.tool),
-    ['write', 'edit', 'exec', 'update_workspace_prompt', 'self_review', 'bash']);
+    ['write', 'edit', 'bash', 'self_review']);
 
   const after = snapshot(file);
   assert.equal(after.permission, '"read-only"');
@@ -311,16 +312,17 @@ try {
   assert.equal(statuses['session:settled'].status, 'idle');
   assert.match(statuses['session:default'].error, /用户切换会话权限档位$/);
   assert.equal(statuses['session:settled'].error, 'prior');
-  // 只有 roster 内成员被归位；Z 不在 roster，状态与等待原样保留。
+  // Z 不在 roster；启动恢复可能已经归位其状态，切档不再改变它。
   assert.deepEqual(after.states, [{agent: 'A', state: 'idle'}, {agent: 'B', state: 'idle'},
-    {agent: 'Z', state: 'running'}]);
-  assert.deepEqual(after.waits, [{agent: 'Z', kind: 'review'}]);
+    before.states.find(row => row.agent === 'Z')]);
+  assert.deepEqual(after.waits, before.waits.filter(row => row.agent === 'Z'));
 
   // ⑧ 只读档下三档枚举仍在，只是当前档切到了 read-only。
   const readonly = await permissionState(session);
   assert.equal(readonly.mode, 'read-only');
   assert.equal(readonly.stored_mode, 'read-only');
   assert.equal(readonly.mode_clamped, false);
+  assert.equal(readonly.bash, 'disabled');
   assert.deepEqual(readonly.available_modes.map(entry => entry.mode), modes);
 
   // ⑨ 存储值往返：重开宿主仍读回 read-only，不因"键存在"推断。
@@ -330,12 +332,12 @@ try {
   await reopened.next(entry => entry.event === 'ready');
   const restored = await permissionState(reopened);
   assert.equal(restored.mode, 'read-only');
-  assert.deepEqual(restored.granted_tools, ['read', 'team_task', 'view']);
+  assert.deepEqual(restored.granted_tools, ['read', 'team_task', 'trace']);
   assert.equal(restored.available_modes[2].available, true);
   await reopened.close();
 
   // ⑩ 操作员闸门关闭（P7 口径）：full-access 不可用 + operator_not_enabled，切档（含别名）被拒且库内不动；
-  //    库内残留 full-access 时，实际执行档回落到 workspace-write（存储值不动，exec 回到白名单）。
+  //    库内残留 full-access 时，实际执行档回落到 workspace-write，存储值不动。
   const gatedFile = fixture('gated');
   const gated = host(gatedFile);
   await gated.next(entry => entry.event === 'ready');
@@ -354,7 +356,7 @@ try {
   assert.match(closedFull.reason, /--enable-full-access/);
   assert.equal(closedState.available_modes[0].available, true);
   assert.equal(closedState.available_modes[1].available, true);
-  assert.equal(closedState.exec, 'whitelist');
+  assert.equal(closedState.bash, 'sandbox_required');
 
   const gatedBefore = snapshot(gatedFile);
   for (const mode of ['full-access', 'danger-full-access']) {
@@ -387,17 +389,17 @@ try {
   const clamped = host(gatedFile);
   await clamped.next(entry => entry.event === 'ready');
   const clampedState = await permissionState(clamped);
-  // 存储值仍是 full-access，但实际执行档回落为 workspace-write：exec 回到白名单、档位不可选。
+  // 存储值仍是 full-access，但实际执行档回落为 workspace-write。
   assert.equal(clampedState.mode, 'workspace-write');
   // P7 加固⑤：库里存着 full-access、闸门关着，两个字段必须把"回落"讲清楚。
   assert.equal(clampedState.stored_mode, 'full-access');
   assert.equal(clampedState.mode_clamped, true);
-  assert.equal(clampedState.exec, 'whitelist');
+  assert.equal(clampedState.bash, 'sandbox_required');
   assert.equal(clampedState.full_access.enabled, false);
   assert.equal(clampedState.full_access.reason, 'operator_not_enabled');
   assert.equal(clampedState.available_modes[2].available, false);
   assert.equal(clampedState.available_modes[2].code, 'operator_not_enabled');
-  assert.deepEqual(clampedState.granted_tools, ['read', 'write', 'edit', 'exec', 'team_task', 'view']);
+  assert.deepEqual(clampedState.granted_tools, toolset);
   assert.equal(snapshot(gatedFile).permission, '"full-access"');
   await clamped.close();
 

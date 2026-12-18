@@ -15,13 +15,20 @@ export async function main(args) {
   const command = args[0] || 'help';
   if (command === 'help') {
     return {entry: 'node src/interfaces/cli/main.mjs', commands: ['config [--file FILE] [--profile NAME]',
-      'api --method GET|POST|PATCH|DELETE --path /api/tasks --body JSON [--input JSON_FILE] （仅 HARNESS_RUNTIME_MODE=rust-http）',
-      'maintenance remove-baizhi-browser-smoke --db MAIN_DB [--apply] （默认只读预览，应用前停服）',
+      'api --method GET|POST|PATCH|DELETE --path /api/v2/state [--body JSON 或 --input JSON_FILE] （仅 HARNESS_RUNTIME_MODE=rust-http）',
       'maintenance cutover-audit --db MAIN_DB （只读审计停机并 checkpoint 后的默认库及保存库）',
+      'maintenance discard-dispatch --db SESSION_DB --id ID [--apply PREVIEW_TOKEN] （默认只读预览，应用前停服）',
+      'acceptance prepare|status|snapshot CAMPAIGN CASE ROUND',
+      'acceptance bind CAMPAIGN CASE ROUND SESSION_UUID',
+      'acceptance compare CAMPAIGN CASE OLD_ROUND NEW_ROUND',
       'init-db --db MAIN_DB （仅创建新库，不覆盖已有库）'],
       defaults: {config: 'configs/teamharness.example.json', database: 'var/data/harness.sqlite'},
       runtime: 'HARNESS_RUNTIME_MODE=rust-http：api 只请求 HARNESS_RUST_HTTP_ORIGIN；Node 本地 server/agent/serve 已删除，不回退 Node',
       network: '示例配置关闭网络；真实请求需单独授权'};
+  }
+  if (command === 'acceptance') {
+    const {acceptance} = await import('./acceptance.mjs');
+    return acceptance(args.slice(1), {projectRoot});
   }
   if (command === 'maintenance') {
     const {maintenance} = await import('../../infrastructure/maintenance.mjs');

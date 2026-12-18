@@ -10,20 +10,15 @@
       "workspace": ".",
       "timeout_ms": 120000,
       "max_output": 2048,
-      "max_turns": 12,
       "max_context_chars": 60000,
-      "retries": 0,
+      "retries": 5,
       "tools": [
         "team_task",
         "team_event",
-        "send_message_to_team_member",
-        "reply_message",
-        "handoff",
-        "satisfy_item",
-        "review_item",
+        "broadcast",
+        "send_message",
         "stop_working",
-        "view",
-        "broadcast_to_team",
+        "trace",
         "read"
       ],
       "provider": "baizhi",
@@ -36,7 +31,7 @@
     "baizhi": {
       "provider_id": "baizhi",
       "base_url": "https://ai-api-gateway.app.baizhi.cloud/api/openai/",
-      "api": "openai-chat-completions",
+      "api": "openai-responses",
       "credential_ref": "env:BAIZHI_API_KEY",
       "network": true
     }

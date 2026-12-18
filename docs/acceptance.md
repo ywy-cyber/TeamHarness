@@ -24,7 +24,7 @@
 - **P6 前端**（只追加按钮与弹窗，未动布局）：双契约权限面板、左上「Agents 管理」、右侧「会话管理」；`GET/PATCH …/config`、`settings` 补 `writable/availability/active_tools`。真实浏览器双端口验收：59431 显示三档与 `SCOPE.md · 可读取 · 159 字符`，8765 走旧契约降级、无报错。
 - **P7 写工具与自我反省**：三档行为矩阵（根内/根外/解释器）、审计表 `audit_event`（含拒绝）、`workspace_prompt_version` 版本化与回滚、`self_review` 工具。真实模型在 59431 跑通：A/B 各提交反省 → 审计 `allowed` → `SCOPE.md`/`notes.md` v1 → 界面可见新内容。`bash -c` 仅 `full-access` 放行，13 类包装器绕行递归解析后拒。
 - **运行轨迹（runtime_trace）迁移**：`team-runtime-host/src/trace.rs` 补写入（七类行、因果链、错误码映射、脱敏），`cargo test team-runtime-host` 27 passed，`tests/runtime-trace-rust.test.mjs` 通过（库行/HTTP 投影/脱敏/重开四段）；59431 真实模型一轮产出 16 行并被浏览器「运行轨迹」页签正确渲染。已知差异：不回填历史轨迹、`run_failed` 不带 `tool_name`。
-- **P8 切流准备**：`sqlite3 .backup` 一致备份（实测 `cp` 热库得到 0 表空库而 `integrity_check` 仍 ok）；Rust 写过的副本 Node 能原址复开；影子差异 17 处全部为已登记项、0 未登记（含 `/state` 的 `direct/reply` 回归 `tests/r5-state-message-visibility.test.mjs`）。runbook 见 `docs/rust-cutover-runbook.md`。
+- **P8 切流准备**：`sqlite3 .backup` 一致备份（实测 `cp` 热库得到 0 表空库而 `integrity_check` 仍 ok）；Rust 写过的副本 Node 能原址复开；影子差异 17 处全部为已登记项、0 未登记（含 `/state` 的 `direct/reply` 回归 `tests/r5-state-message-visibility.test.mjs`）。见[历史证据索引](rust-cutover-evidence.md)。
 
 **全量 Node 基线**：`accept --stage all` 146/146 通过（`tmp/accept-TCqz9X`），组数较 147 少 1 是删除 legacy-web 时同步移除其 P7 断言。
 
@@ -372,4 +372,4 @@ git diff --check -- TeamHarness
 
 只读核对：本工程不在正式launcher配置中；桌面 `TeamHarness.command` 不存在；候选8765未被正式配置占用，核验时lsof未见监听。未修改正式登记或创建桌面按钮。
 
-浏览器工具 `list_pages` 返回当前profile已占用，未连接成功；没有另起bridge/浏览器或服务。视觉/交互未验。候选和具体L3操作见 `frontend/operations-proposal.md`。
+浏览器工具 `list_pages` 返回当前profile已占用，未连接成功；没有另起bridge/浏览器或服务。视觉/交互未验。

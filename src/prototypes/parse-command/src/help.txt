@@ -5,20 +5,11 @@
   /remove_agent @成员名  将 Agent 移出当前会话并清除其待执行工作。至少保留一名成员。
     示例：/remove_agent @DeepSeek-B
 
-任务与事项
-  /new_task 标题 | 目标 | 验收 @成员  创建任务，首个成员负责，所有指定成员参与。
-    示例：/new_task 核对方案 | 找出缺失的验收步骤 | 给出证据 @DeepSeek-A @DeepSeek-B
-    简写：/new_task 核对方案 @DeepSeek-A。简写以首行为标题，采用默认验收标准。
-  /satisfy_task 任务ID 结项证据  由用户确认结项，证据必填。
-    示例：/satisfy_task T-0001 已核对全部结果并确认通过
-  /event 事项标题 | 说明 @成员 --task 任务ID  创建事项，省略 --task 可创建独立事项。
-    示例：/event 查验日志 | 汇总失败记录 @DeepSeek-A --task T-0001
-    事项和任务独立结项。
-
 目标模式
-  /goal @成员1 @成员2 --T-0001 [--max-rounds=10]  按顺序协作推进一个已有任务。多条命令换行分隔。
+  /goal @成员1 @成员2 目标文本 [--max-rounds=10] [--non-blocking]  并行推进目标，多条命令换行分隔。
+  /goal nonblocking G-0001 开启非阻塞；/goal blocking G-0001 关闭；/goal questions off|on 禁止或允许会话提问。
   /goal list  查看目标；/goal pause G-0001 暂停；/goal resume G-0001 继续；/goal cancel G-0001 取消。
-  每轮每人一次，默认 10 轮（1–100）。所有人报告完成仍需用户 /satisfy_task 结项。/stop 暂停全部运行中目标。
+  默认不限轮，可显式限制为 1–100 轮。完成确认跨轮保留，未完成成员连续三轮均无新增报告时暂停。/stop 暂停全部运行中目标。
 
 使用规则
   /stop  停止当前会话的执行并清空待派发工作。已生效的操作保留。

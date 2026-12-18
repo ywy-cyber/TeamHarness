@@ -11,9 +11,9 @@ import test from 'node:test';
 import {Ledger} from '../src/infrastructure/ledger.mjs';
 import {SqliteDispatch} from '../src/infrastructure/sqlite-dispatch.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
+import {ContextLog} from '../src/infrastructure/context-log.mjs';
 import {Trace} from '../src/infrastructure/trace.mjs';
 import {providerConfigEnv} from '../src/prototypes/team-runtime-host/provider-settings.mjs';
-import {settingsFor} from './accept.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const build = resolve(root, process.env.R4_CHAT_BUILD ?? 'tmp/g86-build');
@@ -29,27 +29,44 @@ for (const crate of crates) {
 
 test('HTTP chat uses default Pi and Rust for query, explicit speech and idle', {timeout: 30_000}, context =>
   chat(context, true));
-test('empty member allowlist hides view and preserves explicit speech and idle', {timeout: 30_000}, context =>
+test('empty optional-tool allowlist preserves required tools, explicit speech and idle', {timeout: 30_000}, context =>
   chat(context, false));
+test('automatic compaction persists the retained suffix across removal and rejoin', {timeout: 30_000}, context =>
+  chat(context, true, undefined, true));
 
-async function chat(context, allowView) {
+for (const mode of ['interactive', 'acceptance', 'async', 'exhausted']) {
+  test(`goal confirmation through HTTP and Pi: ${mode}`, {timeout: 30000}, context => chat(context, true, mode));
+}
+
+async function chat(context, allowView, mode, compact = false) {
+  const exhausted = mode === 'exhausted';
+  const acceptance = mode === 'acceptance' || exhausted;
+  const background = mode === 'async';
+  const text = `${mode ? '/goal @A ' : ''}当前团队在做什么？`;
+  const report = exhausted ? '[GOAL_EXHAUSTED] 已完成规则测试，缺少浏览器，无法实玩' : `${mode ? '[GOAL_DONE] ' : ''}当前有一项团队任务`;
   const work = mkdtempSync(join(root, 'tmp/g86-chat-'));
   const runtime = join(work, 'chat.r5-runtime');
   mkdirSync(runtime);
   const file = join(runtime, 'team.manual-dispatch-fixture.sqlite');
   const seed = new Store(file);
-  let task;
   try {
     for (const marker of ['rust-r4-candidate', 'rust-manual-dispatch', 'r5-runtime-writer']) seed.put(`fixture:${marker}`, true);
     seed.put('fixture:rust-r4-recovery-team', 'fixture');
     seed.put('control:run-generation', 7);
+    seed.put('conversation-permission', 'read-only');
     seed.put('active-profile', 'local');
+    seed.put('agent-library:A:1', {id: 'A', version: 1, profile: 'local', prompt: 'fixture', tools: ['trace']});
+    if (!mode && allowView) seed.put('agent-library:B:1', {id: 'B', version: 1, profile: 'local', prompt: 'other', tools: ['trace']});
     if (!allowView) seed.put('agent-settings:A', {tools: []});
     const ledger = new Ledger(seed, {teamId: 'fixture', participants: ['A']});
-    task = ledger.createTask({title: '候选团队任务', goal: 'private fixture body', acceptance: 'fixture', owner: 'A',
-      grantId: ledger.issueGrant({kind: 'new_task', message: 'fixture'}).id});
     new SqliteDispatch(seed);
     new Trace(seed).initialize();
+    if (compact) new ContextLog(seed, 'context-history:agent:A').append([
+      {type: 'message', id: 'older', parentId: null, timestamp: new Date().toISOString(),
+        message: {role: 'user', content: [{type: 'text', text: 'historical marker '.repeat(1800)}], timestamp: 1}},
+      {type: 'message', id: 'recent', parentId: 'older', timestamp: new Date().toISOString(),
+        message: {role: 'user', content: [{type: 'text', text: 'recent marker'}], timestamp: 2}},
+    ]);
   } finally { seed.close(); }
 
   const key = join(work, 'key.pem');
@@ -63,9 +80,13 @@ async function chat(context, allowView) {
   const calls = [];
   const errors = [];
   const steps = [
-    ...(allowView ? [['view', {task_id: task.id}]] : []),
-    ['broadcast_to_team', {text: '当前有一项团队任务', audience: 'user'}],
-    ['stop_working', {action: 'stop', reason: '已回复'}],
+    ...(mode ? [['ask_for_confirmation', {background: '试验背景', question: '选哪一个？', options: ['甲', '乙'], ...(background ? {async: true} : {})}]]
+      : allowView ? [['trace', {query: '当前团队'}]] : []),
+    ...(background ? [['broadcast', {audience: 'user', text: '已推进独立部分'}], ['trace', {query: '选乙并继续'}]] : []),
+    ...(acceptance ? [['broadcast', {audience: 'user', text: '[GOAL_BLOCKED] 需要授权'}]] : []),
+    ...(!mode ? [['broadcast', {type: 'private', text: '仅用户可见标记', audience: 'user'}]] : []),
+    ['broadcast', {text: report, audience: 'user'}],
+    ['stop_working', {reason: '已回复'}],
   ];
   const server = createServer({cert: readFileSync(cert), key: readFileSync(key)}, async (request, response) => {
     try {
@@ -75,16 +96,59 @@ async function chat(context, allowView) {
       let raw = '';
       for await (const chunk of request) raw += chunk;
       const body = JSON.parse(raw);
+      if (compact && !body.tools) {
+        assert(raw.includes('historical marker'));
+        return sendReply(response, [], 'condensed marker');
+      }
+      if (compact && !raw.includes('Personal prompt: Agent B@')) {
+        assert(!raw.includes('historical marker'));
+        assert(raw.includes('condensed marker'));
+      }
       const index = calls.push(body) - 1;
       assert.equal(body.model, 'g86-local');
       assert.equal(body.stream, true);
+      if (!mode && allowView && index >= steps.length) {
+        if (body.messages.some(message => message.content?.includes('Personal prompt: Agent B@'))) {
+          assert(!raw.includes('仅用户可见标记'));
+          assert(!body.messages.some(message => message.role === 'assistant' || message.role === 'tool'));
+          return sendReply(response, [stop('other-member')]);
+        }
+        const previous = calls[steps.length - 1].messages;
+        assert.deepEqual(body.messages.slice(0, previous.length), previous);
+        assert.equal(body.messages[previous.length].tool_calls[0].function.name, 'stop_working');
+        assert.equal(body.messages[previous.length + 1].tool_call_id, `call-${steps.length - 1}`);
+        assert.equal(body.messages.filter(message => message.role === 'user' && message.content.includes(text)).length, 1);
+        assert(body.messages.at(-2).content.includes('重新加入后继续'));
+        return sendReply(response, [stop('rejoined')]);
+      }
+      const names = ['ask_for_confirmation', 'broadcast', 'send_message', 'stop_working', 'trace'];
       assert.deepEqual(body.tools.map(tool => tool.function.name).sort(),
-        ['broadcast_to_team', 'handoff', 'reply_message', 'send_message_to_team_member', 'stop_working',
-          ...(allowView ? ['view'] : [])]);
+        names);
       assert(body.messages.some(message => message.role === 'user' && message.content.includes('当前团队在做什么')));
-      if (allowView && index === 1) {
+      if (background && index === 1) {
+        assert.equal(JSON.parse(body.messages.find(message => message.tool_call_id === 'call-0').content).status, 'queued');
+      } else if (background && index === 2) {
+        const state = await (await fetch(`http://${address}/api/v2/state`)).json();
+        assert.equal(state.questions[0].question, '选哪一个？');
+        assert.equal(state.messages.at(-1).body, '已推进独立部分');
+        assert.equal(state.pending_async_tools, 1);
+        assert(!body.messages.some(message => message.tool_call_id?.startsWith('th-result-')));
+        const response = await fetch(`http://${address}/api/v2/chat`, {method: 'POST',
+          headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: '/goal answer Q-0001 "选乙并继续"'})});
+        assert.equal(response.status, 200, await response.text());
+      } else if (background && index === 3) {
+        const answers = body.messages.filter(message => message.role === 'tool' && message.tool_call_id?.startsWith('th-result-'));
+        assert.equal(answers.length, 1);
+        assert.match(answers[0].content, /选乙并继续/);
+        assert.deepEqual(JSON.parse(body.messages.find(message => message.tool_call_id === 'call-2').content).hits, []);
+      } else if (acceptance && index > 0 && index < 3) {
+        const result = body.messages.find(message => message.tool_call_id === `call-${index - 1}`);
+        assert(result?.content.includes('当前目标被用户设置为非阻塞目标，请在尽可能推进目标的前提下自行判断'));
+      } else if (mode === 'interactive' && index === 1) {
+        assert(body.messages.some(message => message.content?.includes('选乙并继续')));
+      } else if (allowView && index === 1) {
         const result = body.messages.find(message => message.tool_call_id === 'call-0');
-        assert(result?.content.includes(task.id));
+        assert(result?.content.includes('当前团队在做什么'));
         assert(!result.content.includes('private fixture body'));
       }
       if (index === steps.length - 1) {
@@ -112,14 +176,18 @@ async function chat(context, allowView) {
     await new Promise(done => server.close(done));
   });
   const config = join(work, 'provider.json');
-  writeFileSync(config, JSON.stringify({active: 'local', profiles: {local: {
-    ...settingsFor(work), model: 'g86-local', provider_id: 'loopback', network: true, timeout_ms: 5000, tools: ['view'],
+  writeFileSync(config, JSON.stringify({active: 'local', providers: {loopback: {
+    provider_id: 'loopback', api: 'openai-chat-completions', network: true,
     base_url: `https://127.0.0.1:${server.address().port}/v1`, credential_ref: 'env:G86_PROVIDER_KEY',
+  }}, profiles: {local: {
+    provider: 'loopback', model: 'g86-local', workspace: work, timeout_ms: 5000, system_prompt: 'fixture',
+    ...(compact ? {context_window: 12000, max_output: 2048, compaction: {reserveTokens: 4000, keepRecentTokens: 500}} : {}),
   }}}));
 
   const candidate = spawn(binary(crates[0]), ['serve-runtime', file, ...crates.slice(1).map(binary), '--pi-node',
     process.execPath], {cwd: root, env: {...process.env, NODE_EXTRA_CA_CERTS: cert,
-    [providerConfigEnv]: config, G86_PROVIDER_KEY: 'g86-synthetic-key', TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1'},
+    [providerConfigEnv]: config, G86_PROVIDER_KEY: 'g86-synthetic-key', TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1',
+    TEAMHARNESS_ACCEPTANCE: acceptance ? '1' : '0'},
   stdio: ['pipe', 'pipe', 'pipe']});
   const lines = createInterface({input: candidate.stdout});
   const closed = once(candidate, 'close');
@@ -136,14 +204,20 @@ async function chat(context, allowView) {
   assert.match(address, /^127\.0\.0\.1:[1-9]\d*$/);
   assert.notEqual(address, '127.0.0.1:8765');
   const send = await fetch(`http://${address}/api/v2/chat`, {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: '当前团队在做什么？'})});
-  assert.equal(send.status, 200);
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text})});
+  assert.equal(send.status, 200, await send.clone().text());
   assert.equal((await send.json()).deferred, false);
   let state;
   for (let attempt = 0; attempt < 350; attempt++) {
     const response = await fetch(`http://${address}/api/v2/state`, {signal: AbortSignal.timeout(5000)});
     assert.equal(response.status, 200);
     state = await response.json();
+    if (mode === 'interactive' && state.goals[0]?.member_status.A === 'waiting' && !state.questions[0]?.answer) {
+      assert.equal(state.questions[0].question, '选哪一个？');
+      const answer = await fetch(`http://${address}/api/v2/chat`, {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: '/goal answer Q-0001 "选乙并继续"'})});
+      assert.equal(answer.status, 200, await answer.text());
+    }
     if (errors.length || (calls.length === steps.length && !state.running.length && !state.queued.length)) break;
     await sleep(20);
   }
@@ -151,22 +225,66 @@ async function chat(context, allowView) {
   assert.equal(calls.length, steps.length, diagnostics);
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.queued, []);
-  assert.deepEqual(state.messages.map(({kind, source, body}) => [kind, source, body]),
-    [['user', 'user', '当前团队在做什么？'], ['speech', 'A', '当前有一项团队任务']]);
+  if (!mode) {
+    assert.equal(state.messages[1].kind, 'private_user');
+    assert.deepEqual(state.messages[1].targets, []);
+    assert.equal(JSON.parse(state.messages[1].body).text, '仅用户可见标记');
+  }
+  assert.equal(state.messages.at(-1).kind, 'speech');
+  assert.deepEqual(JSON.parse(state.messages.at(-1).body), {type: 'update', subject: 'A暂停当前工作', text: '已回复'});
+  assert.deepEqual(state.messages.slice(0, -1).filter(item => item.kind !== 'private_user').map(({kind, source, body}) => [kind, source, body]),
+    [['user', 'user', text], ...(background ? [['speech', 'A', '已推进独立部分']] : []), ['speech', 'A', report]]);
+  if (mode) {
+    assert.deepEqual(state.messages[0].goal_ids, ['G-0001']);
+    assert.deepEqual(state.messages.at(-1).goal_ids, ['G-0001']);
+    assert.equal(state.goals[0].status, exhausted ? 'blocked' : 'completed');
+    if (exhausted) {
+      assert.equal(state.goals[0].member_status.A, 'exhausted');
+      assert.match(state.goals[0].reason, /缺少浏览器/);
+    }
+    assert.equal(state.goals[0].round, 1);
+    assert.equal(state.goals[0].non_blocking, acceptance);
+    assert.deepEqual(state.questions.map(question => question.answer), acceptance ? [] : ['选乙并继续']);
+  }
   const reopened = new Store(file);
   try {
+    if (background || mode === 'interactive') {
+      const ledger = new Ledger(reopened, {teamId: 'fixture'});
+      const notices = batch => batch.messages.filter(message => message.streamKind.startsWith('question'));
+      const busy = ledger.preload('B', {wake: false});
+      assert.deepEqual(notices(busy), []);
+      const awake = ledger.preload('B', {...busy, wake: true});
+      assert.deepEqual(notices(awake).map(message => message.delivery), ['deferred', 'deferred']);
+      assert.match(notices(awake)[0].content[0].text, /选哪一个/);
+      assert.match(notices(awake)[1].content[0].text, /选乙并继续/);
+      assert.deepEqual(notices(ledger.preload('B', awake)), []);
+      assert.deepEqual(notices(ledger.preload('A')), []);
+    }
     assert.equal(reopened.database.prepare("SELECT state FROM ledger_agent_state WHERE agent='A'").get().state, 'idle');
     assert.equal(reopened.database.prepare("SELECT count(*) AS count FROM ledger_agent_wait").get().count, 0);
-    assert.equal(reopened.database.prepare('SELECT count(*) AS count FROM team_dispatch').get().count, 1);
-    assert.equal(new Ledger(reopened, {teamId: 'fixture'}).getTask(task.id).goal, task.goal);
+    assert.equal(reopened.database.prepare('SELECT count(*) AS count FROM team_dispatch').get().count, mode === 'interactive' ? 2 : 1);
   } finally { reopened.close(); }
+  if (!mode && allowView) {
+    for (const command of ['/add_agent @B', '/remove_agent @A', '/add_agent @A', '@A 重新加入后继续']) {
+      const response = await fetch(`http://${address}/api/v2/chat`, {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: command})});
+      assert.equal(response.status, 200, await response.text());
+    }
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const state = await (await fetch(`http://${address}/api/v2/state`)).json();
+      if (errors.length || (!state.running.length && !state.queued.length && calls.length > steps.length)) break;
+      await sleep(20);
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(calls.length, steps.length + 2, diagnostics);
+  }
   candidate.stdin.end();
   assert.deepEqual(await closed, [0, null]);
   assert(!diagnostics.includes('内部模型草稿') && !diagnostics.includes('g86-synthetic-key'));
 }
 
-const speech = (id, text) => [id, 'broadcast_to_team', {audience: 'user', text}];
-const stop = id => [id, 'stop_working', {action: 'stop', reason: '合成测试结束'}];
+const speech = (id, text) => [id, 'broadcast', {audience: 'user', text}];
+const stop = id => [id, 'stop_working', {reason: '合成测试结束'}];
 
 function sendReply(response, calls = [], text) {
   const delta = calls.length ? {tool_calls: calls.map(([id, name, args], index) => ({
@@ -177,7 +295,11 @@ function sendReply(response, calls = [], text) {
   response.end(frame(delta, null) + frame({}, calls.length ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
 }
 
-test('real candidate Pi serializes stale public speech and steers bare finals without exposing them', {timeout: 30_000}, async context => {
+for (const scenario of ['team broadcast', 'team preload', 'user broadcast', 'async broadcast'])
+test(`Pi pairs broadcast conflict with publication on ${scenario}`, {timeout: 30_000}, async context => {
+  const teamOnly = scenario === 'team broadcast';
+  const winningKind = teamOnly ? 'team_broadcast' : 'speech';
+  const background = scenario === 'async broadcast';
   const work = mkdtempSync(join(root, 'tmp/g120-channel-'));
   const runtime = join(work, 'channel.r5-runtime');
   mkdirSync(runtime);
@@ -187,8 +309,13 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
     for (const marker of ['rust-r4-candidate', 'rust-manual-dispatch', 'r5-runtime-writer']) seed.put(`fixture:${marker}`, true);
     seed.put('fixture:rust-r4-recovery-team', 'fixture');
     seed.put('control:run-generation', 7);
+    seed.put('conversation-permission', 'read-only');
     const ledger = new Ledger(seed, {teamId: 'fixture'});
-    for (const agent of ['A', 'B']) ledger.addAgent(agent);
+    for (const agent of ['A', 'B']) {
+      ledger.addAgent(agent);
+      seed.put(`agent-library:${agent}:1`, {id: agent, version: 1, profile: 'local', prompt: 'fixture',
+        tools: ['trace']});
+    }
     new SqliteDispatch(seed);
     new Trace(seed).initialize();
   } finally { seed.close(); }
@@ -208,7 +335,7 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
   const initial = [];
   const received = [];
   const errors = [];
-  const audited = ['satisfy_item', 'review_item'];
+  const audited = ['trace'];
   const advertised = new Set();
   let speaker;
   const server = createServer({cert: readFileSync(cert), key: readFileSync(key)}, async (request, response) => {
@@ -219,39 +346,62 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
       for await (const chunk of request) raw += chunk;
       const {messages, tools, stream} = JSON.parse(raw);
       assert.equal(stream, true);
-      for (const name of ['broadcast_to_team', 'view', 'stop_working']) assert(tools.some(tool => tool.function.name === name));
+      for (const name of ['send_message', 'trace', 'stop_working']) assert(tools.some(tool => tool.function.name === name));
       for (const tool of tools) advertised.add(tool.function.name);
       received.push(messages);
       const used = id => messages.some(message => message.tool_call_id === id);
+      const conflict = messages.find(message => message.content?.includes('channel_conflict'));
+      if (conflict) assert.match(conflict.content, /判断是否需要重发，以及重发时应发送什么内容/);
+      if (background && messages.some(message => message.content?.includes('channel_conflict'))) {
+        const index = messages.findIndex(message => message.content?.includes('channel_conflict'));
+        assert.equal(messages[index].role, 'tool');
+        assert.equal(messages[index - 1].tool_calls[0].id, messages[index].tool_call_id);
+        assert(messages[index].content.split('channel_conflict')[0].includes(winner));
+        return sendReply(response, [stop('after-conflict')]);
+      }
       if (used('winner')) {
         assert.equal(initial.length, 2);
         assert(!initial[1].headersSent, JSON.stringify(messages.slice(-5)));
         const reader = new Store(file);
         let publication;
-        try { publication = new Ledger(reader, {teamId: 'fixture'}).listMessages().find(message => message.kind === 'speech'); }
+        try { publication = new Ledger(reader, {teamId: 'fixture'}).listMessages().find(message => message.kind === winningKind); }
         finally { reader.close(); }
         assert.equal(publication?.body, winner);
         speaker = publication.source;
         assert(!messages.some(message => message.role === 'user' && message.content.includes(winner)));
-        sendReply(initial[1], [speech('stale', stale), ['sibling', 'view', {query: ''}],
-          speech('stale-repeat', duplicate), stop('stale-stop')]);
+        sendReply(initial[1], background ? [['stale', 'broadcast', {audience: 'user', text: stale, async: true}]] :
+          scenario === 'user broadcast' ? [speech('stale', stale)] :
+          [speech('stale', stale), ['sibling', 'trace', {query: ''}],
+          speech('stale-repeat', duplicate), ['after-conflict', 'trace', {action: 'list', limit: 1}]]);
         return sendReply(response, [stop('winner-stop')]);
       }
       if (used('stale')) {
+        if (background) {
+          assert.match(messages.find(message => message.tool_call_id === 'stale').content, /queued/);
+          assert(!messages.some(message => message.content?.includes('channel_conflict')));
+          return sendReply(response, [stop('background-stop')]);
+        }
         const batch = messages.findIndex(message => message.tool_calls?.some(call => call.id === 'stale'));
         assert(batch >= 0);
+        if (scenario === 'user broadcast') {
+          assert.equal(messages[batch + 1].role, 'tool');
+          assert.equal(messages[batch + 1].tool_call_id, 'stale');
+          assert.match(messages[batch + 1].content, /channel_conflict.*未发送/);
+          assert(messages[batch + 1].content.split('channel_conflict')[0].includes(winner));
+          return sendReply(response, [stop('after-conflict')]);
+        }
         const results = messages.slice(batch + 1, batch + 5);
         assert.deepEqual(results.map(message => [message.role, message.tool_call_id]),
-          [['tool', 'sibling'], ['tool', 'stale-repeat'], ['tool', 'stale-stop'], ['tool', 'stale']]);
+          [['tool', 'sibling'], ['tool', 'stale-repeat'], ['tool', 'after-conflict'], ['tool', 'stale']]);
         assert.equal(results.filter(message => message.content.includes('channel_conflict')).length, 1);
         assert.match(results.at(-1).content, /channel_conflict.*信道冲突/);
-        for (const result of results.slice(1, 3)) assert.match(result.content, /已跳过/);
-        const publication = messages[batch + 5];
-        assert.equal(publication?.role, 'user');
-        assert(publication.content.includes(`Agent ${speaker} 向用户回复`));
-        assert(publication.content.includes(winner));
-        assert.equal(messages.filter(message => message.role === 'user' && message.content.includes(winner)).length, 1);
-        assert(messages.slice(batch + 6).some(message => message.role === 'user' && message.content.includes(peer)));
+        assert.match(results[1].content, /已跳过/);
+        for (const result of [results[0], results[2]]) assert.doesNotThrow(() => JSON.parse(result.content));
+        const publication = results.at(-1);
+        assert(publication.content.includes(teamOnly ? 'team_broadcast' : `Agent ${speaker} 向用户回复`));
+        assert(publication.content.split('channel_conflict')[0].includes(winner));
+        assert.equal(messages.filter(message => message.role === 'user' && message.content.includes(winner)).length, 0);
+        if (scenario === 'team preload') assert(messages.slice(batch + 5).some(message => message.role === 'user' && message.content.includes(peer)));
         if (messages.some(message => message.role === 'user' && message.content.includes('重要信息请显式调用'))) {
           assert.equal(messages.filter(message => message.role === 'user' && message.content.includes('重要信息请显式调用')).length, 1);
           assert.equal(messages.filter(message => message.role === 'tool').length, 4);
@@ -261,8 +411,11 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
       }
       initial.push(response);
       assert(initial.length <= 2);
-      if (initial.length === 2) sendReply(initial[0], [speech('winner', winner),
-        ['peer', 'broadcast_to_team', {audience: 'team', text: peer}]]);
+      if (initial.length === 2) {
+        const calls = [teamOnly ? ['winner', 'broadcast', {audience: 'team', text: winner}] : speech('winner', winner)];
+        if (scenario === 'team preload') calls.push(['peer', 'broadcast', {audience: 'team', text: peer}]);
+        sendReply(initial[0], calls);
+      }
     } catch (error) {
       errors.push(error.stack);
       response.destroy();
@@ -275,10 +428,11 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
     await new Promise(done => server.close(done));
   });
   const config = join(work, 'provider.json');
-  writeFileSync(config, JSON.stringify({active: 'local', profiles: {local: {
-    ...settingsFor(work), model: 'g120-local', provider_id: 'loopback', network: true, timeout_ms: 5000,
-    tools: ['view', ...audited],
+  writeFileSync(config, JSON.stringify({active: 'local', providers: {loopback: {
+    provider_id: 'loopback', api: 'openai-chat-completions', network: true,
     base_url: `https://127.0.0.1:${server.address().port}/v1`, credential_ref: 'env:G120_KEY',
+  }}, profiles: {local: {
+    provider: 'loopback', model: 'g120-local', workspace: work, timeout_ms: 5000, system_prompt: 'fixture',
   }}}));
   const candidate = spawn(binary(crates[0]), ['serve-runtime', file, ...crates.slice(1).map(binary), '--pi-node',
     process.execPath], {cwd: root, env: {HOME: process.env.HOME, PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: cert,
@@ -302,30 +456,38 @@ test('real candidate Pi serializes stale public speech and steers bare finals wi
   async function request(resource, body) {
     const response = await fetch(`http://${address}/api/v2/${resource}`, {signal: AbortSignal.timeout(5000),
       ...(body && {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})});
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   }
-  await request('chat', {text: '请完成当前并行工作'});
-  let state;
-  for (let attempt = 0; attempt < 400; attempt++) {
-    state = await request('state');
-    if (errors.length || (!state.running.length && !state.queued.length)) break;
-    await sleep(20);
+  async function chatUntilIdle(text) {
+    await request('chat', {text});
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const state = await request('state');
+      assert.deepEqual(errors, [], diagnostics);
+      if (!state.running.length && !state.queued.length && !state.pending_async_tools &&
+          (!background || received.some(messages => messages.some(message => message.content?.includes('channel_conflict'))))) return state;
+      await sleep(20);
+    }
+    assert.fail('chat did not become idle');
   }
+  const state = await chatUntilIdle('请完成当前并行工作');
   assert.deepEqual(errors, [], diagnostics);
   context.diagnostic(`Configured native audit tools absent from actual candidate wire: ${audited.filter(name => !advertised.has(name)).join(', ') || 'none'}`);
-  assert.equal(received.length, 5, diagnostics);
+  assert.equal(received.length, scenario === 'user broadcast' ? 4 : 5, diagnostics);
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.queued, []);
   assert.equal(state.agents.length, 2);
   assert(state.agents.every(agent => agent.state === 'idle'));
   assert.deepEqual(state.dispatch_needs_check, []);
-  assert.deepEqual(state.messages.filter(message => message.kind === 'speech').map(({source, body}) => [source, body]),
-    [[speaker, winner]]);
+  assert.deepEqual(state.messages.filter(message => message.kind === 'speech' && !message.external_id.startsWith('stop:')).map(({source, body}) => [source, body]),
+    teamOnly ? [] : [[speaker, winner]]);
   for (const hidden of [stale, duplicate, ...bare, '重要信息请显式调用']) assert(!JSON.stringify(state).includes(hidden));
   const reader = new Store(file);
   try {
-    assert.deepEqual(reader.database.prepare('SELECT status FROM team_dispatch ORDER BY id').all().map(row => row.status),
-      ['finished', 'finished']);
+    const dispatches = reader.database.prepare('SELECT status,context FROM team_dispatch ORDER BY id').all();
+    assert(dispatches.every(row => row.status === 'finished'));
+    if (background) assert.equal(JSON.parse(dispatches.at(-1).context).asyncWake, true);
+    else assert.deepEqual(dispatches.map(row => JSON.parse(row.context).delivery),
+      Array(scenario === 'user broadcast' ? 2 : 3).fill('preload'));
   } finally { reader.close(); }
 });
