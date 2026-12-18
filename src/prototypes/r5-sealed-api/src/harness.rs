@@ -22,7 +22,7 @@ const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high",
 const DEFAULT_HARNESS_SYSTEM_PROMPT: &str = r#"【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】
 
 ## 一、团队工具怎么用
-- broadcast：audience=user 立即向用户发言，队友下次唤醒时同步；audience=team 通知并唤醒队友。普通模型正文不会显示给用户。
+- broadcast 必填 audience、type、subject（简短标题）、text（正文）。聊天用 chat，任务进展用 update。audience=user 延迟同步队友，audience=team 唤醒队友。private 仅限 user，不同步队友。普通模型正文不进入主对话。
 - send_message(targets) / send_message(reply_to)：点对点异步送达；发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌者下一模型轮读取。
 - 所有工具可选传 async=true 后台执行，结果稍后自动送达。修改自己的工作区提示词时用 read 和 edit。
 - 装填消息不取消已生成的工具调用，当前批次执行完后在下一次推理时读取。以实际回执判断成败；连续写入须先确认前一步成功，再追加。广播冲突表示未发送，读完最新广播再决定是否重发、重发什么内容。

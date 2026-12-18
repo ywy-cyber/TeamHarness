@@ -1,23 +1,7 @@
-# R4 Team Runtime host
+# 会话运行宿主
 
-P5 session config and prompt injection: see `docs/session-config-and-prompts.md`.
+Rust 宿主维护会话成员、派发队列、消息和工具执行。`src/goals.rs` 处理目标调度，`src/questions.rs` 处理提问和答复，`src/chat_tools.rs` 在提交工具结果前校验身份、运行代次和消息格式。
 
-Current host and Pi regression commands are listed in the [project README](../../../README.md#验收).
+`pi-worker.mjs` 执行模型轮；`context.mjs` 读取当前成员的上下文。模型可见的消息工具由 `ledger-tool-definitions.mjs` 定义，文件工具及错误提示见 `chat-tools.mjs`。修改工具契约时同时检查 Rust、Pi、提示词、网页和测试夹具。
 
-The host is a single stdin command loop for one conversation. Startup runs G55 recovery and arms the earliest review deadline. A recovered claim starts an injected worker. A successful worker exit finishes the claim through G55. A failed exit after any host-visible side effect (write/edit/exec/prompt update/self_review/speech/handoff/ledger mutation) is closed as `finished` and records a `system` stream row with the worker-reported error code; a failed exit with no recorded side effect stays in `needs_check`, which blocks later work for that agent pending reconciliation. Workers are per dispatch, not per host. `dispatch` uses G53 to reduce the manual run and call G49, then transfers the claim to the host before starting the worker. `stop` commits the next generation, discards pending and claimed work, and clears waits before killing and reaping active workers.
-
-The host uses its own `src/recovery.rs` module and the shared G49 claim code. In fixture mode it opens a canonical G49-compatible SQLite path and verifies the recovery team marker; the fixture file lock allows one cooperating host per path. A crash between G49 claim and handoff leaves an ambiguous claim for recovery to quarantine. The controllable worker accepts `release <id>` through the host and returns a terminal outcome. It models process lifecycle and does not execute a model or tool. Readiness is injected as always ready; G53 manual admission still requires a clean queue.
-
-The host accepts `chat <text>`, `dispatch <prompt>`, `release <id>`, `stop`, and `quit`. The fixture-only `late <generation> <id>` command probes the completion gate for a previous epoch. The verification exercises actual worker and host `SIGKILL`, clean reopen, timer-driven wake, single-host locking, durable cancellation and stale callback refusal.
-
-Pass `--pi-node /absolute/path/to/node` to use `piAgentKernel` with an injected transport. The worker receives the isolated database path, dispatch ID and generation. It reads the claimed dispatch prompt from SQLite or uses the default chat dispatch prompt. It feeds `Ledger.preload` into Pi at startup and between turns. The worker accepts `finish` and `cancel` over stdin. Its synthetic telemetry includes the user-role messages sent to the injected transport.
-
-`openContextReader(file, {id, generation, owner})` is the R4 adapter boundary for an eventual R5 reader. `readRunContext()` yields `{prompt, cursors}`. `readPreload(cursors)` yields the Pi message list and next chat, inbox and broadcast cursors. Each call checks the active claim in a read snapshot. Rust commits a successful worker's receipt with the dispatch completion and checks the claim in the same transaction. Chat and broadcast cursors reflect successful provider requests. The inbox cursor follows the existing Ledger preload result.
-
-`chat <text>` accepts a single line of natural-language chat. Rust writes the message, stream, search row and dispatch intents in one SQLite transaction. The host reconciles and wakes eligible members after commit. An active peer sees the message through preload and the recovery loop drops its queued intent once the peer's chat cursor covers it. `@A` discards A's outstanding dispatches and queues the new turn in the same conversation generation. `@all`, or naming the entire roster, advances the generation and queues the new work there. Slash commands use a different admission path.
-
-The isolated `refresh` command still supports the G64 test where TeamService admits chat with `run: false` on an existing claim. The `chat` fixture uses TeamService on a separate oracle database to compare the user message, stream, search and dispatch rows.
-
-The HTTP adapter can keep one host alive and send newline-delimited JSON on stdin. Each `chat`, `stop` or fixture `release` request carries `request_id` and `op`. Send `text` for chat and `dispatch_id` for release. The `control_result` frame echoes `request_id` and contains either `ok: true` with `result` or `ok: false` with `error`. Treat a lost response as an unknown outcome because the ID correlates responses only. Drain worker events continuously while the host runs.
-
-Rust owns the SQLite writes, deadlines and cancellation. It advances the generation before sending `cancel` to each worker. Exit code `42` confirms that Pi returned `cancelled` after receiving the abort signal. Rust reports confirmed IDs in `piConfirmed` after reaping the workers. It kills children still running after the shared two-second grace period.
+入口：[工具协议](../../../docs/tools.md) · [运行时边界](../../../docs/runtime-boundaries.md) · [验收](../../../README.md#验收)。

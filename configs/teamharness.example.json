@@ -13,8 +13,7 @@
       "max_context_chars": 60000,
       "retries": 5,
       "tools": [
-        "team_task",
-        "team_event",
+        "ask_for_confirmation",
         "broadcast",
         "send_message",
         "stop_working",
@@ -33,7 +32,7 @@
       "base_url": "https://ai-api-gateway.app.baizhi.cloud/api/openai/",
       "api": "openai-responses",
       "credential_ref": "env:BAIZHI_API_KEY",
-      "network": true
+      "network": false
     }
   }
 }

@@ -1,4 +1,4 @@
-# Agent 库记录 schema（P4）
+# 历史：Agent 库记录 schema（P4）
 
 Agent 库仍是 append-only：`records` 表里 `agent-library:<id>:<version>` 存一条 JSON，`agent-library-counter:<id>` 存该 id 已提交的最大版本。新格式的写入、读取、版本决策与凭据校验只实现一份，落在 Rust 候选 crate `src/prototypes/agent-library-schema`（`teamharness-agent-library`）；`team-runtime-host` 与 `r5-sealed-api` 都依赖它，Node 应用目录未改动。
 

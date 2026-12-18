@@ -1,4 +1,4 @@
-# Harness 级 system 提示词（独立配置层）
+# 历史：Harness 级 system 提示词（独立配置层）
 
 P2 落地说明。口径 B：只改 Rust 候选实现及其自带 Node worker；现役 Node 应用（`src/application/`、`src/infrastructure/`、`src/domain/`、`src/interfaces/`）冻结不改。
 

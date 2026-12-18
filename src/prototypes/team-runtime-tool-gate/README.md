@@ -1,4 +1,4 @@
-# R4 isolated tool request gate
+# R4 isolated tool request gate（隔离测试，不是当前工具清单）
 
 This module exposes Pi tools and a host-facing `request({id, generation, name, callId, args}, signal)` with the same authorization checks. The trusted launch adapter creates one gate per Rust dispatch. It supplies the claimed `id` and `generation`, the effective fixture allowlist, a synchronous `isCurrent` association check, and the run signal. The only registered tools are `fixture_probe` and `fixture_stop`, with empty arguments and bounded text results. Unrecognized names, files, shell commands, mismatched epochs and duplicate call IDs are denied.
 

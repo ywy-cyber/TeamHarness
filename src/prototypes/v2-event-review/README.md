@@ -1,4 +1,4 @@
-# R2 V2 event review
+# R2 V2 event review（历史实验，不是当前会话功能）
 
 The workbench reads event status and review history from `GET /api/v2/state`. Agents request closure through `team_event(action=request)` and decide it through `team_event(action=decide)`. The Rust snapshot planner covers `proposed` or `working` → `review_pending` → `working` on rejection or `done` on approval. It checks the designated reviewer, distinguishes a duplicate pending review from a finished review, and returns writes and notification only on success. Mounted and standalone events use the same rules. The linked task is read for the stream payload and search context.
 

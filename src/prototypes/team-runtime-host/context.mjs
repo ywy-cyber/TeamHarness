@@ -7,13 +7,13 @@ import {ContextLog} from '../../infrastructure/context-log.mjs';
 const savedName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.sqlite$/;
 
 function defaultPrompt(agent, replyMode) {
-  if (replyMode === 'greeting') return `你是 Agent ${agent}。每位 Agent 都要单独回应用户刚发出的问候，队友的答复不能代替你的。调用 broadcast（audience=user），用用户的语言简短回应，成功后调用 stop_working。`;
+  if (replyMode === 'greeting') return `你是 Agent ${agent}。每位 Agent 都要单独回应用户刚发出的问候，队友的答复不能代替你的。调用 broadcast（audience=user，type=chat，subject 写简短标题，text 用用户的语言简短回应），成功后调用 stop_working。`;
   return [
     `你是Agent ${agent}。请根据当前上下文推进工作。`,
     replyMode === 'user_chat' ? '用户直接向你提问时，用 broadcast（audience=user）显式作答，再结束本轮。' : '',
     '需要队友核对或补充时，用 send_message(targets) 点对点发送；',
     '需要用户裁决时调用 ask_for_confirmation，禁止提问时在现有权限内自行推进。无事可做时调用 stop_working。',
-    'broadcast（audience=user）：非任务交流用 chat，任务进展、决定、反馈和结论用 update，私信用户用 private。问题只用 ask_for_confirmation，问答延迟同步队友。还有独立工作时异步提问。需要唤醒团队时用 audience=team。'
+    'broadcast 必填 audience、type、subject（简短标题）、text（正文）。非任务交流用 chat，任务进展、决定、反馈和结论用 update。audience=user 延迟同步队友，私信用户用 private，仅限 user 且不同步。需要唤醒团队时用 audience=team。问题只用 ask_for_confirmation，问答延迟同步队友。还有独立工作时异步提问。'
   ].join('');
 }
 

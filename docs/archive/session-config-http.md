@@ -1,4 +1,4 @@
-# 会话 config / 成员设置 / Agent 库的 HTTP 面（P6）
+# 历史：会话 config / 成员设置 / Agent 库的 HTTP 面（P6）
 
 P6 落地说明。口径 B：只写 Rust 候选（`src/prototypes/r5-sealed-api/**` 与
 `team-runtime-host` 的必要接线）；现役 Node 应用与 `configs/teamharness.json` 未动；

@@ -15,4 +15,6 @@ node scripts/generate-trace-types.mjs
 node scripts/generate-trace-types.mjs --check
 ```
 
-当前实战服务的启动、重启和监控见 [实战验收批次](../../../docs/acceptance-campaign.md)。
+主对话与 Agent 视角共用 `components/harness/chat-stream.tsx` 的消息行。右侧的目标、问题、事件流和 Agents 位于 `work-trace.tsx`；HTTP 客户端见 `lib/harness-api.ts`。运行 `node --test tests/v9-goal-web.test.mjs` 检查交互和渲染。
+
+正式发布见[项目入口](../../../README.md)，独立测试见[实战验收批次](../../../docs/acceptance-campaign.md)。

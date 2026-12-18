@@ -7,4 +7,4 @@ CARGO_TARGET_DIR="$PWD/tmp/p4-schema-target" ~/.cargo/bin/cargo test --offline \
   --manifest-path src/prototypes/agent-library-schema/Cargo.toml
 ```
 
-公开入口：`parse_draft`、`parse_model`、`legacy_record`、`canonical_record`、`project`、`sort_records`、`resolve_version`、`validate_credential_ref`。完整 schema 与验收见 `docs/agent-library-schema.md`。
+公开入口：`parse_draft`、`parse_model`、`legacy_record`、`canonical_record`、`project`、`sort_records`、`resolve_version`、`validate_credential_ref`。用户配置见[成员与模型](../../../docs/configuration.md)，接口见 [API](../../../docs/API.md)。

@@ -1,6 +1,6 @@
-# Rust 切流裁定项记录
+# 历史：Rust 切流裁定项记录
 
-> 历史演练记录。文中的候选配置已退役，当前配置从 `configs/teamharness.example.json` 起步，启动以[实战验收批次](acceptance-campaign.md)为准。
+> 历史演练记录。文中的候选配置已退役，当前配置从 `configs/teamharness.example.json` 起步，测试见[实战验收批次](../acceptance-campaign.md)。
 >
 > 本文件按裁定项分节。**本次只写第一节**；其余裁定项由各自负责人补写，不得在本节内合并。
 > 记录日期：2026-12-10。副本演练根目录：`tmp/r7-item1/`（证据：`result2.json`、`audit-before.json`、`service.out`、`service.err`、`drive.py`）。

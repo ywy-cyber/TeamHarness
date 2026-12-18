@@ -1,4 +1,4 @@
-# Rust 宿主里的运行轨迹（runtime_trace）
+# 历史：Rust 宿主里的运行轨迹（runtime_trace）
 
 > 目的：把现役 Node 的「运行轨迹」行为补进 Rust 候选，让前端「运行轨迹」页签在切流后
 > 仍能读到 run / step / 错误码。只写 `src/prototypes/**`、`tests/` 新增、`docs/` 新增；

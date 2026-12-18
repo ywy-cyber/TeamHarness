@@ -1,4 +1,4 @@
-# Rust 迁移：Node 现役行为基线（P0）
+# 历史：Rust 迁移前的 Node 行为基线（P0）
 
 - 采集时间：2026-12-10 17:40–17:42（+08:00，macOS arm64，Node v24.12.0）。
 - 工程：`/Users/ychyang/Documents/TeamHarness`；**不是 git 仓库**，源码摘要即版本锚点。

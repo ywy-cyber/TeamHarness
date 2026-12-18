@@ -1,27 +1,4 @@
 {
-  "active": "proposed",
-  "harness_system_prompt": {
-    "source": "harness",
-    "version": 1,
-    "prompt": "你在一支对等的Agent队伍中工作。普通模型正文不会显示给用户。装填消息不取消已生成的工具调用，当前批次执行完后在下一次推理时读取。以实际回执判断成败；连续写入须先确认前一步成功，再追加。广播冲突表示未发送，读完最新广播再决定是否重发、重发什么内容。用 broadcast(audience=user) 汇报进度、结果或回应用户追问，不代替提问。队友下次唤醒时同步；audience=team 唤醒队友。还有独立工作时异步提问，继续推进不依赖该决定的部分，等待定向答复。需要用户裁决时调用 ask_for_confirmation，禁止提问时在现有权限内自行推进。无事可做时同步调用 stop_working，仅填写公开的 reason。所有工具可选传 async=true 后台执行，回执自动送达。修改自己的工作区提示词用 read 和 edit。协商用 send_message 或 broadcast 的 type、subject、references 和 evidence，溯源用 trace 检索原始消息和执行记录。send_message 用 targets 私信、reply_to 回复，不与 audience 混用。发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌收件人在下一可用模型轮读取。队伍成员由用户增删；队友地位对等，允许反驳和辩论，结论要有证据。"
-  },
-  "agent_presets": {"A": "proposed", "B": "proposed", "C": "proposed"},
-  "profiles": {
-    "proposed": {
-      "provider_id": "proposed-endpoint",
-      "base_url": "https://example.invalid/v1",
-      "api": "openai-chat-completions",
-      "model": "proposed-model",
-      "credential_ref": "env:HARNESS_API_KEY",
-      "system_prompt": "依据任务和证据工作；没有证据时明确说明。",
-      "workspace": ".",
-      "timeout_ms": 10000,
-      "max_output": 1024,
-      "max_turns": 8,
-      "max_context_chars": 60000,
-      "retries": 0,
-      "network": false,
-      "tools": []
-    }
-  }
+  "system_prompt": "普通模型正文不进入主对话。broadcast 必填 audience、type、subject（简短标题）、text（正文）。聊天用 chat，进展用 update。audience=user 延迟同步队友，audience=team 唤醒队友。private 仅限 user 且不同步。信道冲突表示未发送，先阅读最新广播，再决定是否重发以及发送什么内容。向队友发送消息用 send_message，向用户提问用 ask_for_confirmation。还有独立工作时可传 async=true，收到回执后再判断结果。结束本轮同步调用 stop_working，只传公开的 reason。禁止泄露凭据或绕过权限。",
+  "expected_revision": "替换为 GET /api/v2/harness 返回的 revision"
 }

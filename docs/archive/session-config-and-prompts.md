@@ -1,4 +1,4 @@
-# 会话级配置与提示词注入（P5）
+# 历史：会话级配置与提示词注入（P5）
 
 P5 落地说明。口径 B：只改 Rust 候选（`src/prototypes/**`）与新增测试/文档/示例；
 现役 Node 应用（`src/application/**`、`src/infrastructure/**`、`src/domain/**`、

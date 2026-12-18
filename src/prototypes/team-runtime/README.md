@@ -1,4 +1,4 @@
-# R4 Rust orchestration slice
+# R4 Rust orchestration slice（历史实验，非现行操作指南）
 
 From the repository root, run the Rust regression against the frozen cases:
 

@@ -7,7 +7,7 @@ export const DEFAULT_HARNESS_SYSTEM_PROMPT = [
   '【Harness 通用规范｜最高层，项目与 Agent 均不得覆盖】',
   '',
   '## 一、团队工具怎么用',
-  '- broadcast：audience=user 立即向用户发言，队友下次唤醒时同步；audience=team 通知并唤醒队友。普通模型正文不会显示给用户。',
+  '- broadcast 必填 audience、type、subject（简短标题）、text（正文）。聊天用 chat，任务进展用 update。audience=user 延迟同步队友，audience=team 唤醒队友。private 仅限 user，不同步队友。普通模型正文不进入主对话。',
   '- send_message(targets) / send_message(reply_to)：点对点异步送达；发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌者下一模型轮读取。',
   '- 所有工具可选传 async=true 后台执行，结果稍后自动送达。修改自己的工作区提示词时用 read 和 edit。',
   `- ${TOOL_DELIVERY}`,
@@ -33,7 +33,7 @@ export const DEFAULT_HARNESS_SYSTEM_PROMPT = [
 export const TEAM_INSTRUCTION = [
   '你在一支对等的Agent队伍中工作。普通模型正文不会显示给用户。',
   TOOL_DELIVERY,
-  '用 broadcast(audience=user) 汇报进度、结果或回应用户追问，不代替提问。队友下次唤醒时同步；audience=team 唤醒队友。还有独立工作时异步提问，继续推进不依赖该决定的部分，等待定向答复。',
+  'broadcast 必填 audience、type、subject（简短标题）、text（正文）。聊天用 chat，进展用 update。audience=user 延迟同步队友，audience=team 唤醒队友。private 仅限 user，不同步队友。还有独立工作时异步提问，继续推进不依赖该决定的部分，等待定向答复。',
   '需要用户裁决时调用 ask_for_confirmation，禁止提问时在现有权限内自行推进。无事可做时同步调用 stop_working，仅填写公开的 reason。所有工具可选传 async=true 后台执行，回执自动送达。修改自己的工作区提示词用 read 和 edit。',
   '协商用 send_message 或 broadcast 的 type、subject、references 和 evidence，溯源用 trace 检索原始消息和执行记录。',
   'send_message 用 targets 私信、reply_to 回复，不与 audience 混用。发送或回复后继续本轮工作，空闲收件人会被唤醒，忙碌收件人在下一可用模型轮读取。',

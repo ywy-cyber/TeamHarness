@@ -1,4 +1,4 @@
-# V2 event review SQLite transaction
+# V2 event review SQLite transaction（历史实验，不是当前会话功能）
 
 The Rust adapter takes the G59 planner as a Cargo path dependency. It reads the active roster, event and linked task, review, counter and matching wait state after `BEGIN IMMEDIATE`. It applies the returned intents on the same connection, checks affected row counts, and returns the result and notification after commit. The stream append uses the generated sequence for its FTS entry.
 

@@ -1,4 +1,4 @@
-# 实施验收摘要
+# 实施验收摘要（历史记录，不作为当前验收步骤）
 
 ## 2026-12-15 · 工具失败语义与宿主并发
 
@@ -360,7 +360,7 @@ git diff --check -- TeamHarness
 
 ## 仍缺失与待验（不是全部归咎L3）
 
-- **正式CLI额外实证**：见[workflow.md](workflow.md)。隔离tmp/cli-workflow-ISNMz1，经独立CLI进程完成profile选择/空工具会话重开、任务建改、Team漏答拒绝不计轮→纠正至v2/1轮；未授权仍不可执行。默认禁网agent退出1并持久error，临时未运行任务经DELETE后列表消失。非真实模型成功或UI验收。
+- **正式CLI额外实证**：见当时版本的 `docs/workflow.md`。隔离tmp/cli-workflow-ISNMz1，经独立CLI进程完成profile选择/空工具会话重开、任务建改、Team漏答拒绝不计轮→纠正至v2/1轮；未授权仍不可执行。默认禁网agent退出1并持久error，临时未运行任务经DELETE后列表消失。非真实模型成功或UI验收。
 - **G04限定完成**：Carver返修后，Arendt原CLI反例及两次40/0符合，required两人已投并由bk确认完成；不解除G01整体验收及未测边界。
 - **未实现交付面**：CLI配置文件可编辑与命名选择已具备，但UI不创建任意新provider/profile、不收密钥；自动可信项目覆盖尚未接CLI，不能把底层config函数当完整入口。保持范围，不静默加平台。
 - **待独立收敛**：G03已取得Arendt限定verify，仍待另一冻结检验人；G05用户CLI实证与G06正式摘要亦须独立检验。G01总验收仍未通过。
