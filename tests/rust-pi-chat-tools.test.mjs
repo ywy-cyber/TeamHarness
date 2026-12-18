@@ -82,10 +82,10 @@ async function chat(context, allowView, mode, compact = false) {
   const steps = [
     ...(mode ? [['ask_for_confirmation', {background: '试验背景', question: '选哪一个？', options: ['甲', '乙'], ...(background ? {async: true} : {})}]]
       : allowView ? [['trace', {query: '当前团队'}]] : []),
-    ...(background ? [['broadcast', {audience: 'user', text: '已推进独立部分'}], ['trace', {query: '选乙并继续'}]] : []),
-    ...(acceptance ? [['broadcast', {audience: 'user', text: '[GOAL_BLOCKED] 需要授权'}]] : []),
-    ...(!mode ? [['broadcast', {type: 'private', text: '仅用户可见标记', audience: 'user'}]] : []),
-    ['broadcast', {text: report, audience: 'user'}],
+    ...(background ? [['broadcast', {audience: 'user', type: 'update', subject: '独立部分', text: '已推进独立部分'}], ['trace', {query: '选乙并继续'}]] : []),
+    ...(acceptance ? [['broadcast', {audience: 'user', type: 'update', subject: '授权', text: '[GOAL_BLOCKED] 需要授权'}]] : []),
+    ...(!mode ? [['broadcast', {type: 'private', subject: '私密说明', text: '仅用户可见标记', audience: 'user'}]] : []),
+    ['broadcast', {text: report, type: 'update', subject: '团队任务', audience: 'user'}],
     ['stop_working', {reason: '已回复'}],
   ];
   const server = createServer({cert: readFileSync(cert), key: readFileSync(key)}, async (request, response) => {
@@ -130,7 +130,7 @@ async function chat(context, allowView, mode, compact = false) {
       } else if (background && index === 2) {
         const state = await (await fetch(`http://${address}/api/v2/state`)).json();
         assert.equal(state.questions[0].question, '选哪一个？');
-        assert.equal(state.messages.at(-1).body, '已推进独立部分');
+        assert.equal(JSON.parse(state.messages.at(-1).body).text, '已推进独立部分');
         assert.equal(state.pending_async_tools, 1);
         assert(!body.messages.some(message => message.tool_call_id?.startsWith('th-result-')));
         const response = await fetch(`http://${address}/api/v2/chat`, {method: 'POST',
@@ -232,7 +232,8 @@ async function chat(context, allowView, mode, compact = false) {
   }
   assert.equal(state.messages.at(-1).kind, 'speech');
   assert.deepEqual(JSON.parse(state.messages.at(-1).body), {type: 'update', subject: 'A暂停当前工作', text: '已回复'});
-  assert.deepEqual(state.messages.slice(0, -1).filter(item => item.kind !== 'private_user').map(({kind, source, body}) => [kind, source, body]),
+  assert.equal(JSON.parse(state.messages.at(-2).body).subject, '团队任务');
+  assert.deepEqual(state.messages.slice(0, -1).filter(item => item.kind !== 'private_user').map(({kind, source, body}) => [kind, source, kind === 'speech' ? JSON.parse(body).text : body]),
     [['user', 'user', text], ...(background ? [['speech', 'A', '已推进独立部分']] : []), ['speech', 'A', report]]);
   if (mode) {
     assert.deepEqual(state.messages[0].goal_ids, ['G-0001']);
@@ -283,7 +284,7 @@ async function chat(context, allowView, mode, compact = false) {
   assert(!diagnostics.includes('内部模型草稿') && !diagnostics.includes('g86-synthetic-key'));
 }
 
-const speech = (id, text) => [id, 'broadcast', {audience: 'user', text}];
+const speech = (id, text, options = {}) => [id, 'broadcast', {audience: 'user', type: 'chat', subject: '团队公告', text, ...options}];
 const stop = id => [id, 'stop_working', {reason: '合成测试结束'}];
 
 function sendReply(response, calls = [], text) {
@@ -366,10 +367,10 @@ test(`Pi pairs broadcast conflict with publication on ${scenario}`, {timeout: 30
         let publication;
         try { publication = new Ledger(reader, {teamId: 'fixture'}).listMessages().find(message => message.kind === winningKind); }
         finally { reader.close(); }
-        assert.equal(publication?.body, winner);
+        assert.equal(JSON.parse(publication.body).text, winner);
         speaker = publication.source;
         assert(!messages.some(message => message.role === 'user' && message.content.includes(winner)));
-        sendReply(initial[1], background ? [['stale', 'broadcast', {audience: 'user', text: stale, async: true}]] :
+        sendReply(initial[1], background ? [speech('stale', stale, {async: true})] :
           scenario === 'user broadcast' ? [speech('stale', stale)] :
           [speech('stale', stale), ['sibling', 'trace', {query: ''}],
           speech('stale-repeat', duplicate), ['after-conflict', 'trace', {action: 'list', limit: 1}]]);
@@ -412,8 +413,8 @@ test(`Pi pairs broadcast conflict with publication on ${scenario}`, {timeout: 30
       initial.push(response);
       assert(initial.length <= 2);
       if (initial.length === 2) {
-        const calls = [teamOnly ? ['winner', 'broadcast', {audience: 'team', text: winner}] : speech('winner', winner)];
-        if (scenario === 'team preload') calls.push(['peer', 'broadcast', {audience: 'team', text: peer}]);
+        const calls = [speech('winner', winner, {audience: teamOnly ? 'team' : 'user'})];
+        if (scenario === 'team preload') calls.push(speech('peer', peer, {audience: 'team'}));
         sendReply(initial[0], calls);
       }
     } catch (error) {
@@ -479,7 +480,7 @@ test(`Pi pairs broadcast conflict with publication on ${scenario}`, {timeout: 30
   assert.equal(state.agents.length, 2);
   assert(state.agents.every(agent => agent.state === 'idle'));
   assert.deepEqual(state.dispatch_needs_check, []);
-  assert.deepEqual(state.messages.filter(message => message.kind === 'speech' && !message.external_id.startsWith('stop:')).map(({source, body}) => [source, body]),
+  assert.deepEqual(state.messages.filter(message => message.kind === 'speech' && !message.external_id.startsWith('stop:')).map(({source, body}) => [source, JSON.parse(body).text]),
     teamOnly ? [] : [[speaker, winner]]);
   for (const hidden of [stale, duplicate, ...bare, '重要信息请显式调用']) assert(!JSON.stringify(state).includes(hidden));
   const reader = new Store(file);

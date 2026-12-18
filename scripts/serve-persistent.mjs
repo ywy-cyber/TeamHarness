@@ -44,7 +44,9 @@ if (process.argv[3] === '--reset-work-history') {
     db.prepare('VACUUM INTO ?').run(path.join(archive, `${id}.sqlite`));
     db.exec('BEGIN IMMEDIATE');
     if (db.prepare(`SELECT 1 FROM team_dispatch WHERE status NOT IN ('finished','discarded')`).get() ||
-        db.prepare(`SELECT 1 FROM records WHERE key GLOB 'async-tool:*' OR key GLOB 'goal:G-*' OR key GLOB 'question:Q-*'`).get() ||
+        db.prepare(`SELECT 1 FROM records WHERE key GLOB 'async-tool:*'
+          OR (key GLOB 'goal:G-*' AND coalesce(json_extract(value,'$.status'),'') NOT IN ('completed','cancelled'))
+          OR (key GLOB 'question:Q-*' AND coalesce(json_extract(value,'$.answer'),'')='')`).get() ||
         db.prepare('SELECT 1 FROM ledger_agent_wait').get()) throw new Error('work 仍有任务或决策记录，请先核对');
     for (const table of ['context_log_entry', 'context_log_meta']) {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) db.exec(`DELETE FROM ${table}`);
@@ -53,7 +55,8 @@ if (process.argv[3] === '--reset-work-history') {
       DELETE FROM team_dispatch; DELETE FROM runtime_trace;
       UPDATE ledger_agent_state SET chat_cursor=0, inbox_cursor=0;
       DELETE FROM records WHERE key GLOB 'agent-transcript:*' OR key GLOB 'agent-activity:*' OR key GLOB 'team-broadcast-seen:*'
-        OR key GLOB 'context-usage:*' OR key GLOB 'context-history:*' OR key GLOB 'session:*';
+        OR key GLOB 'context-usage:*' OR key GLOB 'context-history:*' OR key GLOB 'session:*'
+        OR key GLOB 'goal:G-*' OR key GLOB 'question:Q-*' OR key GLOB 'message-goals:*';
       COMMIT`);
   } finally {
     db.close();

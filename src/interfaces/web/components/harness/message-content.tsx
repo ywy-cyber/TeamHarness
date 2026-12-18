@@ -22,7 +22,8 @@ export function parseReport(body: string): Report | null {
 export function MessageContent({body, className, stoppedBy, compact}: {body: string; className?: string; stoppedBy?: string | null; compact?: boolean}) {
   const report = parseReport(body);
   if (!report) return <p className={className}>{body}</p>;
-  const subject = stoppedBy ? `${stoppedBy}暂停当前工作` : report.subject?.trim();
+  const subject = stoppedBy ? `${stoppedBy}暂停当前工作` : report.subject?.trim() ||
+    (report.type === "chat" ? "聊天消息" : report.type === "update" ? "工作进展" : undefined);
   const content = <>
     <p className="whitespace-pre-wrap">{report.text}</p>
     {(["evidence", "references"] as const).map(field => report[field]?.length ? (

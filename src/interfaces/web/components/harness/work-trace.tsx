@@ -390,6 +390,8 @@ export function WorkTrace({
   onGoal: GoalActions["onGoal"];
   onClose: () => void;
 }) {
+  const unanswered = state.questions?.filter(item => !item.answer).length ?? 0;
+  const tabStyle = "gap-1 px-1 text-sm font-semibold text-foreground/80 dark:text-foreground/80 data-active:ring-1 data-active:ring-primary/40 data-active:text-primary dark:data-active:text-primary";
   return (
     <aside aria-labelledby="trace-title" className="flex h-full min-h-0 flex-col bg-card">
       <header className="flex items-start justify-between gap-3 border-b border-white/[0.06] px-4 py-3">
@@ -408,19 +410,24 @@ export function WorkTrace({
         </Button>
       </header>
       <Tabs defaultValue="goals" className="flex min-h-0 flex-1 flex-col gap-0">
-        <TabsList variant="line" className="mx-3 mt-2 w-auto">
-          <TabsTrigger value="goals" className="text-[11px]">
+        <TabsList className="mx-2 my-2 w-auto shrink-0 gap-1 border border-border group-data-horizontal/tabs:h-11">
+          <TabsTrigger value="goals" className={tabStyle}>
             目标
-            <span className="text-[9.5px] text-muted-foreground">{state.goals?.length ?? 0}</span>
+            <span className="text-xs tabular-nums text-muted-foreground">{state.goals?.length ?? 0}</span>
           </TabsTrigger>
-          <TabsTrigger value="questions" className="text-xs">
-            问题 <span className="text-primary">{state.questions?.filter(item => !item.answer).length || ""}</span>
+          <TabsTrigger value="questions" className={cn(tabStyle, unanswered > 0 &&
+            "bg-amber-500/15 text-amber-900 dark:text-amber-300 data-active:bg-amber-500/20 dark:data-active:bg-amber-500/20 data-active:ring-amber-500")}>
+            问题
+            {unanswered > 0 && <span aria-live="polite" className="relative inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-400 px-1 text-xs font-bold tabular-nums text-amber-950">
+              <span aria-hidden="true" className="absolute -inset-0.5 rounded-full ring-2 ring-amber-500/60 motion-safe:animate-pulse" />
+              {unanswered}<span className="sr-only"> 个待处理问题</span>
+            </span>}
           </TabsTrigger>
-          <TabsTrigger value="messages" className="text-[11px]">
+          <TabsTrigger value="messages" className={tabStyle}>
             事件流
           </TabsTrigger>
-          <TabsTrigger value="agents" className="text-[11px]">
-            Agent
+          <TabsTrigger value="agents" className={tabStyle}>
+            Agents
           </TabsTrigger>
         </TabsList>
         <TabsContent value="goals" className="min-h-0 flex-1">

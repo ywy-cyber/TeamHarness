@@ -6,7 +6,7 @@ const unknownOutcomes = new Set(['audit', 'tool_failed', 'control_stop', 'unknow
 const actionArgumentHints = new Map([
   ['ask_for_confirmation', '请提供 background、question 和至少两个非空 options。'],
   ['send_message', '请指定 targets 或 reply_to；协商时提供 type 和主题。'],
-  ['broadcast', '请指定 audience=user 或 team，type 为 chat、update 或 private。私信用户仅限 user，问题用 ask_for_confirmation。'],
+  ['broadcast', '请指定 audience=user 或 team，type 为 chat、update 或 private，subject 填简短标题，text 填正文。私信用户仅限 user，问题用 ask_for_confirmation。'],
 ]);
 
 const workspacePath = {type: 'string',

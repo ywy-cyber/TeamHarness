@@ -104,7 +104,7 @@ function MessageRow({ entry, onOpen }: { entry: StreamEntry; onOpen?: () => void
   return (
     <article {...theme} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2 border-b border-border py-2",
       user && "my-1 rounded-md border border-black/20 bg-black/5 px-2.5 dark:border-white/40 dark:bg-black/25",
-      theme && "my-1 rounded-sm px-2.5", theme && (progress ? 'ms-7 sm:ms-10' : direct ? 'ms-4' : 'ms-0'))}>
+      theme && "my-1 rounded-sm px-2.5", theme && (direct ? 'ms-7 sm:ms-10' : progress ? 'ms-4' : 'ms-0'))}>
       <Marker aria-hidden="true" className={cn("agent-identity mt-0.5 size-3.5 text-muted-foreground", user && "text-primary")} />
       <div className="min-w-0">
         <header className="mb-1 flex flex-wrap items-baseline gap-x-3 text-[11px] text-muted-foreground">

@@ -199,7 +199,7 @@ test(`Responses ${failure} after a committed broadcast reaches monitoring withou
       assert(actor);
       calls.set(actor, (calls.get(actor) ?? 0) + 1);
       if (calls.get(actor) === 1) {
-        respond(response, 'openai-responses', 'broadcast', {audience: 'user', text: `committed by ${actor}`});
+        respond(response, 'openai-responses', 'broadcast', {audience: 'user', type: 'update', subject: '提交记录', text: `committed by ${actor}`});
         return;
       }
       assert(calls.get(actor) === 2 || (actor === 'A' && calls.get(actor) === 3));
@@ -384,7 +384,7 @@ test(`${api} SSE delivers peer reply ${liveReply ? 'after the generated tool' : 
           assert.match(outputText(outputFor(finalId)), /已完成/);
           assert.equal(toolOutputs.filter(message => (message.call_id ?? message.tool_call_id) === finalId).length, 1);
           await delivered.promise;
-          send('broadcast', {audience: 'user', text: '合成同步点'});
+          send('broadcast', {audience: 'user', type: 'update', subject: '同步', text: '合成同步点'});
         } else {
           if (actor === 'C') assert(!seen.includes(privateText) && !seen.includes(privatePoint) && !seen.includes(replyText));
           send(...stop);

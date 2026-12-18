@@ -156,7 +156,7 @@ fn format_message(input: &Value) -> Result<Value, String> {
     if ["audience", "targets", "reply_to"].iter().filter(|key| fields.contains_key(**key)).count() != 1 {
         return Err("arguments".into());
     }
-    if ["type", "subject", "references", "evidence"].iter().any(|key| fields.contains_key(*key)) {
+    if ["audience", "type", "subject", "references", "evidence"].iter().any(|key| fields.contains_key(*key)) {
         let mut content = json!({});
         for key in ["type", "subject", "text", "references", "evidence"] {
             if let Some(value) = fields.remove(key) { content[key] = value; }
@@ -173,7 +173,7 @@ fn format_message(input: &Value) -> Result<Value, String> {
         }
         if !valid_type ||
             content["text"].as_str().is_none_or(|text| text.trim().is_empty()) ||
-            (content.get("subject").is_some() || (!broadcast && !fields.contains_key("reply_to"))) &&
+            (content.get("subject").is_some() || !fields.contains_key("reply_to")) &&
             content["subject"].as_str().is_none_or(|text| text.trim().is_empty() || text.len()>512) {
             return Err("arguments".into());
         }

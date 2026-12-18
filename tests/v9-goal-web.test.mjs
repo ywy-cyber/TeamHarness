@@ -231,9 +231,11 @@ test('structured reports render only on agent messages and preserve unknown JSON
     assert(!html.includes('&quot;subject&quot;'));
   }
   assert.match(row('user', report), /&quot;subject&quot;/);
-  assert.match(row('speech', report), /ms-7.*消息详情/s);
+  assert.match(row('speech', report), /ms-4.*消息详情/s);
+  assert.match(row('direct', report), /ms-7 sm:ms-10.*消息详情/s);
   assert.match(row('speech', {...report, type:'chat'}), /ms-0.*G-0001 独立复核进展/s);
-  assert.match(row('speech', {type:'chat',text:'你好'}), /聊天.*你好/);
+  assert.match(row('speech', {type:'chat',text:'你好'}), /聊天.*<strong[^>]*>聊天消息.*你好/);
+  assert.match(row('speech', {type:'update',text:'已完成'}), /进展.*<strong[^>]*>工作进展.*已完成/);
   assert.match(row('speech', {...report, extra:1}), /&quot;extra&quot;/);
   assert.match(row('speech', {...report, evidence:[null]}), /&quot;evidence&quot;/);
 });
@@ -251,6 +253,15 @@ test('event filters combine categories, participants and dispatch goals, one sel
   assert.deepEqual(kinds([], '/goal G-0001\n/goal G-0002'), ['speech','direct','user']);
   assert.deepEqual(filterEvents(state, [], '@A @B\n/goal G-0001 G-0002\n@unknown').invalid, [1,2,3]);
   assert.deepEqual(kinds([], '@A /goal G-0001'), []);
+});
+
+test('question tab highlights only unanswered questions', () => {
+  const panel = questions => renderToStaticMarkup(createElement(WorkTrace, {
+    state: {questions, participants: [], messages: []},
+  }));
+  const answered = {answer: '自行判断'};
+  assert.match(panel([{}, answered, {}]), /问题.*motion-safe:animate-pulse.*>2<span[^>]*> 个待处理问题/s);
+  assert.doesNotMatch(panel([answered]), /待处理问题|motion-safe:animate-pulse/);
 });
 
 test('goal controls work without tasks', () => {
