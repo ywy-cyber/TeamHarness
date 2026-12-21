@@ -1,6 +1,9 @@
 /*
 !/.gitignore
 !/README.md
+!/Dockerfile
+!/.dockerignore
+!/.gitlab-ci.yml
 !/package.json
 !/package-lock.json
 !/configs/

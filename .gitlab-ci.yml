@@ -1,0 +1,18 @@
+package:log-review:
+  stage: build
+  image: portus.in.chaitin.net/library/docker:buildx
+  tags: [docker, network]
+  when: manual
+  script:
+    - export IMAGE="teamharness-log-review:${CI_COMMIT_SHORT_SHA}"
+    - docker buildx build --platform linux/amd64 --load --tag "$IMAGE" .
+    - docker run --rm --network none "$IMAGE" --check
+    - docker save "$IMAGE" -o teamharness.tar
+    - gzip -1 teamharness.tar
+    - sha256sum teamharness.tar.gz > teamharness.tar.gz.sha256
+  artifacts:
+    name: teamharness-log-review-$CI_COMMIT_SHORT_SHA
+    expire_in: 3 days
+    paths:
+      - teamharness.tar.gz
+      - teamharness.tar.gz.sha256

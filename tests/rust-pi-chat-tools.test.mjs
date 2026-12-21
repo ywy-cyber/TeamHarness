@@ -29,6 +29,10 @@ for (const crate of crates) {
 
 test('HTTP chat uses default Pi and Rust for query, explicit speech and idle', {timeout: 30_000}, context =>
   chat(context, true));
+test('creating a conversation and adding an unrelated library agent leave the active run intact', {timeout: 30_000}, context =>
+  chat(context, true, undefined, false, 'C'));
+test('changing the running agent still invalidates its scope with a specific reason', {timeout: 30_000}, context =>
+  chat(context, true, undefined, false, 'A'));
 test('empty optional-tool allowlist preserves required tools, explicit speech and idle', {timeout: 30_000}, context =>
   chat(context, false));
 test('automatic compaction persists the retained suffix across removal and rejoin', {timeout: 30_000}, context =>
@@ -38,7 +42,7 @@ for (const mode of ['interactive', 'acceptance', 'async', 'exhausted']) {
   test(`goal confirmation through HTTP and Pi: ${mode}`, {timeout: 30000}, context => chat(context, true, mode));
 }
 
-async function chat(context, allowView, mode, compact = false) {
+async function chat(context, allowView, mode, compact = false, changeCatalog) {
   const exhausted = mode === 'exhausted';
   const acceptance = mode === 'acceptance' || exhausted;
   const background = mode === 'async';
@@ -106,6 +110,17 @@ async function chat(context, allowView, mode, compact = false) {
         assert(raw.includes('condensed marker'));
       }
       const index = calls.push(body) - 1;
+      if (changeCatalog === 'C' && index === 0) {
+        const created = await fetch(`http://${address}/api/v2/conversations`, {method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({title: 'Parallel session', agents: ['A'], permission_mode: 'read-only'})});
+        assert.equal(created.status, 200, await created.text());
+      }
+      if (changeCatalog && index === 1) {
+        const catalog = new Store(file);
+        try { catalog.put(`agent-library:${changeCatalog}:2`, {id: changeCatalog, version: 2, profile: 'local', prompt: 'changed'}); }
+        finally { catalog.close(); }
+      }
       assert.equal(body.model, 'g86-local');
       assert.equal(body.stream, true);
       if (!mode && allowView && index >= steps.length) {
@@ -221,10 +236,16 @@ async function chat(context, allowView, mode, compact = false) {
         headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: '/goal answer Q-0001 "选乙并继续"'})});
       assert.equal(answer.status, 200, await answer.text());
     }
-    if (errors.length || (calls.length === steps.length && !state.running.length && !state.queued.length)) break;
+    if (errors.length || ((changeCatalog || calls.length === steps.length) && !state.running.length && !state.queued.length)) break;
     await sleep(20);
   }
   assert.deepEqual(errors, [], diagnostics);
+  if (changeCatalog === 'A') {
+    assert.match(diagnostics, /dispatch_needs_check id=1 reason=tool_permission/);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(state.messages.map(message => message.kind), ['user']);
+    return;
+  }
   assert.equal(calls.length, steps.length, diagnostics);
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.queued, []);

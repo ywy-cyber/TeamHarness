@@ -20,6 +20,8 @@
 | 接入脚本、排查运行状态 | [HTTP 与 CLI](docs/API.md) · [运行时与存储](docs/runtime-boundaries.md) |
 | 组织可复现的独立测试 | [验收流程](docs/acceptance-campaign.md) · [题库](tests/manual-acceptance-cases.md) |
 
+离线防御评估：[10 名 DeepSeek 成员的日志审查镜像](docs/log-review.md)。
+
 ## 首次安装
 
 以下命令在仓库根目录执行，使用 Node.js 24、npm、pnpm 和支持 Rust 2024 edition 的稳定版 Cargo。Rust 服务提供静态页面和 API，Node 运行 Pi worker。只在受信任的本机使用，不要把服务直接暴露给公网。

@@ -190,7 +190,7 @@ export function openContextReader(file, {id, generation, owner, operation}) {
       if (typeof overrides.reasoning_effort === 'string') role.reasoning_effort = overrides.reasoning_effort;
     }
     return {agent, saved: Boolean(savedId), activeProfile: get('active-profile'), role,
-      libraryIds: library ? [...library.keys()] : []};
+      libraryIds: library.has(agent) ? [agent] : []};
   }
 
   return {

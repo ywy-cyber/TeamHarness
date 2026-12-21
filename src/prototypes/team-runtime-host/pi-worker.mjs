@@ -97,9 +97,7 @@ try {
   };
   const requireCurrent = () => {
     controller.signal.throwIfAborted();
-    const current = isCurrent();
-    if (current === undefined) throw currentUnknown();
-    if (!current) throw new Error('tool_permission');
+    if (!gateCurrent()) throw new Error('tool_permission');
   };
   let gateScopeFailure;
   const gateCurrent = () => {
@@ -166,6 +164,7 @@ try {
     const currentModel = reader.readModelScope();
     if (JSON.stringify(currentModel) !== modelSnapshot ||
       JSON.stringify(candidateProvider(providerFile, currentModel)) !== settingsSnapshot) {
+      gateScopeFailure = 'tool_permission';
       throw new Error('tool_permission');
     }
   };
