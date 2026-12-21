@@ -142,6 +142,17 @@ fn side_effect_tool(name: &str) -> bool {
         "broadcast" | "send_message" | "stop_working" | "ask_for_confirmation")
 }
 
+fn settle_payment_rejections(db: &Database, team: &str) -> Result<(), String> {
+    db.immediate(|| {
+        db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=? WHERE team_id=? AND state='error'
+            AND agent IN (SELECT agent FROM team_dispatch WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason')='http_402')
+            AND NOT EXISTS (SELECT 1 FROM team_dispatch d WHERE d.agent=ledger_agent_state.agent AND d.status='needs_check'
+                AND json_extract(d.context,'$.needsCheckReason') IS NOT 'http_402')", &[Integer(now()), Text(team)])?;
+        db.run(c"UPDATE team_dispatch SET status='finished',context=json_set(json_remove(context,'$.needsCheckReason'),'$.goalFailure','http_402')
+            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason')='http_402'", &[])
+    })
+}
+
 fn needs_check_reason(reason: Option<&str>) -> &str {
     reason.filter(|reason| !reason.is_empty() && reason.len() <= 64 &&
         reason.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
@@ -673,8 +684,6 @@ impl Host<'_> {
         })
     }
 
-    /// 有副作用的已知失败：派发收尾，写一条可查询的系统错误（含 worker 自述的码）。
-    /// 不再保留 needs_check——副作用已由宿主记录，重放与否不应靠猜。
     fn finish_failed(&self, id: i64, status: &str, reason: &str, run: Option<&trace::Run>)
         -> Result<(), String>
     {
@@ -701,7 +710,9 @@ impl Host<'_> {
                 VALUES (?,?,'idle',?) ON CONFLICT(team_id,agent) DO UPDATE SET
                 state='idle', updated_at=excluded.updated_at",
                 &[Text(self.team()), Text(&agent), Integer(at)])?;
-            let summary = format!("{agent} 运行失败：{reason}");
+            let summary = if reason == "http_402" {
+                format!("{agent} 运行失败：供应商拒绝请求（HTTP 402 Payment Required），请检查密钥余额或计费状态后重试。")
+            } else { format!("{agent} 运行失败：{reason}") };
             let indexed = format!("system\n{agent}\n{reason}\n{summary}");
             let payload = json!({"agent":agent, "error":reason, "status":status, "dispatch_id":id,
                 "session":session}).to_string();
@@ -800,10 +811,9 @@ impl Host<'_> {
                 Some(Some(PiReceipt::Failed {status, reason})) => Some((status.clone(), reason.clone())),
                 _ => None,
             };
-            // 只有"有宿主可见副作用"的已知失败才收尾；纯尝试失败仍留给人工核对。
             let run = self.runs.get(&id).cloned();
             let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
-                && (self.side_effects.contains(&id) || reason == "tool_timeout"));
+                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "http_402")));
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");
                 self.finish_failed(id, status, reason, run.as_ref())?;
@@ -1041,6 +1051,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         emit(json!({"event":"session_config_invalid","session":host.session(),"error":error}));
     }
     async_tools::interrupt(&host.db, host.generation, true)?;
+    settle_payment_rejections(&host.db, host.team())?;
     if host.operations_pi.is_some() {
         host.db.immediate(|| goals::reconcile_reports(&host.db, host.team(), host.generation, None))?;
     }

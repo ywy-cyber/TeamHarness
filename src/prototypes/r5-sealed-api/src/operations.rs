@@ -172,8 +172,13 @@ pub fn offline_member_tools() -> Value {
 pub fn check_queue(db: &Database) -> Result<(), Failure> {
     let seals = read_json(db, "SELECT value FROM records WHERE key='fixture:r5-sealed'")?;
     if !seals.is_empty() { return Err(storage("sealed database cannot be used as a writer")); }
-    let outstanding = read_json(db, "SELECT json_object('status',status,'count',count(*)) FROM team_dispatch
-        WHERE status NOT IN ('finished','discarded') GROUP BY status ORDER BY status")?;
+    let outstanding = read_json(db, "SELECT json_object('status',status,'count',count(*)) FROM team_dispatch d
+        WHERE status NOT IN ('finished','discarded')
+        AND NOT (status='needs_check' AND json_extract(context,'$.needsCheckReason') IS 'http_402')
+        AND NOT (status='pending' AND EXISTS (SELECT 1 FROM team_dispatch prior
+            WHERE prior.agent=d.agent AND prior.generation=d.generation AND prior.id<d.id
+            AND prior.status='needs_check' AND json_extract(prior.context,'$.needsCheckReason') IS 'http_402'))
+        GROUP BY status ORDER BY status")?;
     if !outstanding.is_empty() {
         return Err(storage(format!("operator must reconcile nonterminal dispatches before startup: {outstanding:?}")));
     }

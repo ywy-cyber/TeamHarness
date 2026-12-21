@@ -67,13 +67,23 @@ fn save(db: &Database, goal: &Value) -> Result<(),String> {
 }
 
 fn validate(db: &Database, team: &str, goal: &Value) -> Result<(),String> {
-    if db.integer(c"SELECT 1 FROM json_each(?) a WHERE NOT EXISTS (
-        SELECT 1 FROM ledger_roster WHERE team_id=? AND active=1 AND agent=a.value)
-        OR EXISTS (SELECT 1 FROM records WHERE key='agent-reception:'||a.value AND json_extract(value,'$.blocked')=1)
-        OR EXISTS (SELECT 1 FROM team_dispatch WHERE agent=a.value AND status='needs_check') LIMIT 1",
-        &[Text(&goal["agents"].to_string()),Text(team)])?.is_some() {
-        return Err("Goal: 成员不存在、暂停接收或仍有待核对的派发".into());
+    let issues = decode(db.text(c"SELECT json_group_array(json_array(a.value, CASE
+        WHEN NOT EXISTS (SELECT 1 FROM ledger_roster WHERE team_id=? AND active=1 AND agent=a.value) THEN '成员不存在'
+        WHEN EXISTS (SELECT 1 FROM records WHERE key='agent-reception:'||a.value AND json_extract(value,'$.blocked')=1) THEN '暂停接收'
+        END,d.id,json_extract(d.context,'$.needsCheckReason')))
+        FROM json_each(?) a LEFT JOIN team_dispatch d ON d.agent=a.value AND d.status='needs_check'",
+        &[Text(team),Text(&goal["agents"].to_string())])?)?;
+    let mut errors = vec![];
+    for row in issues.as_array().ok_or("invalid members")? {
+        let agent = row[0].as_str().ok_or("invalid member")?;
+        if let Some(problem) = row[1].as_str() {
+            errors.push(format!("{agent}：{problem}"));
+        } else if let Some(id) = row[2].as_i64() {
+            let reason = super::needs_check_reason(row[3].as_str());
+            errors.push(format!("{agent}：派发 #{id} 待核对（{reason}）"));
+        }
     }
+    if !errors.is_empty() { return Err(format!("Goal: {}",errors.join("；"))); }
     Ok(())
 }
 
@@ -898,6 +908,17 @@ mod tests {
         assert_eq!(goal(&db)["member_status"], json!({"A":"done","B":"pending"}));
         send(&db, "/goal cancel G-0001").unwrap();
         assert_eq!(goal(&db)["member_status"], json!({"A":"done"}));
+    }
+
+    #[test]
+    fn payment_rejection_does_not_lock_members_or_replay_failed_work() {
+        let (_file,db)=fixture();
+        send(&db,"/goal @A @B first goal").unwrap();
+        db.run(c"UPDATE team_dispatch SET status='needs_check',context=json_set(context,'$.needsCheckReason',CASE id WHEN 1 THEN 'http_402' ELSE 'unknown_outcome' END)",&[]).unwrap();
+        super::super::settle_payment_rejections(&db,"t").unwrap();
+        assert_eq!(db.text(c"SELECT status||':'||json_extract(context,'$.goalFailure') FROM team_dispatch WHERE id=1",&[]).unwrap(),"finished:http_402");
+        send(&db,"/goal @A next").unwrap();
+        assert_eq!(send(&db,"/goal @B next").unwrap_err(),"Goal: B：派发 #2 待核对（unknown_outcome）");
     }
 
     #[test]

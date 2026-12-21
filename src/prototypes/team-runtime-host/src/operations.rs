@@ -82,7 +82,11 @@ pub fn verify(path: &Path, identity: &str, db: &Database) -> Result<(), String> 
     }
     db.immediate(|| {
         if db.integer(c"SELECT 1 FROM records WHERE key='fixture:r5-sealed'", &[])?.is_some()
-            || db.integer(c"SELECT 1 FROM team_dispatch WHERE status NOT IN ('finished','discarded') LIMIT 1",
+            || db.integer(c"SELECT 1 FROM team_dispatch d WHERE status NOT IN ('finished','discarded')
+                AND NOT (status='needs_check' AND json_extract(context,'$.needsCheckReason') IS 'http_402')
+                AND NOT (status='pending' AND EXISTS (SELECT 1 FROM team_dispatch prior
+                    WHERE prior.agent=d.agent AND prior.generation=d.generation AND prior.id<d.id
+                    AND prior.status='needs_check' AND json_extract(prior.context,'$.needsCheckReason') IS 'http_402')) LIMIT 1",
                 &[])?.is_some()
             || db.integer(c"SELECT 1 FROM records WHERE substr(key,1,8)='session:' AND
                 (coalesce(json_extract(value,'$.status'),'') NOT IN ('idle','ended','error','paused','cancelled','interrupted')
