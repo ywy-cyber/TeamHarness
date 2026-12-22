@@ -170,8 +170,7 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
         for (const result of completed) agent.steer(result);
         if (completed.length || prepared.some(entry => entry.teamConflictCallId || entry.delivery === 'preload')) return {action: 'continue'};
       }
-      if (signal?.aborted || !message.teamInternal || message.stopReason !== 'stop' ||
-        !message.content.some(block => block.type === 'text' && block.text.trim())) return;
+      if (signal?.aborted || !message.teamInternal || message.stopReason !== 'stop') return;
       if (reminded) return {action: 'end'};
       reminded = true;
       agent.steer({role: 'user', content: [{type: 'text', text: bareFinalReminder}],
@@ -194,6 +193,7 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
       if (background) tool.markBackground(args);
     },
     afterToolCall: context => {
+      reminded = false;
       const speech = context.result.details?.channelMessage;
       if (speech) {
         channelConflict = {callId: context.toolCall.id, seq: speech};

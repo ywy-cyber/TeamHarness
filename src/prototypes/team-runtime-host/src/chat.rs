@@ -7,35 +7,21 @@ fn mention_boundary(character: char) -> bool {
     character.is_whitespace() || matches!(character, ',' | '，' | ';' | '；')
 }
 
-fn greeting(text: &str) -> bool {
-    let text = text.trim().trim_end_matches(|character: char|
-        character.is_whitespace() || "!！.。~～".contains(character));
-    matches!(text.to_lowercase().as_str(), "你好" | "您好" | "你们好" | "大家好" | "嗨" | "哈喽" |
-        "哈啰" | "早上好" | "下午好" | "晚上好" | "hi" | "hello" | "hey" | "good morning" |
-        "good afternoon" | "good evening")
-}
-
 pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run: bool) -> Result<Value, String> {
     let body = body.trim();
     if body.is_empty() || body.starts_with('/') || body.encode_utf16().count() > 20_000 {
         return Err("expected nonempty ordinary chat up to 20000 UTF-16 units".into());
     }
     let mut mentions = Vec::new();
-    let mut plain = String::new();
     for chunk in body.split_inclusive(mention_boundary) {
         if let Some(candidate) = chunk.strip_prefix('@') {
             let length = candidate.find(|character: char| !character.is_alphanumeric() && character != '_' && character != '-')
                 .unwrap_or(candidate.len());
             if length > 0 {
                 mentions.push(candidate[..length].to_lowercase());
-                plain.push(' ');
-                plain.push_str(&candidate[length..]);
-                continue;
             }
         }
-        plain.push_str(chunk);
     }
-    let mode = if greeting(&plain) { "greeting" } else { "user_chat" };
     db.immediate(|| {
         if db.integer(GENERATION, &[])?.unwrap_or(0) != expected {
             return Err("control_stop".into());
@@ -46,7 +32,7 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
         if agents.is_empty() { return Err("empty roster".into()); }
         let everyone = mentions.iter().any(|name| name == "all");
         let interrupted: Vec<_> = agents.iter()
-            .filter(|agent| run && (everyone || mentions.contains(&agent.to_lowercase()))).collect();
+            .filter(|agent| run && (everyone || mentions.contains(&agent.to_lowercase()))).cloned().collect();
         let global_stop = interrupted.len() == agents.len();
         let generation = if global_stop {
             expected.checked_add(1).filter(|value| *value <= MAX_SAFE).ok_or("generation overflow")?
@@ -65,7 +51,11 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
         let message = json!({"seq":message_seq,"id":id,"team_id":team,"kind":"user","source":"user",
             "targets":agents,"task_id":null,"event_id":null,"reply_to":null,"points":[],"body":body,
             "created_at":now,"external_id":null});
-        let payload = json!({"message":message,"deferred":!run,"interruptedAgents":interrupted}).to_string();
+        let busy = if interrupted.is_empty() || global_stop { json!([]) } else {
+            serde_json::from_str::<Value>(&db.text(c"SELECT json_group_array(DISTINCT agent) FROM team_dispatch
+                WHERE generation=? AND status='claimed'", &[Integer(generation)])?).map_err(|error| error.to_string())?
+        };
+        let payload = json!({"message":message,"deferred":!run,"interruptedAgents":interrupted,"busyAgents":busy}).to_string();
         let summary = "user 在群聊发言";
         let indexed = format!("user\n{id}\nuser\n{}\n{body}\n{summary}", agents.join(" "));
         db.run(c"INSERT INTO stream(team_id,kind,ref_id,source,summary,index_text,payload,at)
@@ -97,10 +87,13 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
             }
         }
         if run {
-            for agent in &agents {
-                let delivery = if interrupted.contains(&agent) { crate::delivery::Delivery::Interrupt }
-                    else { crate::delivery::Delivery::Preload };
-                crate::delivery::enqueue(db, generation, agent, delivery, json!({"chatSeq":seq,"replyMode":mode}))?;
+            let (recipients, delivery) = if interrupted.is_empty() {
+                (&agents, crate::delivery::Delivery::Preload)
+            } else {
+                (&interrupted, crate::delivery::Delivery::Interrupt)
+            };
+            for agent in recipients {
+                crate::delivery::enqueue(db, generation, agent, delivery, json!({"chatSeq":seq,"replyMode":"user_chat"}))?;
             }
         }
         Ok(json!({"event":"chat_accepted","generation":generation,"chatSeq":seq,

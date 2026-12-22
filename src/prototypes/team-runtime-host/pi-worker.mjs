@@ -216,7 +216,7 @@ try {
     }
   }
   const nativeChat = useProvider && (operation !== undefined ||
-    ['greeting', 'user_chat', 'peer_message', 'manual_run'].includes(replyMode));
+    ['user_chat', 'peer_message', 'manual_run'].includes(replyMode));
   const terminal = nativeChat ? 'stop_working' : 'fixture_stop';
   const providerFailure = observeProviderRejection();
   const tools = nativeChat ? chatTools({grantedTools,
@@ -374,10 +374,7 @@ try {
   const result = await piAgentKernel.execute(settings, runPrompt, {
     signal: controller.signal,
     persistedCount: history.messages.length,
-    messages: [...history.messages, ...preloadNext(true), ...(replyMode === 'peer_message' ? [{
-      role: 'user', content: [{type: 'text', text: '这是队友消息触发的轮次。无需向用户发言时，处理后调用 stop_working。'}],
-      timestamp: Date.now(),
-    }] : [])],
+    messages: [...history.messages, ...preloadNext(true)],
     preloadNext,
     onContextInput(messages) {
       if (!operation) return;
@@ -409,7 +406,7 @@ try {
     ...(background ? {preloadToolResults} : {}),
     terminalTools: [terminal],
     ...(nativeChat ? {
-      bareFinalReminder: '重要信息请显式调用 broadcast（audience=user）告知用户，否则调用 stop_working。',
+      bareFinalReminder: '[Harness] 请调用 stop_working 进入空闲状态。若仍有工作请继续；尚未向用户发送的必要答复请先用 broadcast 发送。',
     } : {}),
     ...(useProvider ? {
       onProviderResponse: providerFailure.response,

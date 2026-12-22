@@ -19,7 +19,8 @@ export function modeLabel(mode: string) {
   return MODE_LABELS[mode] ?? mode;
 }
 
-export function SessionPermissionDialog({sessionId, workspace, onClose}: {
+export function SessionPermissionDialog({sessionId, workspace, onClose, deleteControl}: {
+  deleteControl?: React.ReactNode;
   sessionId: string; workspace?: string | null; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -81,7 +82,10 @@ export function SessionPermissionDialog({sessionId, workspace, onClose}: {
       className="settings-dialog">
       <div className="settings-dialog-header">
         <h2 id="session-permission-title">会话设置</h2>
-        <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => dialog.current?.close()}>关闭</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!saving && deleteControl}
+          <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={() => dialog.current?.close()}>关闭</Button>
+        </div>
       </div>
       {permission ? (
         <>

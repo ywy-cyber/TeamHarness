@@ -30,6 +30,9 @@ pub fn admit(host: &Host<'_>, frame: &Value) -> Result<Value, String> {
         SPACE.is_match(character.encode_utf8(&mut buffer))
     });
     let operation = frame["op"].as_str().ok_or("expected user command operation")?;
+    if operation == "compact" {
+        return member_commands::compact(host, raw);
+    }
     if operation == "commander_permission" {
         return member_commands::commanders(host, raw);
     }

@@ -287,6 +287,15 @@ async function providerTests(test, settings) {
         transport: reply('## Goal\nmanual checkpoint')};
       const pinned = agent => ContextLog.active(store.database, agent).harnessSnapshot;
       await assert.rejects(history.compact(settings, {...options, beforeCommit() { throw new Error('cancelled'); }}), /cancelled/);
+      await assert.rejects(history.compact({...settings, api: 'openai-responses'}, {...options,
+        transport: async () => Response.json({error: {message: '密钥欠费', key: 'injected-test-key'}},
+          {status: 402, statusText: 'Payment Required'})}), error => {
+        assert.equal(error.code, 'http_402');
+        assert.match(error.providerDetail, /密钥欠费/);
+        assert.doesNotMatch(error.providerDetail, /injected-test-key/);
+        return true;
+      });
+      assert.equal(history.metadata().checkpoint_count, 0);
       assert.equal(pinned('A').version, 1);
       assert.equal((await history.compact(settings, options)).status, 'compacted');
       assert.deepEqual(pinned('A'), options.harnessSnapshot());

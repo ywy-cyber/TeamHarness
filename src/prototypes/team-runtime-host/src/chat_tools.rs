@@ -437,7 +437,6 @@ fn static_code(error: &str) -> &'static str {
         "targets" => "targets",
         "tool_permission" => "tool_permission",
         "prompt_target_missing" => "prompt_target_missing",
-        "greeting_reply_required" => "greeting_reply_required",
         "goal_report_required" => "goal_report_required",
         "control_stop" => "control_stop",
         "permission" => "permission",
@@ -584,25 +583,21 @@ fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &
 
 fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, background: bool) -> Result<Value, String> {
     let fields = args.as_object().ok_or("arguments")?;
-    if fields.len() != 1 ||
+    if fields.keys().any(|key| !matches!(key.as_str(), "reason" | "silent")) ||
+        fields.get("silent").is_some_and(|value| !value.is_boolean()) ||
         args["reason"].as_str().is_none_or(|reason| reason.trim().is_empty() || reason.contains('\0') || reason.len() > 20_000) {
         return Err("arguments".into());
     }
     let db = &host.db;
-    let prefix = format!("r4:{dispatch}:");
-    if db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND json_extract(context,'$.replyMode')='greeting'
-        AND NOT EXISTS (SELECT 1 FROM ledger_message WHERE team_id=? AND source=? AND kind='speech'
-            AND substr(external_id,1,length(?))=?)", &[Integer(dispatch), Text(host.team()), Text(actor),
-        Text(&prefix), Text(&prefix)])? == Some(1) {
-        return Err("greeting_reply_required".into());
-    }
     if background {
         return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
     }
     crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
-    let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
-    let publication = broadcast(host, dispatch, actor, call_id,
-        &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;
+    let publication = if args["silent"] == true { None } else {
+        let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
+        Some(broadcast(host, dispatch, actor, call_id,
+            &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?)
+    };
     let at = now();
     db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at) VALUES(?,?,'idle',?)
@@ -612,7 +607,8 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
         'inbox_cursor',inbox_cursor,'state',state,'updated_at',updated_at)
         FROM ledger_agent_state WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     let mut result: Value = serde_json::from_str(&state).map_err(|error| error.to_string())?;
-    result["id"] = publication["id"].clone();
+    if let Some(message) = publication { result["id"] = message["id"].clone(); }
+    else { result["silent"] = json!(true); }
     Ok(result)
 }
 

@@ -49,6 +49,57 @@ pub(super) fn query(host: &Host<'_>, operation: &str) -> Result<Value, String> {
     })
 }
 
+pub(super) fn compact(host: &Host<'_>, text: &str) -> Result<Value, String> {
+    let usage = "用法：/compact @成员1, @成员2";
+    let members = roster(host)?;
+    let mut targets = Vec::new();
+    for arg in text.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，'))
+        .skip(1).filter(|arg| !arg.is_empty())
+    {
+        let agent = arg.strip_prefix('@').filter(|name| !name.is_empty()).ok_or(usage)?;
+        if !members.iter().any(|name| name == agent) {
+            return Err(format!("not_found: 队伍中没有 {agent}"));
+        }
+        if !targets.contains(&agent) {
+            targets.push(agent);
+        }
+    }
+    if targets.is_empty() { return Err(usage.into()); }
+    let mut results = Vec::new();
+    for agent in targets {
+        let result = match crate::context_ops::compact(host, &json!({"agent":agent})) {
+            Ok(result) => json!({"agent":agent, "status":result["status"]}),
+            Err(error) => json!({"agent":agent, "status":"failed", "error":error}),
+        };
+        let summary = match result["status"].as_str() {
+            Some("compacted") => {
+                results.push(result);
+                continue;
+            }
+            Some("not_needed") => format!("@{agent} 暂无可压缩的历史，未创建检查点"),
+            _ => {
+                let error = result["error"].as_str().unwrap_or("未知错误");
+                let code = error.split(':').next().unwrap_or_default();
+                let reason = match code {
+                    "http_401" => "HTTP 401：认证失败，请检查供应商 API Key",
+                    "http_402" => "HTTP 402：请检查供应商余额和额度",
+                    "session_busy" => "成员正在运行或有待处理派发",
+                    "agent_blocked" => "成员已暂停活动",
+                    _ => code,
+                };
+                format!("@{agent} 上下文压缩失败：{reason}")
+            }
+        };
+        host.db.immediate(|| {
+            let transaction = Transaction {db: &host.db, team: host.team(), at: now()};
+            transaction.stream("system", "compact", "", "", &summary, agent,
+                json!({"agent":agent,"status":result["status"]}))
+        })?;
+        results.push(result);
+    }
+    Ok(json!({"kind":"compact","results":results,"dispatched":false,"deferred":false,"stopped":[]}))
+}
+
 pub(super) fn commanders(host: &Host<'_>, text: &str) -> Result<Value, String> {
     let mut args = text.split_whitespace().skip(1).peekable();
     let revoke = args.peek() == Some(&"revoke");

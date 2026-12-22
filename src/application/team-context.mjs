@@ -56,6 +56,7 @@ export class TeamContext {
         available();
         ensure(JSON.stringify(this.settingsForAgent(agent)) === settingsSnapshot, 'conflict',
           '摘要生成期间模型配置改变，未提交压缩');
+        this.store.database.prepare('DELETE FROM records WHERE key=?').run(`context-usage:${agent}`);
       },
     });
     if (result.status === 'compacted') this.ledger.writeStream({kind: 'context_compacted', source: 'harness',

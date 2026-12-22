@@ -31,7 +31,7 @@ static HTTPS_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[^\s/
 
 static COLOR_AGENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").unwrap());
 
-fn color_agent(id: &str) -> bool {
+pub(crate) fn color_agent(id: &str) -> bool {
     COLOR_AGENT_ID.is_match(id) && !["user", "system", "harness"].iter().any(|reserved| id.eq_ignore_ascii_case(reserved))
 }
 

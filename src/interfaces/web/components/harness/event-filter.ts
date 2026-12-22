@@ -1,5 +1,5 @@
 import type { DirectMessage, HarnessState } from "@/lib/harness-api";
-import { labels, parseReport } from "./message-content";
+import { labels, parseReport } from "./message-filter";
 
 export const channels: Record<string, string> = {
   user: "用户消息", speech: "向用户广播", team_broadcast: "团队广播", private_user: "私信用户",

@@ -6,6 +6,8 @@ import { ArrowLeft, Bot, Brain, RefreshCw, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { ConversationRow } from "./chat-stream";
+import { MessageCheckboxes } from "./message-checkboxes";
+import { agentMessages, agentProcesses, agentMessageCategory, processCategory } from "./message-filter";
 import { conversationApi, isAgentTranscript, type AgentTranscript, type AgentTranscriptPage, type TranscriptEntry } from "@/lib/harness-api";
 import { applyTranscriptDelta } from "@/lib/transcript-delta";
 import { locateMessage, mergeTranscript, processKey, transcriptTimeline, type MessageTarget } from "@/lib/transcript-location";
@@ -83,6 +85,8 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
   const [locating, setLocating] = useState(Boolean(target));
   const located = useRef(false);
   const [highlight, setHighlight] = useState("");
+  const [messages, setMessages] = useState<readonly typeof agentMessages[number][]>(agentMessages);
+  const [processes, setProcesses] = useState<readonly typeof agentProcesses[number][]>(agentProcesses);
   const anchor = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -160,7 +164,7 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
   useEffect(() => {
     const element = viewport.current;
     if (element && follow.current) element.scrollTop = element.scrollHeight;
-  }, [transcript]);
+  }, [transcript, messages, processes]);
 
   useEffect(() => {
     if (highlight && anchor.current) {
@@ -202,6 +206,10 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
   };
   const runs = transcript?.runs?.length ? transcript.runs : transcript?.last_run.length ?
     [{dispatch: 0, entries: transcript.last_run}] : [];
+  const timeline = transcriptTimeline(runs, transcript?.conversation ?? []);
+  const visible = timeline.filter(({entry, dispatch}) => dispatch === undefined
+    ? messages.includes(agentMessageCategory(entry, agent)) : processes.includes(processCategory(entry)));
+  const headers = new Set<number>();
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -227,6 +235,10 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
         </div>
       </div>
 
+      <div className="terminal-gutter max-h-[28dvh] shrink-0 space-y-1 overflow-y-auto border-b border-border bg-muted/20 py-2">
+        <MessageCheckboxes label="消息" categories={agentMessages} selected={messages} onChange={setMessages} />
+        <MessageCheckboxes label="执行过程" categories={agentProcesses} selected={processes} onChange={setProcesses} />
+      </div>
       {error && (
         <div role="alert" className="flex shrink-0 items-center gap-2 py-2 text-xs text-rose-300">
           <span>{error}</span>
@@ -244,17 +256,22 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
           if (!locating) follow.current = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 64;
         }}>
           <div className="terminal-gutter py-1">
-            {!runs.length && !transcript.conversation.length && (
-              <p className="py-3 text-xs text-muted-foreground">这个 Agent 还没有看到任何消息。</p>
+            {!visible.length && (
+              <p role="status" className="py-3 text-xs text-muted-foreground">{timeline.length
+                ? "已加载的记录中没有符合筛选条件的消息。" : "这个 Agent 还没有看到任何消息。"}</p>
             )}
-            {transcriptTimeline(runs, transcript.conversation).map(({key, entry, dispatch, first}) => (
+            {visible.map(({key, entry, dispatch}) => {
+              const first = dispatch !== undefined && !headers.has(dispatch);
+              if (dispatch !== undefined) headers.add(dispatch);
+              return (
               <div key={key} {...marker(key)}>
                 {first && <h3 className="mt-2 border-t-2 border-border py-2 text-[11px] font-semibold text-muted-foreground">
                   {dispatch ? `运行 #${dispatch}` : "最近一轮运行"}
                 </h3>}
                 {dispatch === undefined ? <ConversationRow entry={entry} /> : <ProcessRow entry={entry} />}
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

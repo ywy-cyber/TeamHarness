@@ -33,7 +33,8 @@ function defaultWorkspace(catalog: ConversationCatalog | null, current: Conversa
   return "";
 }
 
-export function ConversationControls({ catalog, current, onSelect, onCreated, onChanged, libraryVersions = [] }: {
+export function ConversationControls({ catalog, current, onSelect, onCreated, onChanged, onDeleted, libraryVersions = [] }: {
+  onDeleted: (id: string) => void;
   catalog: ConversationCatalog | null;
   onChanged: (catalog: ConversationCatalog) => void;
   current: Conversation;
@@ -82,7 +83,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
 
   return (
     <div className="flex min-w-0 items-center gap-1">
-      <ConversationManager catalog={catalog} onChanged={onChanged} onSelect={onSelect} />
+      <ConversationManager catalog={catalog} onChanged={onChanged} onSelect={onSelect} onDeleted={onDeleted} />
       <select
         aria-label="切换会话"
         value={current.id}

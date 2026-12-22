@@ -271,6 +271,12 @@ test('serve-operations pins the approved workspace root and exposes real read', 
       onlineFile, onlineConfig, web, String(port), binary('team-runtime-host'),
       binary('sqlite-manual-dispatch'), '--pi-node', realpathSync(process.execPath)], env);
     assert.equal(service.address, `127.0.0.1:${port}`);
+    const savedSession = await query(port, '/conversations', 'POST', {title:'Rename test',agents:['A'],permission_mode:'read-only'});
+    const rename = (previous, id) => query(port, '/agent-library', 'PATCH', {previous, id});
+    assert.equal((await rename('A', 'Renamed')).id, 'Renamed');
+    assert.equal((await query(port, `/conversations/${savedSession.id}/state`)).agents[0].agent, 'Renamed');
+    assert.equal((await query(port, '/conversations/default/state')).agents[0].agent, 'Renamed');
+    await rename('Renamed', 'A');
     const projection = await query(port, '/conversations/default/agents/A/settings');
     assert.equal(projection.availability, 'configured');
     assert(projection.tools.includes('read'));

@@ -3,9 +3,29 @@ import test from 'node:test';
 import {piAgentKernel} from '../src/application/agent.mjs';
 import {chatTools} from '../src/prototypes/team-runtime-host/chat-tools.mjs';
 import {goalPreload} from '../src/prototypes/team-runtime-host/context.mjs';
-import {callReply, settingsFor} from './fixtures/chat-completions.mjs';
+import {callReply, reply, settingsFor} from './fixtures/chat-completions.mjs';
 
 const stop = {reason: 'ready'};
+
+test('normal stops get a reminder, rearmed after more work', async () => {
+  const tools = chatTools({actor: 'A', grantedTools: ['broadcast', 'stop_working'], observed: () => 0,
+    request: async () => ({})});
+  const inputs = [];
+  const outcome = await piAgentKernel.execute(settingsFor(process.cwd()), 'hello', {
+    tools, terminalTools: ['stop_working'], bareFinalReminder: 'finish explicitly',
+    transport: async (_url, request) => {
+      inputs.push(JSON.parse(request.body).messages.at(-1).content);
+      if (inputs.length === 1) return reply('')();
+      if (inputs.length === 2) return callReply('broadcast', {audience: 'user', type: 'chat', subject: 'Hi', text: 'Hello'});
+      if (inputs.length === 3) return reply('done')();
+      return callReply('stop_working', stop, 'stop');
+    },
+  });
+  assert.equal(outcome.terminatedBy, 'stop_working', outcome.error);
+  assert.equal(inputs.length, 4);
+  assert.equal(inputs[1], 'finish explicitly');
+  assert.equal(inputs[3], 'finish explicitly');
+});
 
 test('preload between writes leaves both calls intact and follows both receipts', async () => {
   const pending = [];
@@ -75,7 +95,9 @@ for (const cancelled of [false, true]) {
     const tool = 'stop_working';
     const tools = chatTools({actor: 'A', grantedTools: [tool], observed: () => 0,
       request: async () => ({})});
-    assert.deepEqual(Object.keys(tools.find(item => item.name === tool).parameters.properties), ['reason']);
+    const schema = tools.find(item => item.name === tool).parameters;
+    assert.deepEqual(schema.required, ['reason']);
+    assert.equal(schema.properties.silent.type, 'boolean');
     let requests = 0;
     const outcome = await piAgentKernel.execute(settingsFor(process.cwd()), 'finish', {
       tools, terminalTools: ['stop_working'], bareFinalReminder: 'finish explicitly',

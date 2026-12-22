@@ -1,12 +1,14 @@
 "use client";
 
-import { useContext, useEffect, useRef } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { Activity, ArrowLeftRight, ChevronRight, ChevronDown, Hash } from "lucide-react";
+import { MessageCheckboxes } from "./message-checkboxes";
 
 import { clock, streamLabel, streamSummary, type HarnessState, type StreamEntry, type TranscriptEntry } from "@/lib/harness-api";
 import { cn } from "@/lib/utils";
 import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
-import { MessageContent, parseReport } from "./message-content";
+import { MessageContent } from "./message-content";
+import { messageCategories, messageCategory, parseReport, type MessageCategory } from "./message-filter";
 
 const CONVERSATION_KINDS = ["user", "speech", "private_user", "chat", "team_broadcast"];
 const DIRECT_PREVIEW_LIMIT = 100;
@@ -144,7 +146,13 @@ export function ChatStream({ state, onOpenMessage }: {
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const entries = state.stream.slice(-200);
+  const [selected, setSelected] = useState<readonly MessageCategory[]>(messageCategories);
+  const allSelected = selected.length === messageCategories.length;
+  const recent = state.stream.slice(-200);
+  const entries = allSelected ? recent : recent.filter(entry => {
+    const category = messageCategory(entry);
+    return category !== null && selected.includes(category);
+  });
   const messages = new Map(state.messages?.map(message => [message.id, message]));
   const last = entries.at(-1);
   const lastSeq = last?.seq ?? 0;
@@ -153,18 +161,13 @@ export function ChatStream({ state, onOpenMessage }: {
     const element = viewport.current;
     if (!element || (!stick.current && last?.kind !== "user")) return;
     element.scrollTop = element.scrollHeight;
-  }, [lastSeq, last?.kind]);
+  }, [lastSeq, last?.kind, selected]);
 
-  if (!entries.length) {
-    return (
-      <div className="terminal-gutter flex min-h-0 flex-1 items-start gap-2.5 py-5 text-sm text-muted-foreground">
-        <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
-        <p>输入需求开始对话。键入 <code className="text-primary">/help</code> 查看命令。</p>
-      </div>
-    );
-  }
-
-  return (
+  return <>
+    <div className="terminal-gutter border-b border-border bg-muted/20 py-2">
+      <MessageCheckboxes label="主对话消息筛选" categories={messageCategories} selected={selected}
+        count={entries.length} total={recent.length} onChange={next => { stick.current = true; setSelected(next); }} />
+    </div>
     <div
       ref={viewport}
       onScroll={(event) => {
@@ -175,6 +178,12 @@ export function ChatStream({ state, onOpenMessage }: {
       className="min-h-0 flex-1 overflow-y-auto"
     >
       <div className="terminal-gutter py-1">
+        {!recent.length ? <div className="flex items-start gap-2.5 py-5 text-sm text-muted-foreground">
+          <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
+          <p>输入需求开始对话。键入 <code className="text-primary">/help</code> 查看命令。</p>
+        </div> : !entries.length && <p role="status" className="py-6 text-center text-sm text-muted-foreground">
+          {selected.length ? `最近 ${recent.length} 条记录中没有符合筛选条件的消息` : "请勾选要显示的消息类型"}
+        </p>}
         {entries.map(entry => {
           const agent = entry.source;
           const id = entry.payload?.message_id ?? entry.payload?.message?.id ?? entry.ref_id;
@@ -186,5 +195,5 @@ export function ChatStream({ state, onOpenMessage }: {
         })}
       </div>
     </div>
-  );
+  </>;
 }

@@ -22,14 +22,14 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
     let result = if request_id.is_none() {
         Err("invalid request_id".into())
     } else if host.approved_config.is_some() && !match parsed["op"].as_str() {
-        Some("restrict_permission" | "permission_state" | "append_agent_version" | "bind_agent_role" | "patch_member_tools"
+        Some("restrict_permission" | "permission_state" | "append_agent_version" | "rename_agent" | "bind_agent_role" | "patch_member_tools"
             | "patch_reception" | "preview_context" | "compact_agent" | "context_usage"
             | "publish_conversation" | "rename_conversation" | "archive_conversation" | "conversation_config" | "set_conversation_config"
             | "patch_conversation_config" | "migrate_conversation_config" | "stop"
             | "audit_log" | "workspace_prompt_versions" | "workspace_prompt_version"
             | "rollback_workspace_prompt" | "update_workspace_prompt" | "commander_permission") => true,
         Some("goal" | "chat" | "manual_run" | "add_agent" | "remove_agent"
-            | "list_agent" | "help") => host.operations_pi.is_some(),
+            | "list_agent" | "help" | "compact") => host.operations_pi.is_some(),
         _ => false,
     }
     {
@@ -60,7 +60,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                 refresh = receipt.is_ok();
                 receipt
             }
-            Some("list_agent" | "help" | "commander_permission") => commands::admit(host, &parsed),
+            Some("list_agent" | "help" | "commander_permission" | "compact") => commands::admit(host, &parsed),
             Some("permission_state") => permission::state(host),
             Some("restrict_permission") => {
                 let patch = &parsed["patch"];
@@ -110,6 +110,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                 }
                 }
             }
+            Some("rename_agent") if host.approved_root => crate::context_ops::rename(host, &parsed),
             Some("append_agent_version") if host.approved_config.is_none() || host.approved_root =>
                 agent_library_write::append(&host.db, host.fixture, &parsed["draft"], host.approved_config),
             Some("bind_agent_role") => match parsed["agent"].as_str() {

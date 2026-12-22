@@ -4,7 +4,32 @@ import {useRef, useState} from "react";
 import {conversations, type ConversationCatalog, type Conversation} from "@/lib/harness-api";
 import {Button} from "@/components/ui/button";
 
-export function ConversationManager({catalog, onChanged, onSelect}: {
+export function DeleteConversation({session, onDeleted, disabled}: {
+  session: Conversation; onDeleted: (id: string) => void; disabled?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (session.id === "default") return null;
+  async function remove() {
+    if (busy || !window.confirm(`删除会话“${session.title}”？\n将停止该会话的工作并从列表移除。工作区文件和审计记录保留，已执行的操作不会撤销。`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await conversations.remove(session.id);
+      onDeleted(session.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setBusy(false); }
+  }
+  return <>
+    <Button type="button" size="sm" variant="destructive" disabled={busy || disabled}
+      onClick={() => void remove()}>{busy ? "正在删除…" : "删除会话"}</Button>
+    {error && <p role="alert" className="w-full text-sm text-rose-400">{error}</p>}
+  </>;
+}
+
+export function ConversationManager({catalog, onChanged, onSelect, onDeleted}: {
+  onDeleted: (id: string) => void;
   catalog: ConversationCatalog | null;
   onChanged: (catalog: ConversationCatalog) => void;
   onSelect: (session: Conversation) => void;
@@ -12,18 +37,14 @@ export function ConversationManager({catalog, onChanged, onSelect}: {
   const dialog = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [confirmId, setConfirmId] = useState<string | null>(null);
   const [titles, setTitles] = useState<Record<string, string>>({});
-  const operate = async (id: string, remove: boolean) => {
+  const rename = async (id: string) => {
     if (busy) return;
-    if (remove && confirmId !== id) return;
     setBusy(true);
     setError("");
     try {
-      if (remove) await conversations.remove(id);
-      else await conversations.rename(id, titles[id] ?? catalog?.sessions.find(session => session.id === id)?.title ?? "");
+      await conversations.rename(id, titles[id] ?? catalog?.sessions.find(session => session.id === id)?.title ?? "");
       onChanged(await conversations.list());
-      setConfirmId(null);
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusy(false); }
   };
@@ -44,14 +65,8 @@ export function ConversationManager({catalog, onChanged, onSelect}: {
           className="w-full min-w-0 border border-border bg-card px-3 py-2 font-medium disabled:border-transparent disabled:bg-transparent sm:flex-1" />
         <Button type="button" size="sm" disabled={busy} onClick={() => {onSelect(session); dialog.current?.close();}}>打开</Button>
         <Button type="button" size="sm" variant="outline" disabled={busy || session.id === "default"}
-          onClick={() => void operate(session.id, false)}>重命名</Button>
-        <Button type="button" size="sm" variant="ghost" className="text-rose-300 hover:bg-rose-400/10 hover:text-rose-200" disabled={busy || session.id === "default"}
-          onClick={() => setConfirmId(session.id)}>删除</Button>
-        {confirmId === session.id && <div role="alert" className="w-full space-y-3 space-x-2 rounded-lg border border-rose-400/20 bg-rose-400/5 p-3 text-sm text-rose-200">
-          <p>确认删除“{session.title}”？将禁止继续访问，保留审计记录；有未完成工作时拒绝删除。</p>
-          <Button variant="destructive" disabled={busy} onClick={() => void operate(session.id, true)}>确认删除</Button>
-          <Button variant="outline" disabled={busy} onClick={() => setConfirmId(null)}>取消</Button>
-        </div>}
+          onClick={() => void rename(session.id)}>重命名</Button>
+        <DeleteConversation session={session} disabled={busy} onDeleted={onDeleted} />
       </div>)}
       </div>
       {error && <p role="alert" className="text-rose-300">{error}</p>}

@@ -129,7 +129,7 @@ struct Host {
     child: Child,
     frames: Receiver<Result<Value, String>>,
     request: u64,
-    available: bool,
+    pending: Option<Value>,
 }
 
 impl Host {
@@ -179,7 +179,7 @@ impl Host {
                 }
             }
         });
-        let mut host = Self { child, frames, request: 0, available: true };
+        let mut host = Self { child, frames, request: 0, pending: None };
         host.await_frame("ready", None)?;
         Ok(host)
     }
@@ -201,7 +201,19 @@ impl Host {
     }
 
     fn control(&mut self, operation: &str, mut frame: Value) -> Reply {
-        if !self.available { return Err(("runtime_outcome_unknown", "writer disabled after lost reply".into())); }
+        if let Some(previous) = self.pending.take() {
+            let operation = previous["op"].as_str().unwrap_or_default();
+            let id = previous["request_id"].as_str();
+            let result = self.await_frame_timeout("control_result", id, Duration::ZERO)
+                .and_then(|reply| Self::validate_reply(operation, &previous, reply));
+            if let Err((code, detail)) = result {
+                if code != "runtime_rejected" {
+                    let message = format!("上次 {operation} #{} 尚未确认，本次请求未发送：{detail}", self.request);
+                    self.pending = Some(previous);
+                    return Err(("runtime_outcome_unknown", message));
+                }
+            }
+        }
         self.request += 1;
         let id = self.request.to_string();
         let result = (|| {
@@ -212,8 +224,22 @@ impl Host {
                 .map_err(|error| ("runtime_outcome_unknown", error.to_string()))?;
             let reply = self.await_frame_timeout("control_result", Some(&id),
                 if operation == "compact_agent" { Duration::from_secs(900) }
-                else if matches!(operation, "preview_context" | "context_usage") { Duration::from_secs(60) }
+                else if operation == "compact" {
+                    let count = frame["text"].as_str().unwrap_or_default().matches('@').count().max(1);
+                    Duration::from_secs(900 * count as u64)
+                }
+                else if matches!(operation, "preview_context" | "context_usage" | "rename_agent") { Duration::from_secs(60) }
                 else { Duration::from_secs(5) })?;
+            Self::validate_reply(operation, &frame, reply)
+        })();
+        if let Err(("runtime_outcome_unknown", detail)) = &result {
+            self.pending = Some(frame);
+            return Err(("runtime_outcome_unknown", format!("{operation} #{id} 回执未确认：{detail}。请先核对状态，勿重复提交。")));
+        }
+        result
+    }
+
+    fn validate_reply(operation: &str, frame: &Value, reply: Value) -> Reply {
             match reply["ok"].as_bool() {
                 Some(false) => Err(("runtime_rejected", reply["error"].as_str().unwrap_or("host rejected request").into())),
                 Some(true) if match operation {
@@ -224,6 +250,13 @@ impl Host {
                             reply["result"]["generation"].as_i64().is_some_and(|value| value >= 0))),
                     "chat" => reply["result"]["event"] == "chat_accepted",
                     "goal" => reply["result"]["kind"] == "goal" && reply["result"]["goals"].is_array(),
+                    "compact" => reply["result"]["kind"] == operation &&
+                        reply["result"]["results"].as_array().is_some_and(|results| !results.is_empty() &&
+                            results.iter().all(|item| item["agent"].is_string() && match item["status"].as_str() {
+                                Some("compacted" | "not_needed") => true,
+                                Some("failed") => item["error"].is_string(),
+                                _ => false,
+                            })),
                     "commander_permission" => reply["result"]["kind"] == operation && receipt_strings(&reply["result"]["commanders"]),
                     "add_agent" | "remove_agent" => reply["result"]["kind"] == operation
                         && reply["result"]["message"].is_object() && receipt_strings(&reply["result"]["agents"])
@@ -235,6 +268,7 @@ impl Host {
                         && reply["result"]["stopped"] == json!([])
                         && reply["result"]["deferred"] == false && reply["result"]["dispatched"] == false,
                     "restrict_permission" => reply["result"]["event"] == "permission_restricted",
+                    "rename_agent" => reply["result"]["id"] == frame["id"] && reply["result"]["previous"] == frame["agent"],
                     "append_agent_version" => reply["result"]["id"].is_string()
                         && reply["result"]["version"].as_u64().is_some_and(|version| version > 0)
                         && (reply["result"]["model"].is_object() && reply["result"]["personal_prompt"].is_string()
@@ -279,10 +313,23 @@ impl Host {
                 } => Ok(reply["result"].clone()),
                 _ => Err(("runtime_outcome_unknown", "invalid host reply".into())),
             }
-        })();
-        if result.as_ref().is_err_and(|(code, _)| *code != "runtime_rejected") { self.available = false; }
-        result
     }
+}
+
+#[test]
+fn writer_waits_for_matching_valid_late_receipt_without_replay() {
+    let child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let (send, frames) = mpsc::channel();
+    let mut host = Host {child, frames, request: 1, pending: Some(json!({"op":"chat","request_id":"1"}))};
+    let receipt = |id: &str, result: Value| Ok(json!({"event":"control_result","request_id":id,"ok":true,"result":result}));
+    send.send(receipt("0", json!({"event":"chat_accepted"}))).unwrap();
+    send.send(receipt("1", json!({}))).unwrap();
+    assert!(host.control("context_usage", json!({})).is_err());
+    assert_eq!(host.request, 1);
+    send.send(receipt("1", json!({"event":"chat_accepted"}))).unwrap();
+    send.send(receipt("2", json!({"usage":42}))).unwrap();
+    assert_eq!(host.control("context_usage", json!({})).unwrap()["usage"], 42);
+    assert_eq!(host.request, 2);
 }
 
 fn stop(host: &mut Host) -> Reply {
@@ -467,7 +514,7 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
             return stop(host).map(|receipt| json!({"kind":"stop","stopped":stopped_dispatches(&receipt),
                 "deferred":false,"dispatched":false}));
         }
-        if let Some(operation) = ["add_agent", "remove_agent", "list_agent", "help", "commander_permission"].into_iter()
+        if let Some(operation) = ["add_agent", "remove_agent", "list_agent", "help", "commander_permission", "compact"].into_iter()
             .find(|operation| name.strip_prefix('/').is_some_and(|name| name.eq_ignore_ascii_case(operation)))
         {
             if request_id.is_some() { return Err(("request_id", "聊天不支持 request_id".into())); }
@@ -700,21 +747,26 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
         {
             let id = parts[3];
             if id == "default" { return Err(("permission", "默认会话不能清理".into())); }
-            let busy = {
+            let stop_first = method == "DELETE" && body == json!({"stop":true});
+            if stop_first {
+                let session = sessions.get_mut(id).ok_or_else(missing)?;
+                session.file.check()?;
+                stop(&mut session.host)?;
+            } else {
                 let session = sessions.get(id).ok_or_else(missing)?;
                 session.file.check()?;
                 let db = Database::open_live_reader(&session.file.path).map_err(storage)?;
                 db.read("BEGIN").map_err(storage)?;
-                read_json(&db, "SELECT json(EXISTS(SELECT 1 FROM team_dispatch
+                let busy = read_json(&db, "SELECT json(EXISTS(SELECT 1 FROM team_dispatch
                     WHERE status IN ('pending','claimed','needs_check'))
                     OR EXISTS(SELECT 1 FROM ledger_agent_wait)
                     OR EXISTS(SELECT 1 FROM records WHERE substr(key,1,8)='session:'
                         AND (json_extract(value,'$.status') IN ('running','pause_requested','cancel_requested')
                             OR (coalesce(json_type(value,'$.pendingTools'),'')='array'
-                                AND json_array_length(value,'$.pendingTools')>0))))")?
-            };
-            if busy.first() != Some(&json!(0)) {
-                return Err(("session_busy", "会话仍在执行或有未完成派发/等待，不能清理".into()));
+                                AND json_array_length(value,'$.pendingTools')>0))))")?;
+                if busy.first() != Some(&json!(0)) {
+                    return Err(("session_busy", "会话仍有派发、等待或待核对记录，请确认停止并删除".into()));
+                }
             }
             {
                 let root = sessions.get_mut("default").ok_or_else(missing)?;
@@ -750,6 +802,35 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                 },
                 Err(error) => Err(error),
             };
+        }
+        if method == "PATCH" && parts.as_slice() == ["api", "v2", "agent-library"] {
+            let old = body["previous"].as_str().unwrap_or_default();
+            let new = body["id"].as_str().unwrap_or_default();
+            if approval.is_none() || node.is_none() || body.as_object().is_none_or(|fields| fields.len()!=2)
+                || !crate::harness::color_agent(old) || !crate::harness::color_agent(new)
+                || new.len() > 32 || new.eq_ignore_ascii_case("all") || old == new {
+                return Err(("config", "需要有效且不同的原 ID 和新 ID，新 ID 使用英文字母或数字开头，后接字母、数字、下划线或连字符，最多 32 位".into()));
+            }
+            let mut identities = BTreeMap::new();
+            for (id, session) in &sessions {
+                session.file.check()?;
+                if id == "default" { continue; }
+                let db = Database::open_live_reader(&session.file.path).map_err(storage)?;
+                if !read_json(&db, &format!("SELECT json(1) FROM ledger_roster WHERE agent COLLATE NOCASE IN ('{old}','{new}') LIMIT 1"))?.is_empty() {
+                    identities.insert(id, format!("{}:{}",session.file.identity.0,session.file.identity.1));
+                }
+            }
+            let settings = crate::harness::view(config, true)?;
+            let request = json!({"agent":old,"id":new,"sessions":identities});
+            let root = sessions.get_mut("default").ok_or_else(missing)?;
+            let mut result = root.host.control("rename_agent", request).map_err(context_failure)?;
+            if let Some(hue) = settings["agent_colors"].get(old) {
+                if crate::harness::patch(config, &json!({"expected_revision":settings["revision"],
+                    "agent_colors":{(old):null,(new):hue}}), &BTreeSet::new(), true).is_err() {
+                    result["warning"] = json!("ID 已修改，配色未迁移，请重新设置。");
+                }
+            }
+            return Ok(result);
         }
         if method == "POST" && parts.as_slice() == ["api", "v2", "agent-library"] {
             let root = sessions.get_mut("default").ok_or_else(missing)?;

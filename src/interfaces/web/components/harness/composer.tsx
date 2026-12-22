@@ -9,6 +9,7 @@ import { mergeAgentIds } from "@/lib/harness-api";
 
 const QUICK_COMMANDS = [
   { name: "/goal", arguments: "@A @B 目标文本 · 每行一个目标" },
+  { name: "/compact", arguments: "@A, @B · 压缩指定成员的上下文" },
   { name: "/goal list", arguments: "" },
   { name: "/goal pause", arguments: "G-0001" },
   { name: "/goal resume", arguments: "G-0001" },
@@ -68,7 +69,9 @@ export function Composer({
     : /^\/(?:[a-z_]*|goal [a-z]+)$/.test(line) && caret === text.length && (!lineStart || batch)
       ? QUICK_COMMANDS.filter((command) => command.name.startsWith(line) && (!batch || command.name === "/goal"))
       : [];
-  const menuOpen = focused && !composing && !dismissed && !disabled && !sending && matches.length > 0;
+  const compactTargetComplete = /^\/compact\s/i.test(prefix) && caret === text.length &&
+    mention && participants.includes(mention[1]);
+  const menuOpen = focused && !composing && !dismissed && !disabled && !sending && !compactTargetComplete && matches.length > 0;
   const selectedIndex = activeIndex < matches.length ? activeIndex : 0;
   const activeId = menuOpen ? `${menuId}-${selectedIndex}` : undefined;
 
@@ -80,6 +83,13 @@ export function Composer({
     event?.preventDefault();
     const value = text.trim();
     if (!value || disabled || submitting.current) return;
+    if (/^\/compact\s+@/i.test(value)) {
+      editDraft("");
+      setCaret(0);
+      setDismissed(true);
+      void onSend(value);
+      return;
+    }
     const revision = draftRevision.current;
     submitting.current = true;
     setSending(true);

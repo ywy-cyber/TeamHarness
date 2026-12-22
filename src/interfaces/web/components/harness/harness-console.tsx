@@ -20,6 +20,7 @@ import { MemberWorkspaceConfig } from "@/components/harness/member-workspace-con
 import { MemberToolsPanel } from "@/components/harness/member-tools";
 import { Composer } from "@/components/harness/composer";
 import { ConversationControls } from "@/components/harness/conversation-controls";
+import { DeleteConversation } from "@/components/harness/conversation-manager";
 import { useHarness } from "@/components/harness/use-harness";
 import { WorkTrace } from "@/components/harness/work-trace";
 
@@ -147,15 +148,21 @@ export function HarnessConsole() {
     setCurrent(session);
   }
 
+  function deleted(id: string) {
+    setCatalog(previous => previous && {...previous, sessions: previous.sessions.filter(item => item.id !== id)});
+    if (new URLSearchParams(location.search).get("session") === id) select(defaultSession);
+  }
+
   if (!initialized) return (
     <div className="flex h-dvh flex-col font-mono" aria-label="正在加载会话"><LoadingState /></div>
   );
   return (
     <AgentColorsContext.Provider value={agentColors}>
     <ConversationWorkspace key={current.id} session={current}
+      onDeleted={deleted}
       libraryAgents={mergeAgentIds([], libraryVersions.map((version) => version.id))}
       presets={catalog?.presets.map((preset) => preset.id) ?? []}
-      controls={<ConversationControls catalog={catalog} current={current} onSelect={select}
+      controls={<ConversationControls catalog={catalog} current={current} onSelect={select} onDeleted={deleted}
         libraryVersions={libraryVersions}
         onChanged={(next) => {
           setCatalog(next);
@@ -173,7 +180,8 @@ export function HarnessConsole() {
   );
 }
 
-function ConversationWorkspace({session, controls, presets, libraryAgents}: {
+function ConversationWorkspace({session, controls, presets, libraryAgents, onDeleted}: {
+  onDeleted: (id: string) => void;
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
   const { state, connected, error, refresh, send, stop, setReception } = useHarness(session.id);
@@ -208,8 +216,21 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
       setPermissionsOpen(true);
       return true;
     }
+    const pending = /^\/compact\s+@/i.test(command) ? toast.loading("正在压缩上下文…") : undefined;
     try {
       const result = await send(text, requestId);
+      if (result.kind === "compact" && result.results) {
+        const failed = result.results.filter(item => item.status === "failed").length;
+        const notify = failed ? toast.error : toast.success;
+        notify(failed ? `上下文压缩：${failed} 位成员失败` : "上下文压缩结果", {
+          description: <div className="max-h-60 overflow-auto">{result.results.map(item => (
+            <p key={item.agent}>@{item.agent} · {item.status === "compacted" ? "已压缩" :
+              item.status === "not_needed" ? "无需压缩" : item.error}</p>
+          ))}</div>,
+          duration: 12000,
+        });
+        return true;
+      }
       if (result.kind === "goal" && /^\/goal\s+list$/i.test(command) && result.goals) {
         toast.info(result.goals.length ? `目标列表（${result.goals.length}）` : "当前会话暂无目标", {
           description: <div className="max-h-60 overflow-auto">{result.goals.map(goal => (
@@ -225,6 +246,8 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : String(reason));
       return false;
+    } finally {
+      if (pending !== undefined) toast.dismiss(pending);
     }
   }
 
@@ -257,9 +280,10 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
     <div className="flex h-dvh flex-col gap-4 p-4">
       <header className="flex gap-2">{settingsLink}{controls}</header>
       <h1>会话配置无效，不能进入对话</h1>
-      <p>尚未选择明确的权限档位。请选择受支持权限修复，或在管理会话中直接删除。</p>
-      <Button onClick={() => setPermissionsOpen(true)}>修复会话权限</Button>
+      <p>{error || "当前权限档位缺失或不可用，请在会话设置中选择可用权限。"}</p>
+      <Button onClick={() => setPermissionsOpen(true)}>会话设置</Button>
       <Button onClick={() => void handleStop()}>停止在途工作</Button>
+      <DeleteConversation session={session} onDeleted={onDeleted} />
       {permissionsOpen && <SessionPermissionDialog sessionId={session.id} workspace={session.workspace} onClose={() => {
         setPermissionsOpen(false); void refresh();
       }} />}
@@ -415,7 +439,9 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
           )}
         </div>
       </div>
-      {permissionsOpen && <SessionPermissionDialog sessionId={session.id} workspace={session.workspace} onClose={() => setPermissionsOpen(false)} />}
+      {permissionsOpen && <SessionPermissionDialog sessionId={session.id} workspace={session.workspace}
+        deleteControl={<DeleteConversation session={session} onDeleted={onDeleted} />}
+        onClose={() => setPermissionsOpen(false)} />}
       {editingAgent && <AgentConfigDialog sessionId={session.id} agent={editingAgent}
         onClose={() => setEditingAgent(null)} />}
     </div>

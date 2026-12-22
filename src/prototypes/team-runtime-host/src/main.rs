@@ -128,8 +128,8 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 25] = ["arguments", "message", "targets", "tool_permission", "goal_report_required",
-        "prompt_target_missing", "audit", "greeting_reply_required", "control_stop", "permission",
+    const KNOWN: [&str; 24] = ["arguments", "message", "targets", "tool_permission", "goal_report_required",
+        "prompt_target_missing", "audit", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
         "sandbox_unavailable", "exec_denied", "exec_failed", "tool_timeout", "edit_mismatch"];

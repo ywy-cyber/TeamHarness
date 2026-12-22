@@ -11,6 +11,7 @@ import {Ledger} from '../../infrastructure/ledger.mjs';
 import {TeamContext} from '../../application/team-context.mjs';
 import {workspaceTimeline} from './prompt-prefixes.mjs';
 import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
+import {renameAgent} from './rename-agent.mjs';
 
 const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
 const canonicalIdentity = file => {
@@ -68,7 +69,17 @@ try {
   const team = new TeamContext({store, ledger: new Ledger(store), settingsForAgent, library,
     harnessSnapshot: () => loadHarnessSystemPrompt(configFile)});
   let result;
-  if (command === 'context') {
+  if (command === 'rename') {
+    ensure(sessionId === 'default', 'permission', '仅可从 Agent 库修改 ID');
+    const {id, sessions} = JSON.parse(instructionsJson);
+    const files = Object.entries(sessions).map(([session, identity]) => {
+      ensure(/^[0-9a-f-]{36}$/.test(session), 'config', '会话 ID 非法');
+      const file = path.join(`${rootFile}.conversations`, `${session}.sqlite`);
+      ensure(canonicalIdentity(file) === identity, 'conflict', '会话文件已变化');
+      return file;
+    });
+    result = renameAgent(store.database, agent, id, files);
+  } else if (command === 'context') {
     const workspace = JSON.parse(instructionsJson);
     result = await team.previewContext(agent, (changes, prefixes) => workspaceTimeline(changes).project(workspace, prefixes));
   } else if (command === 'compact') {
@@ -89,7 +100,7 @@ try {
 } catch (error) {
   try { store?.close(); } catch { /* already closed */ }
   fail(typeof error?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(error.code) ? error.code : 'config',
-    error?.message ?? String(error));
+    error?.providerDetail || error?.message || String(error));
 } finally {
   try { store?.close(); } catch { /* already closed */ }
 }

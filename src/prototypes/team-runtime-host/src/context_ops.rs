@@ -54,6 +54,10 @@ pub fn usage(host: &Host<'_>, _parsed: &Value) -> Result<Value, String> {
     }
 }
 
+pub fn rename(host: &Host<'_>, parsed: &Value) -> Result<Value, String> {
+    run(host, agent(parsed)?, "rename", json!({"id":parsed["id"], "sessions":parsed["sessions"]}))
+}
+
 pub fn compact(host: &Host<'_>, parsed: &Value) -> Result<Value, String> {
     let agent = agent(parsed)?;
     let instructions = parsed.get("instructions").cloned().unwrap_or(Value::Null);

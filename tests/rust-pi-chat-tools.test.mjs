@@ -92,7 +92,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
     ...(background ? [['broadcast', {audience: 'user', type: 'update', subject: '独立部分', text: '已推进独立部分'}], ['trace', {query: '选乙并继续'}]] : []),
     ...(acceptance ? [['broadcast', {audience: 'user', type: 'update', subject: '授权', text: '[GOAL_BLOCKED] 需要授权'}]] : []),
     ...(!mode ? [['broadcast', {type: 'private', subject: '私密说明', text: '仅用户可见标记', audience: 'user'}]] : []),
-    ...(mode === 'interactive' ? [['stop_working', {reason: '[GOAL_DONE] 仅写在停工理由中'}]] : []),
+    ...(mode === 'interactive' ? [['stop_working', {reason: '[GOAL_DONE] 仅写在停工理由中', silent: true}]] : []),
     ['broadcast', {text: report, type: 'update', subject: '团队任务', audience: 'user'}],
     ['stop_working', {reason: '已回复'}],
   ];
@@ -143,8 +143,9 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         assert.equal(body.messages[previous.length].tool_calls[0].function.name, 'stop_working');
         assert.equal(body.messages[previous.length + 1].tool_call_id, `call-${steps.length - 1}`);
         assert.equal(body.messages.filter(message => message.role === 'user' && message.content.includes(text)).length, 1);
-        assert(body.messages.at(-2).content.includes('重新加入后继续'));
-        return sendReply(response, [stop('rejoined')]);
+        assert.match(body.messages.at(-2).content, /全体共享.*点名：A.*你是被点名成员.*重新加入后继续/);
+        assert.doesNotMatch(body.messages.at(-1).content, /并向用户答复/);
+        return sendReply(response, [['rejoined', 'stop_working', {reason:'仅记录', silent:true}]]);
       }
       const names = ['ask_for_confirmation', 'broadcast', 'send_message', 'stop_working', 'trace', 'update_workspace_prompt'];
       assert.deepEqual(body.tools.map(tool => tool.function.name).sort(),
@@ -310,7 +311,16 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
       await sleep(20);
     }
     assert.deepEqual(errors, []);
-    assert.equal(calls.length, steps.length + 2, diagnostics);
+    assert.equal(calls.length, steps.length + 1, diagnostics);
+    const check = new Store(file);
+    try {
+      const ledger = new Ledger(check, {teamId: 'fixture'});
+      assert(!ledger.listMessages().some(item => item.body.includes('仅记录')));
+      const received = wake => ledger.preload('B', {wake}).messages.some(message =>
+        message.content[0].text.includes('你是知悉成员，无需转达') && message.content[0].text.includes('重新加入后继续'));
+      assert.equal(received(false), false);
+      assert.equal(received(true), true);
+    } finally { check.close(); }
   }
   candidate.stdin.end();
   assert.deepEqual(await closed, [0, null]);

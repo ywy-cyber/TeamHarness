@@ -661,6 +661,31 @@ frames.push({event:'pi_local_tool', id, generation, name:'trace', failure:null})
     });
   });
 
+test('mention interrupts A, preloads running B and leaves idle C asleep', {timeout: 15000}, async context => {
+  const {file, inspect} = fixture();
+  const [front, host, dispatch] = binaries;
+  const candidate = start(context, front, ['serve-runtime', file, host, dispatch, '--pi-node', process.execPath],
+    {...process.env, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1'});
+  const {address} = await candidate.wait(frame => frame.address);
+  inspect(store => {
+    const queue = new SqliteDispatch(store);
+    assert(queue.claim(queue.enqueue(7, 'B', {}), 7));
+  });
+  const response = await fetch(`http://${address}/api/v2/chat`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text:'@A 处理预览'})});
+  assert.equal(response.status, 200, await response.text());
+  inspect(store => {
+    const ledger = new Ledger(store, {teamId:'fixture'});
+    const latest = (name, wake) => ledger.preload(name, {wake}).messages.find(item => item.streamKind === 'user');
+    assert.equal(latest('A', true).delivery, 'interrupt');
+    assert.equal(latest('B', false).delivery, 'preload');
+    assert.equal(latest('C', false), undefined);
+    assert.equal(latest('C', true).delivery, 'deferred');
+    assert.deepEqual(store.database.prepare("SELECT agent FROM team_dispatch WHERE json_extract(context,'$.chatSeq')>0")
+      .all().map(row => row.agent), ['A']);
+  });
+});
+
 test('record-only chat delivers visible context without dispatch or mention interrupts', {timeout: 15000}, async context => {
   const {file, inspect} = fixture();
   const [front, host, dispatch] = binaries;

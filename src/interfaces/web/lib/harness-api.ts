@@ -269,6 +269,7 @@ export interface SearchResult {
 
 export interface ChatResult {
   kind?: string;
+  results?: {agent: string; status: "compacted" | "not_needed" | "failed"; error?: string}[];
   goals?: Goal[];
   deferred: boolean;
 }
@@ -284,6 +285,9 @@ function chatReceipt(value: unknown, text: string): value is ChatResult {
   const command = /^\/([a-z_]+)(?:\s|$)/i.exec(text.trim())?.[1].toLowerCase();
   if (!command) return !("kind" in value) && "message" in value && hasReceiptId(value.message);
   if (!("kind" in value) || value.kind !== command) return false;
+  if (command === "compact") return "results" in value && Array.isArray(value.results) && value.results.length > 0 &&
+    value.results.every(item => typeof item?.agent === "string" && (item.status === "compacted" ||
+      item.status === "not_needed" || (item.status === "failed" && typeof item.error === "string")));
   if (command === "goal") return "goals" in value && Array.isArray(value.goals) && value.goals.every(goal =>
     hasReceiptId(goal) && typeof goal.objective === "string" && stringList(goal.agents) &&
     Object.hasOwn(goalLabels, goal.status) && Number.isInteger(goal.round) &&
@@ -417,6 +421,8 @@ const isAgentLibrary = (value: unknown): value is AgentLibrary =>
   "profiles" in value && stringList(value.profiles);
 
 export const agentLibrary = {
+  rename: (previous: string, id: string) => request<{id: string; previous: string; warning?: string}>(libraryPath,
+    {method: "PATCH", body: JSON.stringify({previous, id})}),
   list: (signal: AbortSignal) => request<AgentLibrary>(canonicalLibraryPath, {signal, cache: "no-store"},
     isAgentLibrary, invalidLibrary, invalidLibrary),
   create: (draft: AgentDraft) => request<AgentVersion>(libraryPath,
@@ -428,7 +434,9 @@ export const conversations = {
   rename: (id: string, title: string) => request<Conversation>(`v2/conversations/${encodeURIComponent(id)}`,
     {method: "PATCH", body: JSON.stringify({title})}),
   remove: (id: string) => request<{id: string; archived: boolean}>(`v2/conversations/${encodeURIComponent(id)}`,
-    {method: "DELETE"}),
+    {method: "DELETE", body: JSON.stringify({stop: true})},
+    value => !!value && typeof value === "object" && "id" in value && value.id === id &&
+      "archived" in value && value.archived === true, "会话删除结果未确认", "无法读取会话删除回执"),
   /** 不重试删减配置；服务必须明确接受全部提交字段。 */
   create: async (title: string, agents: string[], workspace?: string, permission_mode = "read-only"): Promise<ConversationCreateResult> => {
     const session = await request<Conversation>("v2/conversations", {method: "POST",

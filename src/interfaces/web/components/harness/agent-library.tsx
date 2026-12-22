@@ -86,7 +86,7 @@ export function AgentRepository({config, saveColor, colorsBusy}: {
           <span className="ml-4 text-xs text-muted-foreground">v{versions[0].version} · {agentModelLabel(versions[0])} · {versions[0].tools ? `${versions[0].tools.length} 个可选工具` : "默认全部工具"}</span>
         </summary>
         {config.agent_colors && <AgentColorControl id={id} config={config} busy={colorsBusy} save={saveColor} />}
-        <AgentEditor config={config} versions={versions} update={update} />
+        <AgentEditor config={config} versions={versions} update={update} ids={rows.map(row => row.id)} />
       </details>)}
       <details className="rounded-lg border border-dashed border-border">
         <summary className="cursor-pointer p-4 text-primary">＋ 新建 Agent</summary>
@@ -140,20 +140,31 @@ function AgentEditor({config, versions, update, ids = []}: {
   const skills = config.skills?.items ?? [];
   const missing = draft.skills.filter(name => !skills.some(item => item.name === name));
   const selected = draft.tools ?? optionalNames;
-  const duplicate = ids.includes(draft.id.trim());
-  const canSave = !missing.length && !duplicate && profile && catalog.length &&
-    /^[A-Za-z0-9_\-\u4e00-\u9fa5]{1,32}$/.test(draft.id.trim()) && draft.prompt.trim() && draft.prompt.length <= 10000;
+  const id = draft.id.trim();
+  const previous = versions[0]?.id;
+  const renaming = !!previous && id !== previous;
+  const duplicate = ids.some(name => name !== previous && name.toLowerCase() === id.toLowerCase());
+  const validId = id === previous || (/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(id) && !/^(user|system|harness|all)$/i.test(id));
+  const canSave = !duplicate && validId && (renaming || (!missing.length && profile && catalog.length &&
+    draft.prompt.trim() && draft.prompt.length <= 10000));
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSave || busy) return;
+    if (renaming && !window.confirm(`将 ${previous} 改为 ${id}？所有未归档会话和版本将同步更新。本次只修改 ID，页面刷新后其他未保存的编辑将丢失。`)) return;
     setBusy(true); setError(""); setSaved("");
     try {
+      if (renaming) {
+        const result = await agentLibrary.rename(previous, id);
+        if (result.warning) window.alert(result.warning);
+        window.location.reload();
+        return;
+      }
       const version = await agentLibrary.create({...draft, id: draft.id.trim(), tools: draft.tools});
       update(version);
       setDraft(versionDraft(versions.length ? version : undefined));
       setSaved(`已保存 ${version.id} · v${version.version}`);
     } catch (reason) {
-      setError(`未确认保存结果，请刷新核对版本后再试。${String(reason)}`);
+      setError(`${renaming ? "修改 ID" : "保存版本"}：${String(reason)}`);
     } finally { setBusy(false); }
   }
   return <div className="space-y-4 border-t border-border p-4">
@@ -193,9 +204,11 @@ function AgentEditor({config, versions, update, ids = []}: {
     <form onSubmit={save} className="space-y-3">
       <fieldset disabled={busy} className="grid gap-4 lg:grid-cols-2">
         <label>Agent ID
-          <input className={fieldClass} readOnly={!!versions.length} value={draft.id} required maxLength={32}
+          <input className={fieldClass} value={draft.id} required maxLength={32}
             onChange={event => setDraft({...draft, id: event.target.value})} />
           {duplicate && <span role="alert">该 ID 已存在，请展开对应卡片。</span>}
+          {id && !validId && <span role="alert">以英文字母或数字开头，可含下划线和连字符，不能使用系统保留名。</span>}
+          {renaming && <span className="block text-xs text-amber-300">全局改名，保留版本和上下文。请等关联会话空闲后单独保存 ID。</span>}
         </label>
         <label>模型供应商
           <select className={fieldClass} value={draft.profile} required onChange={event => setDraft({...draft, profile: event.target.value})}>
@@ -225,7 +238,7 @@ function AgentEditor({config, versions, update, ids = []}: {
           allowed={skills.map(item => item.name)} selected={draft.skills} disabled={busy}
           onChange={skills => setDraft({...draft, skills})} /> : <a href="#skills">配置 Skills 根目录</a>}
       </details>}
-      <Button type="submit" disabled={!canSave || busy}>{busy ? "保存中…" : versions.length ? "保存为新版本" : "创建 Agent"}</Button>
+      <Button type="submit" formNoValidate={renaming} disabled={!canSave || busy}>{busy ? "保存中…" : renaming ? "仅修改 Agent ID" : versions.length ? "保存为新版本" : "创建 Agent"}</Button>
       {saved && <p role="status">{saved}</p>}
       {error && <p role="alert" className="text-rose-300">{error}</p>}
     </form>

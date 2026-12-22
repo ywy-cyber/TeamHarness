@@ -202,10 +202,15 @@ export class Ledger {
     const rows = this.db.prepare(`SELECT * FROM stream
       WHERE team_id=? AND seq>? AND (source IS NULL OR source!=?)
       AND kind IN (${sharedKinds.map(() => '?').join(',')})
+      AND NOT (kind='system' AND ref_id IS 'compact')
       ORDER BY seq ASC LIMIT ?`).all(this.teamId, Number(chatCursor) || 0, agent, ...sharedKinds, chatLimit);
     const entries = rows.map(row => {
       const payload = parse(row.payload, {});
       let body = row.summary;
+      const addressed = payload.interruptedAgents ?? [];
+      const named = addressed.includes(agent);
+      const observer = addressed.length > 0 && !named;
+      let label = `${row.kind} #${row.seq}`;
       if (row.kind === 'question' || row.kind === 'question_answer') {
         const question = this.store.get(`question:${row.ref_id}`);
         if (question) body += row.kind === 'question'
@@ -214,25 +219,22 @@ export class Ledger {
       }
       if (row.kind === 'chat' || row.kind === 'user') {
         body = payload.message?.body || payload.message?.text || payload.text || row.summary;
-        // 定向提示：本条点名了别人，就明确告诉没被点名的成员「不必回复」（消息本身仍广播给全体）。
-        if (row.kind === 'user') {
-          const mentioned = [...String(body).matchAll(/(?:^|[\s,，;；])@([\p{L}\p{N}_-]+)(?![\p{L}\p{N}_-])/gu)]
-            .map(match => match[1]);
-          const addressed = mentioned.map(name => name.toLowerCase());
-          if (addressed.length && !addressed.includes('all') && !addressed.includes(agent.toLowerCase())) {
-            body += `\n（本条点名 ${mentioned.map(name => `@${name}`).join(' ')}，你不必回复）`;
-          }
+        if (row.kind === 'user' && !body.startsWith('/')) {
+          label += '｜全体共享';
+          if (addressed.length) label += `｜点名：${addressed.join('、')}｜${named ? '你是被点名成员' : '你是知悉成员，无需转达'}`;
+          else if (payload.deferred) label += '｜仅记录，不触发派发';
         }
       }
       if (['agent_status_changed', 'agent_reception_changed', 'agent_added', 'agent_removed'].includes(row.kind)) {
         body = `[Harness 队友状态通知；非用户指令] ${body}`;
       }
-      const delivery = payload.interruptedAgents?.includes(agent) ? 'interrupt' :
-        row.kind === 'user' && !payload.deferred && !body.startsWith('/goal') ? 'preload' : 'deferred';
+      const delivery = named ? 'interrupt' :
+        row.kind === 'user' && !payload.deferred && !body.startsWith('/goal') &&
+          (!observer || payload.busyAgents?.includes(agent)) ? 'preload' : 'deferred';
       return {seq: row.seq, message: {role: 'user', timestamp: row.at, teamChatSeq: row.seq, delivery,
         ...(['user', 'chat'].includes(row.kind) && row.ref_id ? {teamMessageId: row.ref_id} : {}),
         streamKind: row.kind, streamSource: row.source,
-        content: [{type: 'text', text: `[${row.kind} #${row.seq}] ${body}`}]}};
+        content: [{type: 'text', text: `[${label}] ${body}`}]}};
     });
     const interAgent = this.interAgentEntries(agent, inboxCursor, broadcastCursor);
     entries.push(...interAgent.entries);

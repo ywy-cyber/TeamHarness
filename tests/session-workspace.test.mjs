@@ -173,6 +173,18 @@ test('P9 ①③④ 工作区结构与 /add_agent 空提示词', {timeout: 180_00
   const command = text => service.request('POST', `${session}/chat`, {text});
   const promptPath = `${session}/agents/B/workspace-prompt`;
   const readRole = async () => (await service.request('GET', promptPath)).body;
+  assert.notEqual((await command('/compact')).status, 200);
+  assert.notEqual((await command('/compact @A @missing')).status, 200);
+  const compact = await command('/compact @B，@A, @B');
+  assert.equal(compact.status, 200, compact.text);
+  assert.equal(compact.body.dispatched, false);
+  assert.deepEqual(compact.body.results, [{agent:'B', status:'not_needed'}, {agent:'A', status:'not_needed'}]);
+  const afterCompact = (await service.request('GET', `${session}/state`)).body;
+  assert.deepEqual(afterCompact.stream.filter(entry => entry.ref_id === 'compact').map(entry => entry.summary),
+    ['@B 暂无可压缩的历史，未创建检查点', '@A 暂无可压缩的历史，未创建检查点']);
+  const preview = (await service.request('GET', `${session}/agents/A/context`)).body;
+  assert.ok(Array.isArray(preview.messages));
+  assert.doesNotMatch(JSON.stringify(preview.messages), /暂无可压缩的历史/);
   assert.equal((await command('/commander_permission @A')).status, 200);
   assert.deepEqual((await command('/commander_permission @B')).body.commanders, ['A','B']);
   assert.match((await readRole()).fixed, /@A、@B.*\n你具有指挥官权限/);
@@ -195,6 +207,18 @@ test('P9 ①③④ 工作区结构与 /add_agent 空提示词', {timeout: 180_00
   assert.deepEqual((await readRole()).commanders,[]);
   view = (await service.request('GET', `${session}/config`)).body;
   assert.equal(view.workspace_prompt.B, '.teamharness/workspace-prompts/B.md');
+  const stale = new DatabaseSync(`${database}.conversations/${created.body.id}.sqlite`);
+  stale.exec(`INSERT INTO team_dispatch(generation,agent,context,status) VALUES(0,'OldName','{}','needs_check');
+    DELETE FROM records WHERE key='conversation-permission'`);
+  stale.close();
+  assert.equal((await service.request('DELETE', session)).body.error, 'session_busy');
+  assert.equal((await service.request('DELETE', '/conversations/default', {stop:true})).body.error, 'permission');
+  const removed = await service.request('DELETE', session, {stop:true});
+  assert.deepEqual(removed.body, {id:created.body.id, archived:true});
+  assert.equal((await service.request('GET', `${session}/state`)).status, 404);
+  const remaining = (await service.request('GET', '/conversations')).body.sessions.map(item => item.id);
+  assert.ok(!remaining.includes(created.body.id) && remaining.includes(again.body.id));
+  assert.equal(readFileSync(promptB, 'utf8'), 'AUTHORED_BY_AGENT');
   console.log('①③④ 结构/空提示词/不覆盖 通过');
 });
 

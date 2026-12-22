@@ -20,11 +20,12 @@ node src/interfaces/cli/main.mjs api --path /api/v2/conversations/default/state
 |---|---|---|
 | GET / PATCH | `/harness` | 读取配置、`revision`、技能扫描结果；保存时附 `expected_revision`，冲突后重读 |
 | GET | `/agent-library?schema=canonical` | 读取 `versions` 和可用 `profiles` |
+| PATCH | `/agent-library` | 全局改名 `{"previous":"Review","id":"Reviewer"}`，不创建版本。关联会话忙碌或新 ID 冲突时拒绝。 |
 | POST | `/agent-library` | 创建成员版本，如 `{"id":"Review","profile":"baizhi-deepseek-flash","prompt":"独立核验证据。","tools":["read"],"skills":[]}` |
 | GET | `/conversations` | 返回 `sessions`、`presets`、`default_workspace`、`available_modes` |
 | POST | `/conversations` | 新建，示例 `{"title":"导出复核","agents":["Review"],"permission_mode":"read-only"}`；可带 `workspace` 绝对路径 |
 | GET / PATCH | `/conversations/:id` | 读取会话或用 `{"title":"新名称"}` 改名 |
-| DELETE | `/conversations/:id` | 清理保存会话，检查 `archived` 回执；不能清理默认会话 |
+| DELETE | `/conversations/:id` | 默认拒绝有未完成派发的会话。用户确认后可传 `{"stop":true}`，先停止指定会话再归档，即使有待核对记录也可删除。检查 `archived` 回执；保留工作区和审计记录，不能删除默认会话 |
 
 Harness 配置可分别提交 `system_prompt`、`profiles`、`skills_root` 或 `agent_colors`。颜色为成员 ID 到 0–359 整数色相的映射，单项 `null` 清除自定义色。`skills_root: null` 恢复默认目录。管理接口使用网页的配置投影，不要直接提交完整磁盘配置或密钥。示例见[配置指南](configuration.md)。
 

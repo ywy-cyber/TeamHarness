@@ -1,23 +1,4 @@
-export const labels = {
-  chat: "聊天", private: "私信用户",
-  request: "请求", feedback: "反馈", proposal: "建议", decision: "决定", update: "进展", question: "问题",
-};
-
-type Report = {type: keyof typeof labels; subject?: string; text: string; references?: string[]; evidence?: string[]};
-
-export function parseReport(body: string): Report | null {
-  if (!body?.trimStart().startsWith("{")) return null;
-  try {
-    const value = JSON.parse(body);
-    if (typeof value.type !== "string" || !Object.hasOwn(labels, value.type) || typeof value.text !== "string" || !value.text.trim() ||
-      (value.subject !== undefined && typeof value.subject !== "string") ||
-      Object.keys(value).some(key => !["type", "subject", "text", "references", "evidence"].includes(key))) return null;
-    for (const list of [value.references, value.evidence]) {
-      if (list !== undefined && (!Array.isArray(list) || !list.every(item => typeof item === "string"))) return null;
-    }
-    return value;
-  } catch { return null; }
-}
+import { labels, parseReport } from "./message-filter";
 
 export function MessageContent({body, className, stoppedBy, compact}: {body: string; className?: string; stoppedBy?: string | null; compact?: boolean}) {
   const report = parseReport(body);
