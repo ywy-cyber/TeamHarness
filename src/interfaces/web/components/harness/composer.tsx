@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, CornerDownLeft } from "lucide-react";
+import { ArrowUp, CornerDownLeft, X } from "lucide-react";
+import { replyText, type MessageReply } from "@/lib/message-reply";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -26,12 +28,16 @@ const QUICK_COMMANDS = [
 
 export function Composer({
   onSend,
+  reply,
+  onClearReply,
   disabled,
   participants,
   presets,
   libraryAgents = [],
 }: {
   onSend: (text: string, requestId?: string) => Promise<boolean>;
+  reply: MessageReply | null;
+  onClearReply: () => void;
   disabled?: boolean;
   participants: string[];
   presets: string[];
@@ -50,7 +56,11 @@ export function Composer({
   const draftRevision = useRef(0);
   const submitting = useRef(false);
   const menuId = useId();
-  const prefix = text.trimStart();
+  useEffect(() => {
+    draftRevision.current += 1;
+    if (reply) input.current?.focus();
+  }, [reply]);
+  const prefix = reply ? "" : text.trimStart();
   const mention = /(?:^|[\s,，;；])@([A-Za-z0-9_\-\u4e00-\u9fa5]*)$/.exec(text.slice(0, caret));
   const mentionStart = mention ? caret - mention[1].length - 1 : caret;
   const mentionEnd = caret + (text.slice(caret).match(/^[A-Za-z0-9_\-\u4e00-\u9fa5]*/)?.[0].length ?? 0);
@@ -66,7 +76,7 @@ export function Composer({
     ? candidates
         .filter((agent) => agent.toLowerCase().startsWith(mention[1].toLowerCase()))
         .map((agent) => ({ name: `@${agent}`, arguments: agent === "all" && !prefix.startsWith("/") ? "全体 Agent" : "" }))
-    : /^\/(?:[a-z_]*|goal [a-z]+)$/.test(line) && caret === text.length && (!lineStart || batch)
+    : !reply && /^\/(?:[a-z_]*|goal [a-z]+)$/.test(line) && caret === text.length && (!lineStart || batch)
       ? QUICK_COMMANDS.filter((command) => command.name.startsWith(line) && (!batch || command.name === "/goal"))
       : [];
   const compactTargetComplete = /^\/compact\s/i.test(prefix) && caret === text.length &&
@@ -81,8 +91,13 @@ export function Composer({
 
   async function submit(event?: React.FormEvent) {
     event?.preventDefault();
-    const value = text.trim();
-    if (!value || disabled || submitting.current) return;
+    if (!text.trim() || disabled || submitting.current) return;
+    const value = reply ? replyText(reply, text) : text.trim();
+    if (reply && value.length > 20000) {
+      toast.error("引用和回复合计超过 20000 字符，请缩短回复或取消引用。");
+      return;
+    }
+    if (reply?.restricted && !window.confirm("引用的私信或点对点原文将随回复发送到群聊，所有成员均可见。继续发送？")) return;
     if (/^\/compact\s+@/i.test(value)) {
       editDraft("");
       setCaret(0);
@@ -97,6 +112,7 @@ export function Composer({
       const accepted = await onSend(value);
       if (accepted && revision === draftRevision.current) {
         setText("");
+        if (reply) onClearReply();
       }
     } finally {
       submitting.current = false;
@@ -157,6 +173,16 @@ export function Composer({
     <form onSubmit={submit} className="terminal-gutter border-t border-border bg-background py-3">
       <div>
         <div className="relative rounded-md border border-border bg-card p-2 transition-colors focus-within:border-primary/60">
+          {reply && <div className="mb-2 flex items-start gap-2 rounded border-l-2 border-primary bg-muted/60 px-3 py-2 text-xs">
+            <div className="min-w-0 flex-1">
+              <strong>{reply.agent ? `@${reply.agent}` : reply.source} · ref: {reply.id}</strong>
+              {reply.restricted && <span className="ml-2 text-amber-600 dark:text-amber-300">引用将公开到群聊</span>}
+              <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-muted-foreground wrap-anywhere">{reply.content}</p>
+            </div>
+            <button type="button" aria-label="取消引用" className="cursor-pointer rounded p-1 hover:bg-muted" onClick={onClearReply}>
+              <X className="size-4" />
+            </button>
+          </div>}
           {menuOpen && (
             <div className="absolute inset-x-0 bottom-full z-20 mb-2 max-w-md rounded-md border border-border bg-card font-mono shadow-lg">
               <div id={`${menuId}-hint`} className="border-b border-border px-2.5 py-1.5 text-[11px] text-muted-foreground">

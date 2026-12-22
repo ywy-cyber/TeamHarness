@@ -74,7 +74,7 @@ fn pin_workspace(path: &Path) -> Result<String, Failure> {
 
 pub fn tool_catalog() -> Value {
     let entries = [
-        ("update_workspace_prompt", "修改当前会话岗位说明。仅指挥官可修改其他成员的岗位。"),
+        ("update_workspace_prompt", "随任务阶段更新当前会话的工作规范。仅指挥官可修改其他成员的规范。"),
         ("broadcast", "向用户发言（不唤醒队友）或通知团队（唤醒队友）。"),
         ("send_message", "私信或回复成员。"),
         ("stop_working", "结束当前运行或交还控制权。"),

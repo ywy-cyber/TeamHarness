@@ -22,9 +22,9 @@ pub fn names(agents: &[String]) -> String {
 }
 
 pub fn fixed(agents: &[String], agent: &str) -> String {
-    let mut text = format!("当前会话指挥官：{}。以最新的岗位说明和指挥官名单为准。", names(agents));
+    let mut text = format!("当前会话指挥官：{}。以最新的工作规范和指挥官名单为准。", names(agents));
     if agents.iter().any(|name| name == agent) {
-        text.push_str("\n你具有指挥官权限，可用 update_workspace_prompt 调整其他成员的岗位，用 send_message 指派和协调工作。不得超出用户授权。");
+        text.push_str("\n你具有指挥官权限，可用 update_workspace_prompt 调整其他成员的工作规范，用 send_message 指派和协调工作。不得超出用户授权。");
     }
     text
 }
@@ -50,14 +50,14 @@ pub fn update(host: &Host<'_>, actor: Option<&str>, args: &Value) -> Result<Valu
     }.ok_or(("arguments", "需要成员名称".into()))?;
     if let Some(author) = actor {
         if author != agent && !commanders(host).map_err(store_failure)?.iter().any(|name| name == author) {
-            return Err(("tool_permission", "仅指挥官可以修改他人的岗位说明".into()));
+            return Err(("tool_permission", "仅指挥官可以修改他人的工作规范".into()));
         }
     }
-    let content = args["content"].as_str().ok_or(("arguments","需要岗位说明正文".into()))?;
+    let content = args["content"].as_str().ok_or(("arguments","需要工作规范正文".into()))?;
     let target = target(host, agent)?;
     let current = next_version(&host.db,host.session(),agent,&target.filename).map_err(store_failure)? - 1;
     if args.get("expected_version").is_some_and(|version| version.as_i64()!=Some(current)) {
-        return Err(("edit_mismatch","岗位已更新，请重新打开配置后再保存".into()));
+        return Err(("edit_mismatch","工作规范已更新，请重新打开配置后再保存".into()));
     }
     let mut result = commit(host, agent, &target, content, "update", actor.unwrap_or("user"))?;
     result["agent"] = json!(agent);

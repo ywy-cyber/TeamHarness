@@ -4,6 +4,7 @@ import { useContext, useMemo, useRef, useState, type ComponentType } from "react
 import {
   ArrowRight,
   CircleHelp,
+  GripVertical,
   Inbox,
   Sparkles,
   X,
@@ -228,17 +229,26 @@ function EventsPanel({ state }: { state: HarnessState }) {
 
 function AgentsPanel({
   state,
+  onReorder,
   onReceptionChange,
   onSelectAgent,
   onEditAgent,
 }: {
   state: HarnessState;
+  onReorder: (source: string, target: string) => void;
   onReceptionChange: (agent: string, blocked: boolean) => Promise<void>;
   onSelectAgent?: (agent: string) => void;
   onEditAgent?: (agent: string) => void;
 }) {
   const colors = useContext(AgentColorsContext);
   const [pending, setPending] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [target, setTarget] = useState<string | null>(null);
+  const sourceIndex = state.agents.findIndex(member => member.agent === dragging);
+  function finishDrag() {
+    setDragging(null);
+    setTarget(null);
+  }
   async function toggle(agent: string, blocked: boolean) {
     if (pending) return;
     setPending(agent);
@@ -249,17 +259,50 @@ function AgentsPanel({
   return (
     <div className="space-y-2 p-3">
       <p className="px-1 text-[10.5px] leading-relaxed text-muted-foreground/70">
-        成员由聊天原语增删：/add_agent @C · /remove_agent @C
+        拖动卡片调整显示顺序 · /add_agent @C · /remove_agent @C
       </p>
-      {state.agents.map((agent) => {
+      {state.agents.map((agent, index) => {
         const running = agent.state === "running" || state.running.includes(agent.agent);
         return (
           <article
             key={agent.agent}
             {...agentTheme(agent.agent, colors)}
-            className="relative rounded-sm border-b border-border p-3 wrap-anywhere"
+            draggable={state.agents.length > 1}
+            onDragStart={event => {
+              event.dataTransfer.effectAllowed = "move";
+              event.dataTransfer.setData("application/x-teamharness-agent", agent.agent);
+              setDragging(agent.agent);
+            }}
+            onDragOver={event => {
+              if (!dragging) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+              setTarget(agent.agent);
+            }}
+            onDrop={event => {
+              if (!dragging) return;
+              event.preventDefault();
+              onReorder(dragging, agent.agent);
+              finishDrag();
+            }}
+            onDragEnd={finishDrag}
+            className={cn("relative rounded-sm border-b border-border p-3 wrap-anywhere",
+              dragging === agent.agent && "opacity-45",
+              dragging && target === agent.agent && sourceIndex !== index &&
+                (sourceIndex < index ? "shadow-[0_2px_var(--primary)]" : "shadow-[0_-2px_var(--primary)]"))}
           >
             <div className="flex items-center justify-between gap-2">
+              {state.agents.length > 1 && <button type="button" aria-label={`调整 ${agent.agent} 显示顺序`}
+                title="拖动排序，或按 ↑ ↓ 移动" aria-keyshortcuts="ArrowUp ArrowDown"
+                className="relative z-10 -ml-1 cursor-grab rounded p-1 text-muted-foreground hover:bg-muted hover:text-primary active:cursor-grabbing"
+                onKeyDown={event => {
+                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                  event.preventDefault();
+                  const neighbor = state.agents[index + (event.key === "ArrowUp" ? -1 : 1)];
+                  if (neighbor) onReorder(agent.agent, neighbor.agent);
+                }}>
+                <GripVertical className="size-4" />
+              </button>}
               {onSelectAgent ? (
                 <button type="button" aria-label={`查看 ${agent.agent} 在当前会话下的上下文`}
                   onClick={() => onSelectAgent(agent.agent)}
@@ -267,7 +310,7 @@ function AgentsPanel({
                   {agent.agent}
                 </button>
               ) : <span className="agent-identity min-w-0 text-[12.5px] font-semibold">{agent.agent}</span>}
-              <StatusPill status={running ? "running" : agent.state} />
+              <div className="ml-auto"><StatusPill status={running ? "running" : agent.state} /></div>
             </div>
             <p className="mt-2 font-mono text-[10px] text-muted-foreground/70">
               chat {agent.chat_cursor} · inbox {agent.inbox_cursor}
@@ -303,7 +346,7 @@ function AgentsPanel({
               <Button type="button" variant="outline" size="sm"
                 className="relative z-10 mt-2 h-7 w-full text-[11px]"
                 disabled={pending !== null}
-                title="修改该成员在当前会话的岗位说明、思考程度与可用工具"
+                title="修改该成员在当前会话的工作规范、思考程度与可用工具"
                 onClick={() => onEditAgent(agent.agent)}>
                 修改配置
               </Button>
@@ -385,6 +428,7 @@ function QuestionCard({ item, onGoal }: {item: Question} & GoalActions) {
 
 export function WorkTrace({
   onGoal,
+  onReorder,
   state,
   onReceptionChange,
   onEditAgent,
@@ -396,6 +440,7 @@ export function WorkTrace({
   onEditAgent?: (agent: string) => void;
   onSelectAgent?: (agent: string) => void;
   onGoal: GoalActions["onGoal"];
+  onReorder: (source: string, target: string) => void;
   onClose: () => void;
 }) {
   const unanswered = state.questions?.filter(item => !item.answer).length ?? 0;
@@ -465,7 +510,7 @@ export function WorkTrace({
         </TabsContent>
         <TabsContent value="agents" className="min-h-0 flex-1">
           <ScrollArea className="h-full">
-            <AgentsPanel state={state} onReceptionChange={onReceptionChange} onEditAgent={onEditAgent} onSelectAgent={onSelectAgent} />
+            <AgentsPanel state={state} onReorder={onReorder} onReceptionChange={onReceptionChange} onEditAgent={onEditAgent} onSelectAgent={onSelectAgent} />
           </ScrollArea>
         </TabsContent>
       </Tabs>

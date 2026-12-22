@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {createServer} from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -14,6 +15,24 @@ import {ContextHistory} from '../src/application/context-history.mjs';
 import {ContextLog} from '../src/infrastructure/context-log.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {callReply, reply, settingsFor} from './fixtures/chat-completions.mjs';
+
+test('provider dispatcher works with the real fetch transport on loopback', async () => {
+  const server = createServer((request, response) => {
+    request.resume();
+    response.end(JSON.stringify({choices: [{message: {content: 'ok'}, finish_reason: 'stop'}]}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  process.env.HARNESS_TEST_LOOPBACK_TOKEN = 'fixture';
+  try {
+    const settings = {...settingsFor(process.cwd()), network: true, credential_ref: 'env:HARNESS_TEST_LOOPBACK_TOKEN',
+      base_url: `http://127.0.0.1:${server.address().port}`, retries: 0, timeout_ms: 5000};
+    const result = await complete(settings, {messages: [], tools: []});
+    assert.equal(result.content[0].text, 'ok');
+  } finally {
+    delete process.env.HARNESS_TEST_LOOPBACK_TOKEN;
+    server.close();
+  }
+});
 
 export function checkedWire(request) {
   const body = JSON.parse(request.body);

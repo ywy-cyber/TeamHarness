@@ -42,7 +42,7 @@ export function MemberWorkspaceConfig({sessionId, agent}: {sessionId: string; ag
     try {
       const {version} = await api.saveWorkspacePrompt(agent, prompt, workspace.version);
       setWorkspace({...workspace, version, content: prompt});
-      setNotice("岗位说明已保存，下次模型请求生效。");
+      setNotice("工作规范已保存，下次模型请求生效。");
     } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   };
@@ -63,9 +63,9 @@ export function MemberWorkspaceConfig({sessionId, agent}: {sessionId: string; ag
       <summary className="cursor-pointer">个人提示词 · Agent 仓库只读</summary>
       <p className="mt-2 whitespace-pre-wrap">{current?.personal_prompt || "未设置"}</p>
     </details>
-    <label className="block">工作区提示词 · 当前会话岗位 {workspace && `v${workspace.version}`}
+    <label className="block">工作区提示词 · 当前会话工作规范 {workspace && `v${workspace.version}`}
       <textarea aria-label={`${agent} 成员工作区提示词`} value={prompt}
-        placeholder="描述当前职责、协作边界与验收标准…" maxLength={10000} rows={4}
+        placeholder="描述当前阶段的工作方法、协作边界与验收标准…" maxLength={10000} rows={4}
         onChange={event => setPrompt(event.target.value)} disabled={!workspace || busy}
         className="prompt-editor mt-2" />
     </label>
@@ -74,7 +74,7 @@ export function MemberWorkspaceConfig({sessionId, agent}: {sessionId: string; ag
       <p className="whitespace-pre-wrap">{workspace.fixed}</p>
     </div>}
     <button type="button" disabled={!workspace || workspace.content === prompt || busy}
-      onClick={() => void savePrompt()} className="rounded-md bg-primary px-3 py-1.5 text-primary-foreground disabled:opacity-50">保存岗位说明</button>
+      onClick={() => void savePrompt()} className="rounded-md bg-primary px-3 py-1.5 text-primary-foreground disabled:opacity-50">保存工作规范</button>
     <label className="block">思考程度
       <select aria-label={`${agent} 思考程度`} value={effort}
         onChange={event => setEffort(event.target.value)} disabled={!current?.writable || busy}

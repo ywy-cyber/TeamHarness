@@ -1,7 +1,8 @@
 "use client";
 
 import { useContext, useEffect, useRef, useState } from "react";
-import { Activity, ArrowLeftRight, ChevronRight, ChevronDown, Hash } from "lucide-react";
+import { Activity, ArrowLeftRight, ChevronRight, ChevronDown, Hash, Reply } from "lucide-react";
+import type { MessageReply } from "@/lib/message-reply";
 import { MessageCheckboxes } from "./message-checkboxes";
 
 import { clock, streamLabel, streamSummary, type HarnessState, type StreamEntry, type TranscriptEntry } from "@/lib/harness-api";
@@ -84,14 +85,16 @@ function recipients(entry: StreamEntry) {
   return Array.isArray(targets) && targets.length ? `发送给 ${targets.join("、")}` : "";
 }
 
-export function ConversationRow({ entry }: { entry: TranscriptEntry }) {
+type ReplyAction = {onReply: (reply: MessageReply) => void};
+
+export function ConversationRow({ entry, onReply }: { entry: TranscriptEntry } & ReplyAction) {
   const direct = entry.kind === "direct" || entry.kind === "reply";
-  return <MessageRow entry={{seq: entry.seq ?? 0, kind: direct ? "direct_exchange" : entry.kind,
+  return <MessageRow onReply={onReply} entry={{seq: entry.seq ?? 0, kind: direct ? "direct_exchange" : entry.kind,
     source: entry.from ?? (entry.kind === "user" ? "user" : undefined), at: entry.at ?? 0, summary: entry.text,
     payload: {message: {id: entry.id, external_id: entry.external_id, targets: entry.to, body: entry.text, points: entry.points, reply_to: entry.reply_to}}}} />;
 }
 
-function MessageRow({ entry, onOpen }: { entry: StreamEntry; onOpen?: () => void }) {
+function MessageRow({ entry, onOpen, onReply }: { entry: StreamEntry; onOpen?: () => void } & ReplyAction) {
   const colors = useContext(AgentColorsContext);
   const user = entry.kind === "user";
   const direct = entry.kind === "direct_exchange";
@@ -103,6 +106,17 @@ function MessageRow({ entry, onOpen }: { entry: StreamEntry; onOpen?: () => void
   const report = conversation && !user ? parseReport(body) : null;
   const progress = report?.type === 'update';
   const theme = !user && entry.kind !== "system" ? agentTheme(entry.source, colors) : undefined;
+  const id = message?.id ?? entry.payload?.message_id ?? entry.ref_id ?? `#${entry.seq}`;
+  function reply() {
+    const raw = message?.body ?? entry.payload?.body ?? body;
+    const parsed = user ? null : parseReport(raw);
+    const content = parsed ? [parsed.subject, parsed.text, ...parsed.evidence ?? [], ...parsed.references ?? []]
+      .filter(Boolean).join("\n") : raw;
+    onReply({id, source: user ? "用户" : entry.source ?? "系统",
+      agent: !user && (conversation || direct) ? entry.source : undefined,
+      content: [content, ...message?.points?.map(point => `${point.id} ${point.text}`) ?? []].join("\n"),
+      restricted: direct || entry.kind === "private_user" || parsed?.type === "private"});
+  }
   return (
     <article {...theme} className={cn("grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2 border-b border-border py-2",
       user && "my-1 rounded-md border border-black/20 bg-black/5 px-2.5 dark:border-white/40 dark:bg-black/25",
@@ -119,6 +133,8 @@ function MessageRow({ entry, onOpen }: { entry: StreamEntry; onOpen?: () => void
           </span>
           {recipients(entry) && <span className="text-muted-foreground/80">{recipients(entry)}</span>}
           <span className="tabular-nums">{clock(entry.at)}</span>
+          <button type="button" className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded px-1 hover:bg-muted hover:text-primary"
+            title={`回复 ${id}`} onClick={reply}><Reply className="size-3" />回复</button>
         </header>
         {conversation && !user ? <MessageContent body={body} compact stoppedBy={message?.external_id?.startsWith('stop:') ? entry.source : undefined} className="whitespace-pre-wrap wrap-anywhere text-[13px] leading-5 text-foreground" /> : <p className={cn(
           "whitespace-pre-wrap wrap-anywhere leading-relaxed",
@@ -140,10 +156,10 @@ function MessageRow({ entry, onOpen }: { entry: StreamEntry; onOpen?: () => void
   );
 }
 
-export function ChatStream({ state, onOpenMessage }: {
+export function ChatStream({ state, onOpenMessage, onReply }: {
   state: HarnessState;
   onOpenMessage: (agent: string, messageId: string) => void;
-}) {
+} & ReplyAction) {
   const viewport = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const [selected, setSelected] = useState<readonly MessageCategory[]>(messageCategories);
@@ -191,7 +207,7 @@ export function ChatStream({ state, onOpenMessage }: {
             ["speech", "private_user", "chat", "team_broadcast", "direct_exchange"].includes(entry.kind)
             ? () => onOpenMessage(agent, id) : undefined;
           const message = entry.kind === "direct_exchange" && id ? messages.get(id) : undefined;
-          return <MessageRow key={entry.seq} entry={message ? {...entry, payload: {...entry.payload, message}} : entry} onOpen={open} />;
+          return <MessageRow key={entry.seq} entry={message ? {...entry, payload: {...entry.payload, message}} : entry} onOpen={open} onReply={onReply} />;
         })}
       </div>
     </div>

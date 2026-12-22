@@ -8,7 +8,7 @@ const savedName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.sqlite$/;
 
 function defaultPrompt(agent, replyMode) {
   const task = replyMode === 'peer_message' ? '这是队友消息触发的轮次，仅在有新增信息或需要协调时回复。'
-    : '用户面向全员、点名你或内容与你有关时，须亲自用 broadcast(audience=user) 回应。队友答复或信道冲突不算你已回复。结束工作须同步调用 stop_working。';
+    : '用户面向全员、点名你或内容与你有关时，须亲自用 broadcast(audience=user) 回应。被用户 @ 时先回应问题，再探索。队友答复或信道冲突不算你已回复。结束工作须同步调用 stop_working。';
   return `你是Agent ${agent}。${task}`;
 }
 

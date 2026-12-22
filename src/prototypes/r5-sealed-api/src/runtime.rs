@@ -1030,7 +1030,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             let session = sessions.get_mut(*id).ok_or_else(missing)?;
             session.file.check()?;
             if method == "PATCH" {
-                if body["expected_version"].as_u64().is_none() { return Err(("config","请提供当前岗位版本".into())); }
+                if body["expected_version"].as_u64().is_none() { return Err(("config","请提供当前工作规范版本".into())); }
                 return session.host.control("update_workspace_prompt", json!({"agent":name,
                     "content":body["content"],"expected_version":body["expected_version"]})).map_err(host_failure);
             }

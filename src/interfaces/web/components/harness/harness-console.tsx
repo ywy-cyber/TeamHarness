@@ -9,6 +9,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { COMMAND_LABELS, goalLabels, goalRoundLabel, agentLibrary, conversations, mergeAgentIds, type AgentVersion, type Conversation, type ConversationCatalog } from "@/lib/harness-api";
 import { AgentColorsContext, type AgentColors } from "@/lib/agent-theme";
+import { moveAgent, orderedAgents } from "@/lib/agent-order";
+import type { MessageReply } from "@/lib/message-reply";
 import { harnessApi } from "@/lib/harness-api";
 import { AgentActivity, ChatStream } from "@/components/harness/chat-stream";
 import Link from "next/link";
@@ -185,6 +187,23 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
 }) {
   const { state, connected, error, refresh, send, stop, setReception } = useHarness(session.id);
+  const orderKey = `teamharness:agent-order:${session.id}`;
+  const [agentOrder, setAgentOrder] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(orderKey) ?? "[]");
+      return Array.isArray(saved) && saved.every(name => typeof name === "string") ? saved : [];
+    } catch { return []; }
+  });
+  const displayState = state && {...state, agents: orderedAgents(state.agents, agentOrder)};
+  function reorderAgent(source: string, target: string) {
+    if (!displayState) return;
+    const names = displayState.agents.map(member => member.agent);
+    const next = moveAgent(names, source, target);
+    if (next === names) return;
+    setAgentOrder(next);
+    try { localStorage.setItem(orderKey, JSON.stringify(next)); }
+    catch { toast.warning("浏览器无法保存排序，本次显示已更新。"); }
+  }
   const [panelWidth, setPanelWidth] = useState(400);
   function resizePanel(width: number) {
     setPanelWidth(Math.max(320, Math.min(width, window.innerWidth * 0.6, 960)));
@@ -192,6 +211,11 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
   const [traceOpen, setTraceOpen] = useState(true);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [viewer, setViewer] = useState<{agent: string; target?: MessageTarget} | null>(null);
+  const [reply, setReply] = useState<MessageReply | null>(null);
+  function beginReply(message: MessageReply) {
+    setViewer(null);
+    setReply(message);
+  }
   const [editingAgent, setEditingAgent] = useState<string | null>(null);
   const active = state?.goals?.filter(goal => goal.status === "running").length ?? 0;
 
@@ -367,18 +391,18 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
                   <span className={cn("size-1.5 rounded-full", active ? "bg-emerald-300" : "bg-muted-foreground/40")} />
                   {active ? `${active} 个进行中的目标` : "没有进行中的目标"}
                 </span>
-                {state && <AgentActivity key={session.id} state={state} connected={connected} />}
+                {displayState && <AgentActivity key={session.id} state={displayState} connected={connected} />}
               </div>
             </div>
           </div>
 
           {viewer && (
             <ContextViewer key={`${session.id}:${viewer.agent}:${viewer.target?.messageId}`} sessionId={session.id}
-              agent={viewer.agent} target={viewer.target} onBack={() => setViewer(null)} />
+              agent={viewer.agent} target={viewer.target} onBack={() => setViewer(null)} onReply={beginReply} />
           )}
           <div className={viewer ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
               {state
-                ? <ChatStream state={state} onOpenMessage={(agent, messageId) => {
+                ? <ChatStream state={state} onReply={beginReply} onOpenMessage={(agent, messageId) => {
                   const message = state.messages.find(item => item.source === agent && item.id === messageId);
                   const dispatch = message?.external_id?.match(/^(?:r4|stop):(\d+):/)?.[1];
                   setViewer({agent, target: {messageId, seq: message?.seq, dispatch: dispatch ? Number(dispatch) : undefined}});
@@ -392,7 +416,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
                     </div>
                   )
                   : <LoadingState />}
-              <Composer onSend={handleSend} disabled={!state} participants={state?.participants ?? []} presets={presets}
+              <Composer onSend={handleSend} reply={reply} onClearReply={() => setReply(null)} disabled={!state} participants={state?.participants ?? []} presets={presets}
                 libraryAgents={libraryAgents} />
           </div>
         </section>
@@ -420,10 +444,11 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
             <Button type="button" variant="outline" size="sm" onClick={() => setPermissionsOpen(true)}>会话设置</Button>
             <span className="text-[11px] text-muted-foreground">成员配置在右侧 Agent 卡片的「修改配置」里</span>
           </div>
-          {state ? (
+          {displayState ? (
             <WorkTrace
               onGoal={handleSend}
-              state={state}
+              state={displayState}
+              onReorder={reorderAgent}
               onReceptionChange={handleReception}
               onEditAgent={(agent) => setEditingAgent(agent)}
               onSelectAgent={(agent) => setViewer({agent})}

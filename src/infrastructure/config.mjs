@@ -97,7 +97,7 @@ export function config(input, project = {}, explicit = {}) {
   if (result.context_window === undefined) {
     result.context_window = compactionInput.contextWindow === undefined ? DEFAULT_CONTEXT_WINDOW : compactionInput.contextWindow;
   }
-  for (const [field, fallback, ceiling] of [['timeout_ms', 10000, 300000], ['max_output', DEFAULT_MAX_OUTPUT, 262144],
+  for (const [field, fallback, ceiling] of [['timeout_ms', 30000, 300000], ['max_output', DEFAULT_MAX_OUTPUT, 262144],
     ['max_context_chars', Math.min(result.context_window * 6, 12000000), 12000000]]) {
     if (result[field] === undefined) result[field] = fallback;
     ensure(Number.isInteger(result[field]) && result[field] > 0 && result[field] <= ceiling, 'config', `非法 ${field}`);

@@ -92,7 +92,7 @@ export function SessionPermissionDialog({sessionId, workspace, onClose, deleteCo
           <section aria-label="工作区" className="settings-panel text-xs">
             <h3>工作区</h3>
             <p className="break-all font-mono text-[13px] leading-5 text-primary">{workspace?.trim() || "未返回会话工作区路径"}</p>
-            <p className="text-muted-foreground">成员的岗位说明、思考程度和可用工具在 Agent 卡片里修改。</p>
+            <p className="text-muted-foreground">成员的工作规范、思考程度和可用工具在 Agent 卡片里修改。</p>
           </section>
           {permission.concurrency !== undefined ? (
             <section className="settings-panel">

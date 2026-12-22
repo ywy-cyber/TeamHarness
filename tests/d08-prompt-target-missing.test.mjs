@@ -132,7 +132,7 @@ function sql(file, statement, ...values) {
   } finally { db.close(); }
 }
 
-test('workspace-prompt 未声明文件时仍有独立会话岗位，不暴露其他文件版本', {timeout: 240_000}, async context => {
+test('workspace-prompt 未声明文件时仍有独立会话工作规范，不暴露其他文件版本', {timeout: 240_000}, async context => {
   const work = mkdtempSync(join(root, 'tmp/d08-'));
   const workspace = join(work, 'workspace');
   mkdirSync(workspace);

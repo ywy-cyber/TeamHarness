@@ -2,9 +2,9 @@
 
 固定协作工具是 `broadcast`、`send_message`、`ask_for_confirmation`、`stop_working`、`trace` 和 `update_workspace_prompt`。工作区文件工具按成员配置和权限提供，`skill` 随已启用技能提供。以下 JSON 是工具参数，不是发到聊天框的命令。
 
-## 岗位调整
+## 更新会话工作规范
 
-`update_workspace_prompt` 用 `{"content":"独立复核交付结果，报告未验证项"}` 完整替换自己的会话岗位，空串清空。指挥官可以加 `"agent":"Review"` 指定其他当前成员。只读工作区也可用，因为不修改文件。支持 `async`；需要立即指派任务时，先确认写入成功，再用 `send_message` 联系对方。修改岗位本身不会唤醒成员。
+`update_workspace_prompt` 用 `{"content":"验收阶段逐项复核交付结果，报告未验证项"}` 完整替换自己在当前会话的工作规范，空串清空。调整时保留仍适用的规则。指挥官可以加 `"agent":"Review"` 指定其他当前成员。只读工作区也可用，因为不修改文件。支持 `async`；需要立即指派任务时，先确认写入成功，再用 `send_message` 联系对方。修改规范本身不会唤醒成员。
 
 ## 广播与点对点
 

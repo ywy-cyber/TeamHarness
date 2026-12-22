@@ -1,9 +1,12 @@
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
+import {Agent, fetch} from 'undici';
 import {pi} from './pi.mjs';
 import {reasoningRequest} from './reasoning.mjs';
 import {DEFAULT_PROVIDER_API, ensure, HarnessError, redact, resolveCredential} from './config.mjs';
 import {responsesChoice, responsesRequest, streamedResponses, providerRejection} from './responses.mjs';
+
+const providerDispatcher = new Agent({connectTimeout: 30_000});
 
 const text = content => typeof content === 'string' ? content :
   (content || []).filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -332,6 +335,7 @@ async function requestAttempt(settings, signal, transport, {endpoint, key, wire,
     await beforeSend?.();
     combined.throwIfAborted();
     const response = await providerTransport(() => (transport || fetch)(endpoint, {
+      ...(!transport && {dispatcher: providerDispatcher}),
       method: 'POST', headers: {'Content-Type': 'application/json', Authorization: `Bearer ${key}`},
       body, signal: combined, redirect: 'error'
     }), combined);

@@ -6,6 +6,7 @@ import { ArrowLeft, Bot, Brain, RefreshCw, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
 import { ConversationRow } from "./chat-stream";
+import type { MessageReply } from "@/lib/message-reply";
 import { MessageCheckboxes } from "./message-checkboxes";
 import { agentMessages, agentProcesses, agentMessageCategory, processCategory } from "./message-filter";
 import { conversationApi, isAgentTranscript, type AgentTranscript, type AgentTranscriptPage, type TranscriptEntry } from "@/lib/harness-api";
@@ -67,7 +68,8 @@ function ProcessRow({ entry }: { entry: TranscriptEntry }) {
 }
 
 /** 左侧主区域：以 Agent 视角查看它看到的聊天记录与最近一轮过程。 */
-export function ContextViewer({sessionId, agent, target, onBack}: {
+export function ContextViewer({sessionId, agent, target, onBack, onReply}: {
+  onReply: (reply: MessageReply) => void;
   sessionId: string;
   agent: string;
   target?: MessageTarget;
@@ -268,7 +270,7 @@ export function ContextViewer({sessionId, agent, target, onBack}: {
                 {first && <h3 className="mt-2 border-t-2 border-border py-2 text-[11px] font-semibold text-muted-foreground">
                   {dispatch ? `运行 #${dispatch}` : "最近一轮运行"}
                 </h3>}
-                {dispatch === undefined ? <ConversationRow entry={entry} /> : <ProcessRow entry={entry} />}
+                {dispatch === undefined ? <ConversationRow entry={entry} onReply={onReply} /> : <ProcessRow entry={entry} />}
               </div>
               );
             })}

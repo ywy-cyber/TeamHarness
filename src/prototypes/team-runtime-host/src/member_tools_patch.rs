@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use teamharness_permission_policy::OPTIONAL_TOOLS;
 
-pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、reasoning_effort 或 revision；岗位说明请使用 workspace-prompt";
+pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、reasoning_effort 或 revision；工作规范请使用 workspace-prompt";
 pub const DENIED_TOOL: &str = "permission: 只能选择 Agent 默认工具中已注册的可选工具";
 pub const UNAVAILABLE: &str = "permission: 成员工具配置不可用";
 pub const CONFLICT: &str = "conflict: 成员配置已改变，请重新打开配置后再保存";
