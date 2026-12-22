@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 pub const STORAGE_KEY: &str = "conversation-permission";
 /// Harness 必需的团队工具：始终装载，不受会话权限或 Agent 可选工具配置影响。
-pub const REQUIRED_TOOLS: [&str; 5] = [
+pub const REQUIRED_TOOLS: [&str; 6] = [
+    "update_workspace_prompt",
     "broadcast", "send_message", "stop_working", "trace", "ask_for_confirmation",
 ];
 /// 已注册的可选工具：Agent 新建未指定时默认全部装载；会话权限只在调用时放行或拒绝。
@@ -21,7 +22,7 @@ pub const MODES: [Mode; 3] = [Mode::ReadOnly, Mode::WorkspaceWrite, Mode::FullAc
 pub const WRITE_TOOLS: [&str; 2] = ["write", "edit"];
 pub const MODE_SENSITIVE_TOOLS: [&str; 4] =
     ["read", "write", "edit", "bash"];
-const RETIRED_TOOLS: [&str; 14] = ["self_review", "team_task", "team_event", "update_workspace_prompt", "broadcast_to_team", "send_message_to_team_member",
+const RETIRED_TOOLS: [&str; 13] = ["self_review", "team_task", "team_event", "broadcast_to_team", "send_message_to_team_member",
     "reply_message", "handoff", "satisfy_item", "review_item", "view", "exec", "list_directory", "background_wait"];
 /// full-access 的操作员闸门：宿主必须被显式启用，默认关闭。
 pub const FULL_ACCESS_FLAG: &str = "--enable-full-access";

@@ -1,8 +1,3 @@
-// D-08 回归：`GET …/agents/:agent/workspace-prompt` 与 `…/workspace-prompt/versions/1`
-// 在"会话未声明 workspace 提示词目标"时必须返回 400 + 顶层 error:"prompt_target_missing"，
-// 不能落成存储类错误码 `sealed_store`（宿主 control 的 `prompt_target_missing:` 前缀
-// 曾被 r5-sealed-api 的 host_failure 兜底包成 storage）。已声明会话仍 200。
-//
 // 自足：只驱动 Rust 候选（r5-sealed-api + team-runtime-host + sqlite-manual-dispatch），
 // 不导入现役 Node 应用；HTTP 用 127.0.0.1 随机端口自起自停。
 //
@@ -137,7 +132,7 @@ function sql(file, statement, ...values) {
   } finally { db.close(); }
 }
 
-test('D-08 workspace-prompt 目标未声明 → 400 prompt_target_missing', {timeout: 240_000}, async context => {
+test('workspace-prompt 未声明文件时仍有独立会话岗位，不暴露其他文件版本', {timeout: 240_000}, async context => {
   const work = mkdtempSync(join(root, 'tmp/d08-'));
   const workspace = join(work, 'workspace');
   mkdirSync(workspace);
@@ -172,27 +167,13 @@ test('D-08 workspace-prompt 目标未声明 → 400 prompt_target_missing', {tim
   assert.equal(declaredVersion.body.content, 'D08_V1_BODY');
   console.log('① 已声明 ->', versionsPath, declared.status, '| versions/1', declaredVersion.status);
 
-  // ② 声明被撤回（config 仍在、A 仍在成员表，但没有 workspace_prompt[A]）：两个入口都 400 + 新码。
   sql(file, "UPDATE records SET value=? WHERE key='conversation-config:default'",
     JSON.stringify({agents: ['A'], workspace_prompt: {}}));
-  for (const path of [versionsPath, singlePath(1)]) {
-    const undeclared = await call(path);
-    assert.equal(undeclared.status, 400, undeclared.text);
-    assert.equal(undeclared.body.error, 'prompt_target_missing', undeclared.text);
-    assert.notEqual(undeclared.body.error, 'sealed_store');
-    assert.ok(undeclared.body.message.length > 0, undeclared.text);
-    assert.match(undeclared.body.message, /工作区提示词|workspace/);
-    console.log(`② 未声明 -> GET ${path} ${undeclared.status} ${undeclared.body.error} | ${undeclared.body.message}`);
-  }
-
-  // ③ 会话整体没有显式配置（另一条 TARGET_MISSING 分支）：仍是同一码，不回落 sealed_store。
+  assert.equal((await call(versionsPath)).body.content, '');
+  assert.equal((await call(singlePath(1))).body.error, 'not_found');
   sql(file, "DELETE FROM records WHERE key='conversation-config:default'");
-  for (const path of [versionsPath, singlePath(1)]) {
-    const missing = await call(path);
-    assert.equal(missing.status, 400, missing.text);
-    assert.equal(missing.body.error, 'prompt_target_missing', missing.text);
-    console.log(`③ 无显式配置 -> GET ${path} ${missing.status} ${missing.body.error} | ${missing.body.message}`);
-  }
+  assert.deepEqual((await call(versionsPath)).body.versions, []);
+  assert.equal((await call(singlePath(1))).body.error, 'not_found');
 
   // ④ 恢复声明后仍 200：错误码只跟着"声明状态"变，不是把读入口整体改坏。
   sql(file, `INSERT INTO records(key,value) VALUES('conversation-config:default',?)

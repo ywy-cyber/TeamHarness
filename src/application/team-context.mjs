@@ -7,12 +7,13 @@ import {ContextLog} from '../infrastructure/context-log.mjs';
 import {renderTeamSettings} from './team-runtime.mjs';
 
 export class TeamContext {
-  constructor({store, ledger, settingsForAgent, library, harnessPrompt = DEFAULT_HARNESS_SYSTEM_PROMPT}) {
+  constructor({store, ledger, settingsForAgent, library, harnessPrompt = DEFAULT_HARNESS_SYSTEM_PROMPT, harnessSnapshot}) {
     this.store = store;
     this.ledger = ledger;
     this.settingsForAgent = settingsForAgent;
     this.library = library;
     this.harnessPrompt = harnessPrompt;
+    this.harnessSnapshot = harnessSnapshot ?? (() => ({prompt: this.harnessPrompt}));
   }
 
   roster() {
@@ -49,7 +50,7 @@ export class TeamContext {
     const settings = this.settingsForAgent(agent);
     const settingsSnapshot = JSON.stringify(settings);
     const result = await new ContextHistory(this.store, `agent:${agent}`).compact(settings, {
-      ...settings.compaction, instructions, snapshot: () => this.teammateSnapshot(agent),
+      ...settings.compaction, instructions, snapshot: () => this.teammateSnapshot(agent), harnessSnapshot: this.harnessSnapshot,
       beforeCommit: () => {
         ensure(currentGeneration() === started, 'control_stop', '此回合已被用户硬停止');
         available();
@@ -63,7 +64,7 @@ export class TeamContext {
     return {agent, ...result};
   }
 
-  async previewContext(agent) {
+  async previewContext(agent, project) {
     ensure(this.roster().includes(agent), 'not_found', '会话中没有该 Agent');
     const version = this.library.latest(agent);
     const overrides = this.store.get(`agent-settings:${agent}`) ?? {};
@@ -71,24 +72,27 @@ export class TeamContext {
     const tools = overrides.tools === undefined ? defaults
       : Array.isArray(overrides.tools) ? [...new Set(overrides.tools)].filter(name => defaults.includes(name)) : [];
     const settings = config({...this.settingsForAgent(agent), tools: [...CORE_TOOLS, ...tools]});
-    const rendered = await renderTeamSettings(settings, overrides.agents_md, {harnessPrompt: this.harnessPrompt});
+    const history = ContextLog.active(this.store.database, agent);
+    const rendered = await renderTeamSettings(settings, overrides.agents_md, {
+      harnessPrompt: (history.harnessSnapshot ?? this.harnessSnapshot()).prompt});
     const state = this.ledger.agentState(agent);
     const broadcastCursor = this.store.get(`team-broadcast-seen:${agent}`) ?? 0;
-    const history = ContextLog.active(this.store.database, agent);
     const preloaded = this.ledger.preload(agent, {chatCursor: Math.max(state.chat_cursor, history.cursors?.chatCursor ?? 0),
       inboxCursor: Math.max(state.inbox_cursor, history.cursors?.inboxCursor ?? 0),
       broadcastCursor: Math.max(broadcastCursor, history.cursors?.broadcastCursor ?? 0)});
-    const prompt = overrides.personal_prompt ?? version?.personal_prompt ?? version?.prompt ?? '';
-    const roleMessages = version ? [{role: 'user', content: [{type: 'text',
+    const prompt = version?.personal_prompt ?? version?.prompt ?? '';
+    const roleMessages = version && prompt ? [{role: 'user', content: [{type: 'text',
       text: `[Personal prompt: Agent ${version.id}@${version.version}]\n${prompt}`}], timestamp: Date.now()}] : [];
+    const projection = project?.(history.workspaceChanges, roleMessages);
+    const messages = [...history.messages, ...preloaded.messages];
     const latest = this.store.list('session:').filter(session => session.actor === agent)
       .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0];
     return {
       agent, session: latest?.id ?? null, system_prompt: rendered.system_prompt,
       model: {provider_id: rendered.provider_id, model: rendered.model, network: rendered.network},
       tools: rendered.tools, cursors: {chat: state.chat_cursor, inbox: state.inbox_cursor, broadcast: broadcastCursor},
-      role_messages: roleMessages, preloaded: preloaded.messages,
-      messages: [{role: 'system', content: rendered.system_prompt}, ...roleMessages, ...history.messages, ...preloaded.messages],
+      role_messages: projection?.render([], true) ?? roleMessages, preloaded: preloaded.messages,
+      messages: [{role: 'system', content: rendered.system_prompt}, ...(projection?.render(messages) ?? [...roleMessages, ...messages])],
     };
   }
 

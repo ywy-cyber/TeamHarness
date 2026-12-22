@@ -45,6 +45,7 @@ export interface AgentState {
   blocked?: boolean;
   compaction?: {enabled: boolean; checkpoints: number; last_at: string | null; last_auto_at?: number | null; busy?: boolean};
   context_budget?: {window: number; max_output: number};
+  system_prompt_version?: {pinned: number | null; latest: number};
 }
 
 // 契约的权威定义在 contracts/*.schema.json，类型由 scripts/generate-contract-types.mjs 生成。
@@ -175,7 +176,6 @@ export interface MemberTools {
   skills_inherited?: boolean;
   revision?: number;
   personal_prompt?: string;
-  personal_prompt_inherited?: boolean;
   reasoning_effort?: string;
   reasoning_options?: string[];
   model_reasoning_effort?: string;
@@ -458,7 +458,13 @@ export function conversationApi(sessionId: string) {
     updateMemberSkills: (agent: string, skills: string[] | null, revision: number | undefined, signal: AbortSignal) =>
       request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify({skills, revision}), signal},
         value => isWritableMemberTools(value) && stringList(value.skills), "成员技能保存回执无效", "成员技能保存回执无效"),
-    updateMemberWorkspace: (agent: string, patch: {personal_prompt?: string | null; reasoning_effort?: string | null; revision?: number}) =>
+    workspacePrompt: (agent: string, signal: AbortSignal) =>
+      request<{content: string; version: number; fixed: string; commanders: string[]}>(
+        `${prefix}/agents/${encodeURIComponent(agent)}/workspace-prompt`, {signal, cache: "no-store"}),
+    saveWorkspacePrompt: (agent: string, content: string, expected_version: number) =>
+      request<{version: number}>(`${prefix}/agents/${encodeURIComponent(agent)}/workspace-prompt`,
+        {method: "PATCH", body: JSON.stringify({content, expected_version})}),
+    updateMemberWorkspace: (agent: string, patch: {reasoning_effort?: string | null; revision?: number}) =>
       request<MemberTools>(memberTools(agent), {method: "PATCH", body: JSON.stringify(patch)}),
     /** 该成员在当前会话下的聊天记录（它视角的共享流 + 最近一轮过程）。 */
     transcript: (agent: string, signal: AbortSignal) => request<AgentTranscript>(
@@ -521,6 +527,7 @@ export interface SessionPermission {
 }
 
 export const COMMAND_LABELS: Record<string, string> = {
+  commander_permission: "指挥官名单已写入对话",
   goal: "目标指令已处理",
   add_agent: "Agent 已加入",
   remove_agent: "Agent 已移出",

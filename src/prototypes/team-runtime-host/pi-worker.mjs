@@ -4,10 +4,11 @@ import {piAgentKernel} from '../../application/agent.mjs';
 import {createToolGate} from '../team-runtime-tool-gate/index.mjs';
 import {isBusyError, openContextReader} from './context.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
+import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
 import {chatTools, toolActorView} from './chat-tools.mjs';
 import {observeProviderRejection} from './provider-response-observer.mjs';
 import {skillPrefix, skillTool} from './skill-tool.mjs';
-import {composePromptPrefixes} from './prompt-prefixes.mjs';
+import {composePromptPrefixes, workspaceTimeline} from './prompt-prefixes.mjs';
 import {asyncTools} from './async-tools.mjs';
 import {boundedText} from '../../infrastructure/bounded-text.mjs';
 import {redact, redactValue} from '../../infrastructure/config.mjs';
@@ -142,12 +143,22 @@ try {
     }
   }
   let promptFailure;
+  const timeline = workspaceTimeline(history.workspaceChanges);
   async function promptPrefixRoles() {
     try {
       const workspace = await requestWorkspacePrompt();
-      const prefixes = composePromptPrefixes({workspace, role: modelScope?.role, timestamp: Date.now()});
+      const prefixes = composePromptPrefixes({workspace: nativeChat ? null : workspace, role: modelScope?.role, timestamp: Date.now()});
       if (skillsPrompt) prefixes.push({role: 'user', content: [{type: 'text', text: skillsPrompt}], timestamp: Date.now()});
-      return prefixes;
+      if (!nativeChat) return prefixes;
+      const projection = timeline.project(workspace, prefixes);
+      projection.systemPrompt = compacted => {
+        if (compacted) {
+          activeHarness = loadHarnessSystemPrompt(providerFile);
+          activeSystemPrompt = candidateProvider(providerFile, modelScope, activeHarness).system_prompt;
+        }
+        return activeSystemPrompt;
+      };
+      return projection;
     } catch (error) {
       promptFailure = typeof error.code === 'string' ? error.code : 'instructions';
       throw error;
@@ -156,14 +167,17 @@ try {
   const providerFile = operation ? approvedConfig : process.env[providerConfigEnv];
   const useProvider = providerFile !== undefined;
   const modelScope = useProvider ? reader.readModelScope() : undefined;
-  const settings = useProvider ? candidateProvider(providerFile, modelScope) : fixtureSettings();
+  const initialHarness = useProvider ? history.harnessSnapshot ?? loadHarnessSystemPrompt(providerFile) : undefined;
+  let activeHarness = initialHarness;
+  const settings = useProvider ? candidateProvider(providerFile, modelScope, initialHarness) : fixtureSettings();
+  let activeSystemPrompt = settings.system_prompt;
   const modelSnapshot = JSON.stringify(modelScope);
   const settingsSnapshot = useProvider ? JSON.stringify(settings) : undefined;
   const requireProviderCurrent = () => {
     requireCurrent();
     const currentModel = reader.readModelScope();
     if (JSON.stringify(currentModel) !== modelSnapshot ||
-      JSON.stringify(candidateProvider(providerFile, currentModel)) !== settingsSnapshot) {
+      JSON.stringify(candidateProvider(providerFile, currentModel, initialHarness)) !== settingsSnapshot) {
       gateScopeFailure = 'tool_permission';
       throw new Error('tool_permission');
     }
@@ -338,14 +352,22 @@ try {
       if (data.type === 'message') history.ids.push(entry.id);
     };
     for (const message of pending) append({type: 'message', message});
+    const change = timeline.accept(history.ids.length, Boolean(checkpoint));
     if (checkpoint) {
       const firstKeptEntryId = history.ids[checkpoint.index];
       if (!firstKeptEntryId) throw new Error('invalid compaction boundary');
-      append({type: 'compaction', firstKeptEntryId, summary: checkpoint.summary, automaticAt: Date.now()});
+      append({type: 'compaction', firstKeptEntryId, summary: checkpoint.summary, automaticAt: Date.now(), harnessSnapshot: activeHarness});
+      history.harnessSnapshot = activeHarness;
       checkpoint = undefined;
     }
-    for (const message of [event.message, ...event.toolResults]) append({type: 'message', message});
+    append({type: 'message', message: event.message, ...change});
+    for (const message of event.toolResults) append({type: 'message', message});
     entries.at(-1).cursors = cursors;
+    if (!history.harnessSnapshot) {
+      entries[0].harnessSnapshot = activeHarness;
+      history.harnessSnapshot = activeHarness;
+    }
+    entries.at(-1).harnessVersion = activeHarness.version ?? 0;
     emit('pi_history', {revision: history.revision++, entries: entries.map(entry => JSON.stringify(redactValue(entry))), jobs: outboundJobs});
     acceptedInput = undefined;
   }

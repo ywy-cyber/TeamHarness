@@ -233,14 +233,15 @@ test('session config drives per-request workspace/personal user prefixes', {time
       assert.match(textContent(body.messages[0]), /【Agent 个人提示词/, `${mode}: profile section missing`);
       assert.match(textContent(body.messages[0]), /P5_PROFILE_SYSTEM/, `${mode}: profile system_prompt missing`);
       const users = body.messages.filter(message => message.role === 'user');
-      assert.equal(users.filter(message => textContent(message).startsWith('[Workspace prompt:')).length, 1,
-        `${mode}: exactly one workspace prefix per request`);
+      const workspaces = users.filter(message => textContent(message).startsWith('[Workspace prompt:'));
+      assert.equal(workspaces.length, {scope:1,guide:2,legacy:3}[mode]);
       assert.equal(users.filter(message => textContent(message).startsWith('[Personal prompt:')).length, 1,
         `${mode}: exactly one personal prefix per request`);
       const first = body.messages.findIndex(message => message.role !== 'system');
-      assert.match(textContent(body.messages[first]), new RegExp(`^\\[Workspace prompt: ${filename.replace('.', '\\.')}\\]`),
-        `${mode}: workspace first after system`);
-      assert.match(textContent(body.messages[first]), new RegExp(marker), `${mode}: workspace content`);
+      assert.match(textContent(body.messages[first]), /P5_SCOPE_ALPHA/);
+      assert.match(textContent(workspaces.at(-1)), new RegExp(`^\\[Workspace prompt: ${filename.replace('.', '\\.')}\\]`));
+      assert.match(textContent(workspaces.at(-1)), new RegExp(marker), `${mode}: workspace content`);
+      if (mode !== 'scope' && body === captured[0]) assert.equal(body.messages.at(-1), workspaces.at(-1));
       assert.match(textContent(body.messages[first + 1]), /^\[Personal prompt: Agent A@1\]\nP5_PERSONAL_PROMPT/,
         `${mode}: personal second`);
       assert.doesNotMatch(textContent(body.messages[first + 2] ?? {content: []}), /P5_SCOPE_ALPHA|P5_GUIDE_BETA|P5_LEGACY_AGENTS/,
@@ -323,7 +324,6 @@ test('session config drives per-request workspace/personal user prefixes', {time
   assert.equal(bodiesFor('budget').length, 0, 'budget check happens before the wire request');
   configure(configFile, workspace);
 
-  // ⑥ 旧会话没有配置：默认文件名候选 AGENTS.md 生效；没有候选时不注入 workspace。
   db.prepare("DELETE FROM records WHERE key='conversation-config:default'").run();
   const legacyView = await control('conversation_config');
   assert.equal(legacyView.ok, true, legacyView.error);
@@ -333,8 +333,10 @@ test('session config drives per-request workspace/personal user prefixes', {time
   renameSync(join(workspace, 'AGENTS.md'), join(work, 'AGENTS.md'));
   assert.equal((await run('nofile')).event, 'finished', stderr);
   for (const body of bodiesFor('nofile')) {
-    assert.equal(body.messages.filter(message =>
-      message.role === 'user' && textContent(message).startsWith('[Workspace prompt:')).length, 0);
+    const updates = body.messages.filter(message =>
+      message.role === 'user' && textContent(message).startsWith('[Workspace prompt:'));
+    assert.equal(updates.length, 4);
+    assert.match(textContent(updates.at(-1)), /当前会话指挥官：未指定/);
     assert.equal(body.messages.filter(message =>
       message.role === 'user' && textContent(message).startsWith('[Personal prompt:')).length, 1);
   }

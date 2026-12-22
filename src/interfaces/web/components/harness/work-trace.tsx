@@ -280,6 +280,14 @@ function AgentsPanel({
               {(agent.compaction?.last_auto_at ?? agent.compaction?.last_at) &&
                 ` · ${new Date(agent.compaction.last_auto_at ?? agent.compaction.last_at!).toLocaleString()}`}
             </p>
+            {agent.system_prompt_version && (
+              <p className="mt-1 text-[10.5px] text-muted-foreground">
+                系统提示词 v{agent.system_prompt_version.pinned ?? agent.system_prompt_version.latest}
+                {agent.system_prompt_version.pinned == null ? "（下次运行绑定）" :
+                  agent.system_prompt_version.pinned !== agent.system_prompt_version.latest &&
+                  <span className="text-amber-300"> → v{agent.system_prompt_version.latest}（下次压缩更新）</span>}
+              </p>
+            )}
             <p className="mt-1 text-[10.5px] text-muted-foreground">
               {(() => {
                 const usage = state.context_usage?.[agent.agent];
@@ -295,7 +303,7 @@ function AgentsPanel({
               <Button type="button" variant="outline" size="sm"
                 className="relative z-10 mt-2 h-7 w-full text-[11px]"
                 disabled={pending !== null}
-                title="修改该成员在当前会话的思考程度、个人提示词与可用工具"
+                title="修改该成员在当前会话的岗位说明、思考程度与可用工具"
                 onClick={() => onEditAgent(agent.agent)}>
                 修改配置
               </Button>

@@ -63,7 +63,7 @@ export function HarnessSettings() {
       const next = await harnessApi().savePrompt(draft, config.revision);
       setConfig(next);
       setDraft(next.system_prompt.prompt);
-      setSaved(`系统规范已保存 · v${next.system_prompt.version}`);
+      setSaved(`系统规范已保存 · v${next.system_prompt.version}。已有上下文将在各自下次成功压缩时更新。`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally { setBusy(false); }

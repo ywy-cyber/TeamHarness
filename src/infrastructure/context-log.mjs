@@ -21,11 +21,16 @@ export class ContextLog {
         ids.push(checkpoint.id);
       }
     }
-    for (const entry of entries) if (entry.type === 'message') {
+    const workspaceChanges = [];
+    for (const entry of entries) {
+      if (entry === checkpoint) workspaceChanges.length = 0;
+      if (entry.type !== 'message') continue;
+      if (entry.workspaceChange) workspaceChanges.push({index: messages.length, workspace: entry.workspaceChange});
       messages.push(entry.message);
       ids.push(entry.id);
     }
-    return {messages, ids, revision: meta.revision, lastId: meta.last_id,
+    return {messages, ids, workspaceChanges, harnessSnapshot: entries.findLast(entry => entry.harnessSnapshot)?.harnessSnapshot,
+      revision: meta.revision, lastId: meta.last_id,
       cursors: entries.findLast(entry => entry.cursors)?.cursors};
   }
 

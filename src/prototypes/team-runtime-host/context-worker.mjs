@@ -2,7 +2,6 @@
 // compaction. Rust serves the HTTP routes and owns dispatch/permission rules;
 // the Pi-specific projection/compaction and prompt rendering stay in the Node
 // worker runtime, matching the Pi agent boundary.
-import fs from 'node:fs';
 import path from 'node:path';
 import {lstatSync, realpathSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
@@ -10,7 +9,8 @@ import {Store} from '../../infrastructure/store.mjs';
 import {loadProfiles, ensure, redact} from '../../infrastructure/config.mjs';
 import {Ledger} from '../../infrastructure/ledger.mjs';
 import {TeamContext} from '../../application/team-context.mjs';
-import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../../domain/harness-prompt.mjs';
+import {workspaceTimeline} from './prompt-prefixes.mjs';
+import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
 
 const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
 const canonicalIdentity = file => {
@@ -65,14 +65,12 @@ try {
       `Agent ${member} 引用的 profile 不存在: ${version.profile}`);
     return profiles[version.profile];
   };
-  const document = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  const harness = document?.harness_system_prompt;
-  const configured = typeof harness === 'string' ? harness : harness?.prompt;
   const team = new TeamContext({store, ledger: new Ledger(store), settingsForAgent, library,
-    harnessPrompt: configured && String(configured).trim() ? String(configured) : DEFAULT_HARNESS_SYSTEM_PROMPT});
+    harnessSnapshot: () => loadHarnessSystemPrompt(configFile)});
   let result;
   if (command === 'context') {
-    result = await team.previewContext(agent);
+    const workspace = JSON.parse(instructionsJson);
+    result = await team.previewContext(agent, (changes, prefixes) => workspaceTimeline(changes).project(workspace, prefixes));
   } else if (command === 'compact') {
     const instructions = JSON.parse(instructionsJson);
     if (instructions !== null && instructions !== undefined && typeof instructions !== 'string') {

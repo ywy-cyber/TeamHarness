@@ -64,13 +64,14 @@ Harness 配置可分别提交 `system_prompt`、`profiles`、`skills_root` 或 `
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET / PATCH | `/settings` | 查看 `writable`、`revision`、有效及可选工具和技能。按需修改 `tools`、`skills`、`personal_prompt`、`reasoning_effort` 等；带上读取到的版本号 |
+| GET / PATCH | `/settings` | 查看 `writable`、`revision`、只读的 `personal_prompt`。按需修改 `tools`、`skills`、`reasoning_effort`，带上读取到的版本号 |
 | PATCH | `/reception` | `{"blocked":true}` 暂停，`false` 恢复 |
 | GET | `/transcript` | 最近执行记录；用 `?before=<older_cursor>` 向前翻页，游标为空时停止 |
 | GET | `/transcript?stream=delta` | SSE 增量；定位历史消息和实时展示共用此成员时间线 |
 | GET | `/context` | 当前成员上下文预览 |
 | POST | `/compact` | 可传 `{"instructions":"保留未解决的复核项"}`，返回 `compacted` 或 `not_needed` |
-| GET | `/workspace-prompt`、`/workspace-prompt/versions/:number` | 查询已记录的提示词版本和指定版本，不等于文件系统全部编辑历史 |
+| GET / PATCH | `/workspace-prompt` | 读取 `content`、`version`、`fixed`、`commanders` 和版本列表。提交 `{"content":"负责复核","expected_version":0}`，版本不匹配时重新读取 |
+| GET | `/workspace-prompt/versions/:number` | 查询指定版本的岗位正文 |
 | POST | `/workspace-prompt/rollback` | `{"version":1,"reason":"恢复已核对的说明"}`，受宿主授权和版本检查约束 |
 
 接口实现见 [Rust 路由](../src/prototypes/r5-sealed-api/src/runtime.rs)，前端请求及校验见[网页客户端](../src/interfaces/web/lib/harness-api.ts)。Agent 可调用的工具和这些 HTTP 端点不是一一对应关系，见[工具协议](tools.md)。

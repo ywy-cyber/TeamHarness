@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use teamharness_permission_policy::OPTIONAL_TOOLS;
 
-pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、personal_prompt、reasoning_effort、agents_md 或 revision";
+pub const INVALID_PATCH: &str = "config: 仅接受 tools、skills、reasoning_effort 或 revision；岗位说明请使用 workspace-prompt";
 pub const DENIED_TOOL: &str = "permission: 只能选择 Agent 默认工具中已注册的可选工具";
 pub const UNAVAILABLE: &str = "permission: 成员工具配置不可用";
 pub const CONFLICT: &str = "conflict: 成员配置已改变，请重新打开配置后再保存";
@@ -10,11 +10,10 @@ const REASONING_OPTIONS: [&str; 6] = ["default", "off", "low", "medium", "high",
 
 /// 校验并生成新的成员覆盖。工具的装载范围只由 Agent 版本默认值/可用工具决定，
 /// 会话权限不参与这里的选择；写入只允许已注册且未受限的可选工具。
-/// 同时允许保存会话成员的个人提示词与思考强度，revision 用于乐观并发。
 pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value) -> Result<Value, &'static str> {
     let fields = patch.as_object().filter(|fields| !fields.is_empty()).ok_or(INVALID_PATCH)?;
     if fields.keys().any(|key| !matches!(key.as_str(),
-        "tools" | "skills" | "personal_prompt" | "reasoning_effort" | "agents_md" | "revision"))
+        "tools" | "skills" | "reasoning_effort" | "revision"))
     {
         return Err(INVALID_PATCH);
     }
@@ -67,13 +66,6 @@ pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value)
             next_fields.insert("tools".into(), requested.clone());
         }
     }
-    if let Some(prompt) = fields.get("personal_prompt") {
-        match prompt {
-            Value::Null => { next_fields.remove("personal_prompt"); }
-            Value::String(text) if text.len() <= 30_000 => { next_fields.insert("personal_prompt".into(), prompt.clone()); }
-            _ => return Err("config: 成员提示词须为不超过30000字节的字符串，或null恢复继承"),
-        }
-    }
     if let Some(effort) = fields.get("reasoning_effort") {
         match effort {
             Value::Null => { next_fields.remove("reasoning_effort"); }
@@ -81,13 +73,6 @@ pub fn next_override(current: Option<&Value>, projection: &Value, patch: &Value)
                 next_fields.insert("reasoning_effort".into(), effort.clone());
             }
             _ => return Err("config: 思考程度必须是 default/off/low/medium/high/max 之一"),
-        }
-    }
-    if let Some(agents_md) = fields.get("agents_md") {
-        match agents_md {
-            Value::Null => { next_fields.remove("agents_md"); }
-            Value::String(_) => { next_fields.insert("agents_md".into(), agents_md.clone()); }
-            _ => return Err("config: agents_md 须为字符串或null"),
         }
     }
     Ok(next)
@@ -122,13 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn allows_optional_tools_prompt_reasoning_and_preserves_unrelated_overrides() {
+    fn allows_optional_tools_reasoning_but_not_personal_prompt() {
         let projected = projection();
         let current = json!({"agents_md":"old", "workspaceReadTools":true, "tools":["read"], "revision":2});
         assert_eq!(next_override(Some(&current), &projected, &json!({"tools":["write","edit","bash"],
-            "personal_prompt":"会话级提示词", "reasoning_effort":"medium", "revision":2})),
+            "reasoning_effort":"medium", "revision":2})),
             Ok(json!({"agents_md":"old","workspaceReadTools":true,"tools":["write","edit","bash"],
-                "revision":2,"personal_prompt":"会话级提示词","reasoning_effort":"medium"})));
+                "revision":2,"reasoning_effort":"medium"})));
+        assert_eq!(next_override(None,&projected,&json!({"personal_prompt":"不应覆盖"})),Err(INVALID_PATCH));
         assert_eq!(next_override(Some(&current), &projected, &json!({"tools":null})), Ok(json!({"agents_md":"old","revision":2})));
         assert_eq!(next_override(None, &projected, &json!({"tools":[]})), Ok(json!({"tools":[]})));
     }

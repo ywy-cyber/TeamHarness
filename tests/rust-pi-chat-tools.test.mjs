@@ -67,8 +67,11 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
     new Trace(seed).initialize();
     if (compact) new ContextLog(seed, 'context-history:agent:A').append([
       {type: 'message', id: 'older', parentId: null, timestamp: new Date().toISOString(),
+        workspaceChange: {filename:'session',text:'former assignment'},
+        harnessSnapshot: {prompt:'old global rules',version:1},
         message: {role: 'user', content: [{type: 'text', text: 'historical marker '.repeat(1800)}], timestamp: 1}},
       {type: 'message', id: 'recent', parentId: 'older', timestamp: new Date().toISOString(),
+        workspaceChange: {filename:'session',text:'outdated assignment'},
         message: {role: 'user', content: [{type: 'text', text: 'recent marker'}], timestamp: 2}},
     ]);
   } finally { seed.close(); }
@@ -103,11 +106,17 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
       const body = JSON.parse(raw);
       if (compact && !body.tools) {
         assert(raw.includes('historical marker'));
+        writeFileSync(config, JSON.stringify({...JSON.parse(readFileSync(config)), harness_system_prompt: {prompt:'new global rules',version:2}}));
         return sendReply(response, [], 'condensed marker');
       }
       if (compact && !raw.includes('Personal prompt: Agent B@')) {
+        assert.match(body.messages[0].content, /new global rules/);
+        assert.doesNotMatch(raw,/old global rules|future global rules/);
+        writeFileSync(config, JSON.stringify({...JSON.parse(readFileSync(config)), harness_system_prompt: {prompt:'future global rules',version:3}}));
         assert(!raw.includes('historical marker'));
         assert(raw.includes('condensed marker'));
+        assert.match(body.messages[1].content,/当前会话指挥官/);
+        assert.doesNotMatch(raw,/former assignment|outdated assignment/);
       }
       const index = calls.push(body) - 1;
       if (changeCatalog === 'C' && index === 0) {
@@ -137,7 +146,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         assert(body.messages.at(-2).content.includes('重新加入后继续'));
         return sendReply(response, [stop('rejoined')]);
       }
-      const names = ['ask_for_confirmation', 'broadcast', 'send_message', 'stop_working', 'trace'];
+      const names = ['ask_for_confirmation', 'broadcast', 'send_message', 'stop_working', 'trace', 'update_workspace_prompt'];
       assert.deepEqual(body.tools.map(tool => tool.function.name).sort(),
         names);
       assert(body.messages.some(message => message.role === 'user' && message.content.includes('当前团队在做什么')));

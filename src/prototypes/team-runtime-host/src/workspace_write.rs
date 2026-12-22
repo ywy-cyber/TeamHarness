@@ -6,7 +6,6 @@ pub const MAX_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     Existing,
-    File,
     Parents,
 }
 

@@ -52,7 +52,7 @@ export function chatTools({grantedTools, view, request, observed,
   const granted = new Set(grantedTools);
   const allowed = name => granted.has(name);
   const definitions = [...ledgerToolDefinitions, ...(workspaceRead ? fileTools.filter(tool => allowed(tool.name)) : [])]
-    .filter(tool => fileToolNames.has(tool.name) || ['broadcast', 'send_message', 'stop_working', 'ask_for_confirmation'].includes(tool.name) || allowed(tool.name));
+    .filter(tool => fileToolNames.has(tool.name) || ['broadcast', 'send_message', 'stop_working', 'ask_for_confirmation', 'update_workspace_prompt'].includes(tool.name) || allowed(tool.name));
   return definitions.map(tool => {
     if (tool.name === 'trace' || actionArgumentHints.has(tool.name)) {
       return {...tool, execute: async (callId, args) => {
@@ -104,6 +104,7 @@ export function chatTools({grantedTools, view, request, observed,
           const required = code === 'greeting_reply_required';
           const toolError = code === 'goal_report_required' ? '尚未停止。先用 broadcast（audience=user，type=update，subject 写标题，text 写进展）成功报告当前目标。全目标已达成才在 text 开头写 [GOAL_DONE] 加证据；停工理由和私信不计确认。再同步调用 stop_working。' :
             tool.name === 'stop_working' && code === 'arguments' ? '只需填写非空的 reason。' :
+            tool.name === 'update_workspace_prompt' && code === 'tool_permission' ? '只能修改自己的岗位；仅当前会话指挥官可指定其他在场成员。' :
             tool.name === 'bash' ? bashError(code) :
               code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? workspacePath.description :
               tool.name === 'read' && code === 'not_found' ? '工作区路径不存在，请核对相对路径。' :

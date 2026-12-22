@@ -276,7 +276,12 @@ fn fallback_prompt(host: &Host<'_>) -> Result<Option<WorkspacePrompt>, String> {
 /// 出站拼装时按会话配置解析工作区提示词。配置存在时：声明了文件就必须读得到
 /// （缺失/越界/非普通文件显式报 `instructions`），未声明则该成员没有 workspace 前缀。
 pub fn workspace_prompt(host: &Host<'_>, agent: &str) -> Result<Option<WorkspacePrompt>, String> {
-    match load(&host.db, host.session())? {
+    let config = load(&host.db, host.session())?;
+    let filename = config.as_ref().and_then(|value| value.workspace_prompt.get(agent)).map(String::as_str).unwrap_or("session");
+    if let Some(text) = crate::workspace_prompt::latest(host,agent,filename)? {
+        return Ok(Some(WorkspacePrompt {filename: filename.to_owned(),text}));
+    }
+    match config {
         Some(config) => match config.workspace_prompt.get(agent) {
             Some(filename) => read_prompt(host, filename)?
                 .map(|text| bounded(text).map(|text| WorkspacePrompt {filename: filename.clone(), text}))
@@ -450,19 +455,20 @@ fn materialize_prompts(host: &Host<'_>, agents: &[String]) -> Result<Value, Stri
             .ok_or_else(|| format!("workspace: Agent 名称不能用作提示词文件名: {agent}"))?;
         match config.workspace_prompt.get(agent) {
             // 已有声明：不覆盖。受管目录里的文件若被删除则补回空文件，旧 basename 声明不动。
-            Some(existing) => {
-                if existing == &canonical {
-                    crate::workspace_setup::ensure_empty_file(root, existing)
-                        .map_err(|error| format!("workspace: {error}"))?;
-                }
-                continue;
-            }
+            Some(existing) if existing != &canonical => continue,
+            Some(_) => {}
             None => {
-                crate::workspace_setup::ensure_empty_file(root, &canonical)
-                    .map_err(|error| format!("workspace: {error}"))?;
-                config.workspace_prompt.insert(agent.clone(), canonical);
+                config.workspace_prompt.insert(agent.clone(), canonical.clone());
                 created.push(agent.clone());
             }
+        }
+        crate::workspace_setup::ensure_empty_file(root, &canonical)
+            .map_err(|error| format!("workspace: {error}"))?;
+        if crate::workspace_prompt::latest(host,agent,&canonical)?.is_none() {
+            let seed = bounded(root.read_direct(&canonical)?)?;
+            host.db.run(c"INSERT INTO workspace_prompt_version(version,session,agent,filename,content,kind,reason,ts)
+                VALUES (0,?,?,?,?,'initial','workspace',?)",
+                &[Text(host.session()),Text(agent),Text(&canonical),Text(&seed),Integer(now())])?;
         }
     }
     let changed = if created.is_empty() { false } else { write(&host.db, host.session(), &config)? };

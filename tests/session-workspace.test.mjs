@@ -170,12 +170,29 @@ test('P9 ①③④ 工作区结构与 /add_agent 空提示词', {timeout: 180_00
   assert.equal(readFileSync(promptB, 'utf8'), '');
   let view = (await service.request('GET', `${session}/config`)).body;
   assert.equal(view.workspace_prompt.B, '.teamharness/workspace-prompts/B.md');
+  const command = text => service.request('POST', `${session}/chat`, {text});
+  const promptPath = `${session}/agents/B/workspace-prompt`;
+  const readRole = async () => (await service.request('GET', promptPath)).body;
+  assert.equal((await command('/commander_permission @A')).status, 200);
+  assert.deepEqual((await command('/commander_permission @B')).body.commanders, ['A','B']);
+  assert.match((await readRole()).fixed, /@A、@B.*\n你具有指挥官权限/);
+  assert.notEqual((await command('/commander_permission revoke @A @missing')).status, 200);
+  assert.deepEqual((await command('/commander_permission')).body.commanders, ['A','B']);
+  assert.deepEqual((await command('/commander_permission revoke @A')).body.commanders, ['B']);
+  assert.equal((await service.request('PATCH',promptPath,{content:'复核交付',expected_version:0})).status,200);
+  assert.notEqual((await service.request('PATCH',promptPath,{content:'过期',expected_version:0})).status,200);
+  assert.equal((await readRole()).content,'复核交付');
+  const separate = await service.request('GET',`/conversations/${again.body.id}/agents/B/workspace-prompt`);
+  assert.equal(separate.body.content,'');
+  assert.deepEqual(separate.body.commanders,[]);
 
   // ④ 已有文件不清空：写内容 → 移除再添加 → 内容仍在。
   writeFileSync(promptB, 'AUTHORED_BY_AGENT');
   assert.equal((await service.request('POST', `${session}/chat`, {text: '/remove_agent @B'})).status, 200);
   assert.equal((await service.request('POST', `${session}/chat`, {text: '/add_agent @B'})).status, 200);
   assert.equal(readFileSync(promptB, 'utf8'), 'AUTHORED_BY_AGENT');
+  assert.equal((await readRole()).content,'复核交付');
+  assert.deepEqual((await readRole()).commanders,[]);
   view = (await service.request('GET', `${session}/config`)).body;
   assert.equal(view.workspace_prompt.B, '.teamharness/workspace-prompts/B.md');
   console.log('①③④ 结构/空提示词/不覆盖 通过');
@@ -246,6 +263,7 @@ test('P9 ⑤⑥⑦ 派发根按会话 workspace、旧会话回退、agent-role �
   assert.equal(generated.status, 0, generated.stderr);
 
   const calls = [];
+  const planned = [];
   const failures = [];
   const gateway = createHttpsServer({key: readFileSync(key), cert: readFileSync(cert)}, async (request, response) => {
     try {
@@ -256,8 +274,8 @@ test('P9 ⑤⑥⑦ 派发根按会话 workspace、旧会话回退、agent-role �
       calls.push(body);
       const completed = body.messages.filter(message => message.role === 'assistant' &&
         Array.isArray(message.tool_calls) && message.tool_calls.length).length;
-      const step = completed === 0 ? {name: 'read', args: {path: 'probe.txt'}}
-        : {name: 'stop_working', args: {reason: 'synthetic'}};
+      const step = planned.shift() ?? (completed === 0 ? {name: 'read', args: {path: 'probe.txt'}}
+        : {name: 'stop_working', args: {reason: 'synthetic'}});
       const frame = (delta, reason) => `data: ${JSON.stringify({choices: [
         {index: 0, delta, finish_reason: reason},
       ]})}\n\n`;
@@ -271,7 +289,7 @@ test('P9 ⑤⑥⑦ 派发根按会话 workspace、旧会话回退、agent-role �
   await once(gateway, 'listening');
   const baseUrl = `https://127.0.0.1:${gateway.address().port}/v1`;
 
-  const library = [workspaceAgent('A', {personal_prompt: 'SW_PERSONAL_V1'}),
+  const library = [workspaceAgent('B'),workspaceAgent('A', {personal_prompt: 'SW_PERSONAL_V1'}),
     workspaceAgent('A', {version: 2, profile: 'latest', personal_prompt: 'SW_PERSONAL_V2'})];
   const config = join(work, 'online.json');
   writeFileSync(config, JSON.stringify(providerConfig(globalWorkspace, baseUrl, {local: 'sw-v1', latest: 'sw-v2'})));
@@ -307,6 +325,31 @@ test('P9 ⑤⑥⑦ 派发根按会话 workspace、旧会话回退、agent-role �
   const sessionWire = JSON.stringify(sessionCalls.at(-1).messages);
   assert.ok(sessionWire.includes('SW_SESSION_ROOT'), sessionWire);
   assert.ok(!sessionWire.includes('SW_GLOBAL_ROOT'), 'session run must not read the global root');
+  const command = text => service.request('POST', `${session}/chat`, {text});
+  assert.equal((await command('/add_agent @B')).status,200);
+  const update = args => planned.push({name:'update_workspace_prompt', args});
+  const role = async agent => (await service.request('GET',`${session}/agents/${agent}/workspace-prompt`)).body;
+  update({agent:'B',content:'unauthorized'});
+  update({content:'SW_REVIEWER'});
+  const self = await run(session,'SW_SELF');
+  assert.equal((await role('B')).content,'');
+  assert.equal((await role('A')).content,'SW_REVIEWER');
+  assert.match(JSON.stringify(self[1].messages),/tool_permission/);
+  assert.deepEqual(self[2].messages.slice(0,self[1].messages.length),self[1].messages);
+  assert.match(self[2].messages.at(-1).content,/SW_REVIEWER/);
+  assert.equal((await command('/commander_permission @B @A')).status,200);
+  update({agent:'B',content:'SW_DESIGNER'});
+  const delegated = await run(session,'SW_DELEGATE');
+  assert.equal((await role('B')).content,'SW_DESIGNER');
+  assert.match(delegated[0].messages.at(-1).content,/@A、@B.*\n你具有指挥官权限/);
+  assert.equal((await command('/commander_permission revoke @A')).status,200);
+  update({agent:'B',content:'revoked'});
+  const revoked = await run(session,'SW_REVOKED');
+  assert.equal((await role('B')).content,'SW_DESIGNER');
+  assert.doesNotMatch(revoked[0].messages.at(-1).content,/你具有指挥官权限/);
+  const preview = await service.request('GET',`${session}/agents/B/context`);
+  assert.equal(preview.status,200,preview.text);
+  assert.match(JSON.stringify(preview.body.role_messages),/SW_DESIGNER.*指挥官：@B/);
 
   // ⑥ 未设 workspace 的默认会话：回退到 approve-write-root 的全局 workspace。
   const defaultCalls = await run('/conversations/default', 'SW_DEFAULT_READ');

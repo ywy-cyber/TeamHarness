@@ -186,7 +186,6 @@ export function openContextReader(file, {id, generation, owner, operation}) {
     const overrides = get(`agent-settings:${agent}`);
     const role = baseRole && typeof baseRole === 'object' ? {...baseRole} : baseRole;
     if (role && overrides && typeof overrides === 'object') {
-      if (typeof overrides.personal_prompt === 'string') role.personal_prompt = overrides.personal_prompt;
       if (typeof overrides.reasoning_effort === 'string') role.reasoning_effort = overrides.reasoning_effort;
     }
     return {agent, saved: Boolean(savedId), activeProfile: get('active-profile'), role,

@@ -1,17 +1,3 @@
-//! P7：会话声明的 workspace 提示词文件可被模型自己改写，且**每次改写都版本化**。
-//!
-//! 归属规则（唯一来源）：目标文件只能来自 `conversation-config:<session>` 里
-//! `workspace_prompt[agent]` 对**本 Agent** 的声明；没有声明、声明成别人的文件、
-//! 声明成 harness 层文件或不是单段 basename，一律显式拒绝。
-//!
-//! 前置条件与错误码：会话必须显式配置（fallback 不算），且必须为本 Agent 声明一个
-//! 合法的单段 basename；这两条缺失返回 `prompt_target_missing`。成员、保留名、与他人
-//!
-//! 版本化：`workspace_prompt_version` 表 append-only，按 `(session, agent, filename)`
-//! 递增 `version`；回滚不删行，而是把旧版本的正文写成新版本（`kind='rollback'`）。
-//!
-//! 控制面（版本读取/回滚）由 `control` 调用本模块。
-
 use crate::{Host, now, session_config, sqlite::Value::{Integer, Text}, store_failure};
 use serde_json::{Value, json};
 
@@ -20,12 +6,63 @@ pub const MAX_PROMPT_CHARS: usize = session_config::MAX_PROMPT_CHARS;
 /// harness 层文件名：任何会话都不许把提示词指向它们，更不许改写。
 pub const RESERVED: [&str; 3] = ["harness_system_prompt", "harness-system-prompt", "harness-system-prompt.mjs"];
 pub const MAX_LINE_CHARS: usize = 2000;
-/// 前置条件缺失（会话未显式配置 / 未给本 Agent 声明文件）用独立错误码：
-/// 这不是"档位不允许写"，而是"还没声明可写的目标"，前端与模型都应能区分。
-pub const TARGET_MISSING: &str = "prompt_target_missing";
 
 /// 工具码 + 文本原因（`chat_tools` 只取码，控制面取文本）。
 pub type Failure = (&'static str, String);
+
+pub fn commanders(host: &Host<'_>) -> Result<Vec<String>, String> {
+    let raw = host.db.text(c"SELECT json_group_array(agent) FROM (SELECT agent FROM ledger_roster
+        JOIN records ON key='commander:'||agent AND value='true'
+        WHERE team_id=? AND active=1 ORDER BY agent)", &[Text(host.team())])?;
+    serde_json::from_str(&raw).map_err(|error| error.to_string())
+}
+
+pub fn names(agents: &[String]) -> String {
+    if agents.is_empty() { "未指定".into() } else { format!("@{}", agents.join("、@")) }
+}
+
+pub fn fixed(agents: &[String], agent: &str) -> String {
+    let mut text = format!("当前会话指挥官：{}。以最新的岗位说明和指挥官名单为准。", names(agents));
+    if agents.iter().any(|name| name == agent) {
+        text.push_str("\n你具有指挥官权限，可用 update_workspace_prompt 调整其他成员的岗位，用 send_message 指派和协调工作。不得超出用户授权。");
+    }
+    text
+}
+
+pub fn snapshot(host: &Host<'_>, agent: &str) -> Result<Value, String> {
+    let fixed = fixed(&commanders(host)?,agent);
+    let prompt = session_config::workspace_prompt(host,agent)?.unwrap_or_else(||
+        session_config::WorkspacePrompt {filename:"session".into(),text:String::new()});
+    Ok(json!({"filename":prompt.filename,"text":prompt.text,"fixed":fixed}))
+}
+
+pub fn latest(host: &Host<'_>, agent: &str, filename: &str) -> Result<Option<String>, String> {
+    let raw = host.db.text(c"SELECT coalesce((SELECT json_quote(content) FROM workspace_prompt_version
+        WHERE session=? AND agent=? AND filename=? ORDER BY version DESC LIMIT 1),'null')",
+        &[Text(host.session()), Text(agent), Text(filename)])?;
+    serde_json::from_str(&raw).map_err(|error| error.to_string())
+}
+
+pub fn update(host: &Host<'_>, actor: Option<&str>, args: &Value) -> Result<Value, Failure> {
+    let agent = match args.get("agent") {
+        Some(value) => value.as_str(),
+        None => actor,
+    }.ok_or(("arguments", "需要成员名称".into()))?;
+    if let Some(author) = actor {
+        if author != agent && !commanders(host).map_err(store_failure)?.iter().any(|name| name == author) {
+            return Err(("tool_permission", "仅指挥官可以修改他人的岗位说明".into()));
+        }
+    }
+    let content = args["content"].as_str().ok_or(("arguments","需要岗位说明正文".into()))?;
+    let target = target(host, agent)?;
+    let current = next_version(&host.db,host.session(),agent,&target.filename).map_err(store_failure)? - 1;
+    if args.get("expected_version").is_some_and(|version| version.as_i64()!=Some(current)) {
+        return Err(("edit_mismatch","岗位已更新，请重新打开配置后再保存".into()));
+    }
+    let mut result = commit(host, agent, &target, content, "update", actor.unwrap_or("user"))?;
+    result["agent"] = json!(agent);
+    Ok(result)
+}
 
 pub fn ensure_schema(db: &crate::sqlite::Database) -> Result<(), String> {
     db.run(c"CREATE TABLE IF NOT EXISTS workspace_prompt_version(
@@ -57,21 +94,19 @@ pub struct Target {
     pub content: String,
 }
 
-fn other_owner(config: &session_config::SessionConfig, agent: &str, filename: &str) -> bool {
-    config.workspace_prompt.iter().any(|(owner, name)| owner != agent && name == filename)
-}
-
-/// 解析本 Agent 被允许改写的唯一文件名；所有越权判定都在这里，先于任何读写。
 pub fn filename(host: &Host<'_>, agent: &str) -> Result<String, Failure> {
+    if !session_config::roster(&host.db,host.team()).map_err(store_failure)?.iter().any(|name| name == agent) {
+        return Err(("tool_permission", format!("{agent} 不是当前会话成员")));
+    }
     let Some(config) = session_config::load(&host.db, host.session())
         .map_err(store_failure)? else {
-        return Err((TARGET_MISSING, "会话没有显式配置，模型不得自行创建或改写 workspace 提示词文件".into()));
+        return Ok("session".into());
     };
     if !config.agents.iter().any(|name| name == agent) {
         return Err(("tool_permission", format!("{agent} 不是该会话的成员")));
     }
     let Some(filename) = config.workspace_prompt.get(agent).cloned() else {
-        return Err((TARGET_MISSING, format!("会话未为本 Agent 声明 workspace 提示词文件：{agent}")));
+        return Ok("session".into());
     };
     if !session_config::valid_prompt_path(&filename) {
         return Err(("path", format!("workspace 提示词路径不合法（只接受单段 basename 或受管目录内的相对路径）：{filename}")));
@@ -79,26 +114,14 @@ pub fn filename(host: &Host<'_>, agent: &str) -> Result<String, Failure> {
     if reserved(&filename) {
         return Err(("tool_permission", format!("harness 层提示词不允许被改写：{filename}")));
     }
-    if other_owner(&config, agent, &filename) {
-        return Err(("tool_permission", format!("该文件同时属于其他 Agent，不能改写：{filename}")));
-    }
     Ok(filename)
 }
 
 /// 解析本 Agent 被允许改写的唯一文件（正文一并读出）；任何越权都在这里被拒。
 pub fn target(host: &Host<'_>, agent: &str) -> Result<Target, Failure> {
     let filename = filename(host, agent)?;
-    let Some(workspace) = host.workspace_read.as_ref() else {
-        return Err(("tool_permission", "宿主未持有工作区根目录".into()));
-    };
-    let content = match workspace.read_direct(&filename) {
-        Ok(text) => text,
-        Err(error) if error == "output_limit" =>
-            return Err(("output_limit", "workspace 提示词文件超过读取上限".into())),
-        // 文件尚不存在：允许由工具创建（版本从 v1 起）。
-        Err(error) if error == "tool_permission" => String::new(),
-        Err(error) => return Err(("path", format!("workspace 提示词文件不可读（{error}）"))),
-    };
+    let content = session_config::workspace_prompt(host, agent).map_err(store_failure)?
+        .map(|prompt| prompt.text).unwrap_or_default();
     Ok(Target { filename, content })
 }
 
@@ -136,16 +159,11 @@ fn next_version(db: &crate::sqlite::Database, session: &str, agent: &str, filena
     max.unwrap_or(0).checked_add(1).ok_or_else(|| "version overflow".to_owned())
 }
 
-/// 唯一落盘 + 记版本入口：写文件、追加版本行、返回回执。审计由调用方落。
 pub fn commit(host: &Host<'_>, agent: &str, target: &Target, content: &str, kind: &str, reason: &str)
     -> Result<Value, Failure>
 {
     let chars = bounded(content)?;
-    let Some(workspace) = host.workspace_read.as_ref() else {
-        return Err(("tool_permission", "宿主未持有工作区根目录".into()));
-    };
-    let bytes = workspace.write(&target.filename, content.as_bytes(), crate::workspace_write::WriteMode::File)
-        .map_err(|error| ("path", format!("workspace 提示词写入失败（{error}）")))?;
+    let bytes = content.len();
     let summary = diff(&target.content, content);
     let version = host.db.immediate(|| {
         ensure_schema(&host.db)?;
@@ -169,17 +187,19 @@ pub fn versions(host: &Host<'_>, args: &Value) -> Result<Value, Failure> {
         let raw = host.db.text(c"SELECT coalesce((SELECT json_group_array(json_object(
                 'version',version,'agent',agent,'filename',filename,'chars',length(content),
                 'kind',kind,'reason',reason,'ts',ts))
-            FROM (SELECT * FROM workspace_prompt_version WHERE session=? AND agent=? AND filename=?
+            FROM (SELECT * FROM workspace_prompt_version WHERE session=? AND agent=? AND filename=? AND version>0
                 ORDER BY version)),'[]')", &[Text(host.session()), Text(agent), Text(&filename)])
             .map_err(store_failure)?;
         serde_json::from_str::<Vec<Value>>(&raw).map_err(|error| ("tool_permission", error.to_string()))?
     } else {
         Vec::new()
     };
-    let current_chars = host.workspace_read.as_ref()
-        .and_then(|workspace| workspace.read_direct(&filename).ok())
-        .map(|text| text.encode_utf16().count());
+    let current = target(host,agent)?;
+    let commanders = commanders(host).map_err(store_failure)?;
+    let current_chars = current.content.encode_utf16().count();
     Ok(json!({"session":host.session(), "agent":agent, "filename":filename,
+        "content":current.content,"fixed":fixed(&commanders,agent),"commanders":commanders,
+        "version":rows.last().map(|row|&row["version"]).cloned().unwrap_or(json!(0)),
         "versions":rows, "current_chars":current_chars}))
 }
 

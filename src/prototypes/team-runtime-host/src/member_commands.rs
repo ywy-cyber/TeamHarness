@@ -49,6 +49,35 @@ pub(super) fn query(host: &Host<'_>, operation: &str) -> Result<Value, String> {
     })
 }
 
+pub(super) fn commanders(host: &Host<'_>, text: &str) -> Result<Value, String> {
+    let mut args = text.split_whitespace().skip(1).peekable();
+    let revoke = args.peek() == Some(&"revoke");
+    if revoke { args.next(); }
+    let usage = "用法：/commander_permission [revoke] @成员 [@成员…]；不带参数查看名单";
+    let targets = args.map(|arg| arg.strip_prefix('@').filter(|name| !name.is_empty()).ok_or(usage))
+        .collect::<Result<BTreeSet<_>,_>>()?;
+    if revoke && targets.is_empty() { return Err(usage.into()); }
+    host.db.immediate(|| {
+        let members = roster(host)?;
+        for agent in &targets {
+            if !members.iter().any(|name| name == agent) {
+                return Err(format!("not_found: 队伍中没有 {agent}"));
+            }
+            let key = format!("commander:{agent}");
+            if revoke {
+                host.db.run(c"DELETE FROM records WHERE key=?", &[Text(&key)])?;
+            } else {
+                host.db.run(c"INSERT OR IGNORE INTO records(key,value) VALUES (?,'true')", &[Text(&key)])?;
+            }
+        }
+        let commanders = crate::workspace_prompt::commanders(host)?;
+        let summary = format!("当前会话指挥官：{}", crate::workspace_prompt::names(&commanders));
+        let transaction = Transaction {db: &host.db, team: host.team(), at: now()};
+        transaction.stream("system", "commander_permission", "", "", &summary, &summary, json!({"commanders":commanders}))?;
+        Ok(json!({"kind":"commander_permission","commanders":commanders,"dispatched":false,"deferred":false,"stopped":[]}))
+    })
+}
+
 pub(super) fn change(host: &Host<'_>, operation: &str, raw: &str, agents: &[String]) -> Result<Value, String> {
     let adding = operation == "add_agent";
     // 大小写规则：精确匹配优先；匹配不到再大小写不敏感匹配，回显库/预设里的规范名。
@@ -94,6 +123,7 @@ pub(super) fn change(host: &Host<'_>, operation: &str, raw: &str, agents: &[Stri
                 host.db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at) VALUES (?,?,'idle',?)
                     ON CONFLICT(team_id,agent) DO UPDATE SET state='idle',updated_at=excluded.updated_at",
                     &[Text(transaction.team), Text(agent), Integer(transaction.at)])?;
+                host.db.run(c"DELETE FROM records WHERE key='commander:'||?", &[Text(agent)])?;
                 host.db.run(c"UPDATE ledger_roster SET active=0 WHERE team_id=? AND agent=? AND active=1",
                     &[Text(transaction.team), Text(agent)])?;
                 transaction.stream("agent_removed", agent, "", "", &format!("用户把 {agent} 移出队伍"),

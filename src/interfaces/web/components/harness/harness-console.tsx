@@ -422,7 +422,6 @@ function ConversationWorkspace({session, controls, presets, libraryAgents}: {
   );
 }
 
-/** Agent 卡片上的「修改配置」：思考程度、个人提示词、当前会话可用工具集。 */
 function AgentConfigDialog({sessionId, agent, onClose}: {sessionId: string; agent: string; onClose: () => void}) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -434,7 +433,7 @@ function AgentConfigDialog({sessionId, agent, onClose}: {sessionId: string; agen
       <h2>{agent} 配置 <span className="align-middle text-xs font-normal text-muted-foreground">当前会话</span></h2>
       <Button type="button" size="sm" variant="ghost" onClick={() => dialog.current?.close()}>关闭</Button>
     </div>
-    <MemberWorkspaceConfig sessionId={sessionId} agent={agent} />
+    <MemberWorkspaceConfig key={`${sessionId}:${agent}`} sessionId={sessionId} agent={agent} />
     <MemberToolsPanel sessionId={sessionId} agent={agent} />
   </dialog>;
 }

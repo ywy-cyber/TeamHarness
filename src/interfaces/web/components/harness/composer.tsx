@@ -16,6 +16,8 @@ const QUICK_COMMANDS = [
   { name: "/add_agent", arguments: "@C" },
   { name: "/remove_agent", arguments: "@C" },
   { name: "/list_agent", arguments: "" },
+  { name: "/commander_permission", arguments: "@A @B · 增授指挥官权限，不带参数查看" },
+  { name: "/commander_permission revoke", arguments: "@A · 撤销指定成员权限" },
   { name: "/permissions", arguments: "· 管理当前会话的权限档位" },
   { name: "/stop", arguments: "" },
   { name: "/help", arguments: "" },

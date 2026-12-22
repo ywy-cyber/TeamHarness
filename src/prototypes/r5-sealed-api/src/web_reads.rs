@@ -91,18 +91,21 @@ pub fn permission(db: &Database, _config: &Path, gate: policy::Gate) -> Reply {
     Ok(payload)
 }
 
-fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value, Value), Failure> {
+fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value, Value, Value), Failure> {
     let key = format!("context-history:agent:{agent}");
     let has_table = !read_json(db, "SELECT json(1) FROM sqlite_master
         WHERE type='table' AND name='context_log_meta'")?.is_empty();
     if has_table {
         let rows = read_json(db, &format!("SELECT json_object('checkpoints',coalesce(checkpoint_count,0),
+            'harness_version',(SELECT coalesce(json_extract(payload,'$.harnessVersion'),
+                json_extract(payload,'$.harnessSnapshot.version'), CASE WHEN json_type(payload,'$.harnessSnapshot')='object' THEN 0 END)
+                FROM context_log_entry WHERE history_key=context_log_meta.history_key ORDER BY seq DESC LIMIT 1),
             'last_at',checkpoint_at,'last_auto_at',(SELECT json_extract(payload,'$.automaticAt')
                 FROM context_log_entry WHERE history_key=context_log_meta.history_key AND type='compaction'
                 AND json_type(payload,'$.automaticAt')='integer' ORDER BY seq DESC LIMIT 1))
             FROM context_log_meta WHERE history_key={}", text_literal(&key)))?;
         if let Some(row) = rows.first() {
-            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), row["last_auto_at"].clone()));
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), row["last_auto_at"].clone(), row["harness_version"].clone()));
         }
     } else {
         let rows = read_json(db, &format!("SELECT json_object(
@@ -112,10 +115,10 @@ fn context_checkpoints(db: &Database, agent: &str) -> Result<(i64, Value, Value)
                 WHERE json_extract(value,'$.type')='compaction' ORDER BY CAST(key AS INTEGER) DESC LIMIT 1))
             FROM records WHERE key={}", text_literal(&key)))?;
         if let Some(row) = rows.first() {
-            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), Value::Null));
+            return Ok((row["checkpoints"].as_i64().unwrap_or(0), row["last_at"].clone(), Value::Null, Value::Null));
         }
     }
-    Ok((0, Value::Null, Value::Null))
+    Ok((0, Value::Null, Value::Null, Value::Null))
 }
 
 /// 给 state.agents 补上 Node 现役的 compaction 状态投影（开关与检查点计数）。
@@ -136,7 +139,9 @@ pub fn state_compaction(state: &mut Value, session_db: &Database, root_db: &Data
         let Some(name) = agent["agent"].as_str() else { continue; };
         let profile = libraries.get(name).and_then(|record| record["profile"].as_str())
             .and_then(|profile| crate::config_validate::resolve_profile(&document, profile, &document["profiles"][profile]).ok());
-        let (checkpoints, last_at, last_auto_at) = context_checkpoints(session_db, name)?;
+        let (checkpoints, last_at, last_auto_at, pinned) = context_checkpoints(session_db, name)?;
+        agent["system_prompt_version"] = json!({"pinned":pinned,
+            "latest":document["harness_system_prompt"]["version"].as_u64().unwrap_or(0)});
         if let Some(profile) = &profile {
             agent["context_budget"] = json!({"window":profile["context_window"], "max_output":profile["max_output"]});
         }

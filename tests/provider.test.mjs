@@ -10,6 +10,9 @@ import {runAgent} from '../src/application/agent.mjs';
 import {chatTools} from '../src/prototypes/team-runtime-host/chat-tools.mjs';
 import {piCompaction} from '../src/infrastructure/pi.mjs';
 import {compactEntries} from '../src/infrastructure/compaction.mjs';
+import {ContextHistory} from '../src/application/context-history.mjs';
+import {ContextLog} from '../src/infrastructure/context-log.mjs';
+import {Store} from '../src/infrastructure/store.mjs';
 import {callReply, reply, settingsFor} from './fixtures/chat-completions.mjs';
 
 export function checkedWire(request) {
@@ -273,6 +276,22 @@ async function providerTests(test, settings) {
         return reply('## Goal\nfixture checkpoint')();
       }});
     assert(result.summary.includes('fixture checkpoint'));
+    const store = new Store(':memory:');
+    try {
+      const history = new ContextHistory(store, 'agent:A');
+      const seeded = structuredClone(entries);
+      seeded[0].harnessSnapshot = {prompt: 'old', version: 1};
+      history.log.append(seeded);
+      new ContextHistory(store, 'agent:B').log.append(seeded);
+      const options = {keepRecentTokens: 5, harnessSnapshot: () => ({prompt: 'new', version: 2}),
+        transport: reply('## Goal\nmanual checkpoint')};
+      const pinned = agent => ContextLog.active(store.database, agent).harnessSnapshot;
+      await assert.rejects(history.compact(settings, {...options, beforeCommit() { throw new Error('cancelled'); }}), /cancelled/);
+      assert.equal(pinned('A').version, 1);
+      assert.equal((await history.compact(settings, options)).status, 'compacted');
+      assert.deepEqual(pinned('A'), options.harnessSnapshot());
+      assert.equal(pinned('B').version, 1);
+    } finally { store.close(); }
     assert(calls > 0);
     assert.equal(JSON.stringify(entries), original);
     await assert.rejects(compactEntries({...settings, length_retry_max_output: undefined}, entries,

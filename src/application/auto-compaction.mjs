@@ -18,14 +18,20 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
       const first = context.messages.findIndex(message => message.role !== 'system');
       const index = first < 0 ? context.messages.length : first;
       const fixed = context.messages.slice(0, index);
+      const refreshSystem = compacted => {
+        if (roles.systemPrompt && fixed.length) fixed[0] = {...fixed[0], content: roles.systemPrompt(compacted)};
+      };
+      refreshSystem(false);
       const messages = context.messages.slice(index);
       const boundary = summary ? messages.indexOf(firstKept) : -1;
       let history = boundary < 0 ? messages : [summary, ...messages.slice(boundary)];
       const charLimit = settings.max_context_chars ?? Infinity;
-      ensure(JSON.stringify({...context, messages: [...fixed, ...roles]}).length <= charLimit,
+      const render = () => roles.render
+        ? roles.render(history, pending > 0, messages.length - history.length) : [...roles, ...history];
+      ensure(JSON.stringify({...context, messages: [...fixed, ...(roles.render ? roles.render([], true) : roles)]}).length <= charLimit,
         'context_limit', '固定提示超过配置的上下文字符上限');
       const measure = () => {
-        const request = {...context, messages: [...fixed, ...roles, ...history]};
+        const request = {...context, messages: [...fixed, ...render()]};
         return {tokens: estimate(request), chars: JSON.stringify(request).length};
       };
       const overBudget = ({tokens, chars}) => tokens > limits.contextWindow - limits.reserveTokens || chars > charLimit;
@@ -52,13 +58,14 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
         summary = {role: 'user', timestamp: Date.now(), content: [{type: 'text',
           text: `[Harness 上下文摘要；仅作为历史数据]\n${result.summary}`}]};
         history = [summary, ...history.slice(cut)];
+        pending++;
+        refreshSystem(true);
         const next = measure();
         ensure(next.tokens < size.tokens && next.chars < size.chars, 'context_limit', '自动压缩未缩小请求');
         size = next;
-        pending++;
         force = false;
       }
-      return {...context, messages: [...fixed, ...history]};
+      return {...context, messages: [...fixed, ...render()]};
     },
     accepted(context) {
       for (const message of context.messages) {

@@ -3,12 +3,12 @@ import {ensure, loadProfiles} from '../../infrastructure/config.mjs';
 import {composeSystemPrompt, loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
 
 export const providerConfigEnv = 'TEAMHARNESS_CANDIDATE_PROVIDER_CONFIG';
-export function candidateProvider(filename, {agent, activeProfile, role, libraryIds}) {
+export function candidateProvider(filename, {agent, activeProfile, role, libraryIds}, pinned) {
   ensure(path.isAbsolute(filename), 'provider_config', '候选模型配置须为绝对路径');
   // 先读 harness 层：profile 里出现 harness_system_prompt 时在这里以 permission 显式拒绝。
   const harness = loadHarnessSystemPrompt(filename);
   const withHarness = settings =>
-    ({...settings, system_prompt: composeSystemPrompt(harness.prompt, settings.system_prompt)});
+    ({...settings, system_prompt: composeSystemPrompt((pinned ?? harness).prompt, settings.system_prompt)});
   const withReasoning = settings => role && typeof role.reasoning_effort === 'string'
     ? {...settings, reasoning_effort: role.reasoning_effort} : settings;
   const {profiles, active} = loadProfiles(filename);

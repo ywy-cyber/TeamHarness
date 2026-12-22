@@ -1,13 +1,43 @@
-// P5 出站前缀：workspace 与 personal 都是 user 消息，顺序固定 workspace → personal。
-// 纯函数、无状态：同一组来源在同一个 timestamp 上重复构建得到逐字段相同的结果；
-// 调用点（pi-worker）在每个 provider 请求出站前重新构建一次，从不写进 transcript。
-
 export function workspacePromptMessage(workspace, {timestamp = Date.now()} = {}) {
   if (!workspace || typeof workspace.filename !== 'string' || typeof workspace.text !== 'string') return null;
   return {
     role: 'user',
-    content: [{type: 'text', text: `[Workspace prompt: ${workspace.filename}]\n${workspace.text}`}],
+    content: [{type: 'text', text: [`[Workspace prompt: ${workspace.filename}]`, workspace.text, workspace.fixed].filter(Boolean).join('\n')}],
     timestamp,
+  };
+}
+
+export function workspaceTimeline(changes = []) {
+  let current;
+  let changed;
+  return {
+    project(workspace, prefixes) {
+      current = workspace;
+      changed = JSON.stringify(changes.at(-1)?.workspace) !== JSON.stringify(current);
+      const timestamp = Date.now();
+      return {
+        render(messages, compacted = false, offset = 0) {
+          const first = compacted || !changes.length ? current : changes[0].workspace;
+          const output = [workspacePromptMessage(first, {timestamp}), ...prefixes].filter(Boolean);
+          if (compacted) return [...output, ...messages];
+          let start = 0;
+          for (const change of changes.slice(1)) {
+            const end = change.index - offset;
+            output.push(...messages.slice(start, end), workspacePromptMessage(change.workspace, {timestamp}));
+            start = end;
+          }
+          output.push(...messages.slice(start));
+          if (changed && changes.length) output.push(workspacePromptMessage(current, {timestamp}));
+          return output;
+        },
+      };
+    },
+    accept(index, compacted) {
+      if (compacted) changes = [];
+      if (!changed && changes.length) return {};
+      changes.push({index, workspace: current});
+      return {workspaceChange: current};
+    },
   };
 }
 

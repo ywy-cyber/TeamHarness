@@ -27,7 +27,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             | "publish_conversation" | "rename_conversation" | "archive_conversation" | "conversation_config" | "set_conversation_config"
             | "patch_conversation_config" | "migrate_conversation_config" | "stop"
             | "audit_log" | "workspace_prompt_versions" | "workspace_prompt_version"
-            | "rollback_workspace_prompt") => true,
+            | "rollback_workspace_prompt" | "update_workspace_prompt" | "commander_permission") => true,
         Some("goal" | "chat" | "manual_run" | "add_agent" | "remove_agent"
             | "list_agent" | "help") => host.operations_pi.is_some(),
         _ => false,
@@ -60,7 +60,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                 refresh = receipt.is_ok();
                 receipt
             }
-            Some("list_agent" | "help") => commands::admit(host, &parsed),
+            Some("list_agent" | "help" | "commander_permission") => commands::admit(host, &parsed),
             Some("permission_state") => permission::state(host),
             Some("restrict_permission") => {
                 let patch = &parsed["patch"];
@@ -202,6 +202,7 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
                 parsed["after"].as_i64().unwrap_or(0), parsed["limit"].as_u64().unwrap_or(100))
                 .map_err(|error| format!("config: {error}")),
             Some("workspace_prompt_versions") => workspace_prompt::versions(host, &parsed).map_err(control_failure),
+            Some("update_workspace_prompt") => workspace_prompt::update(host, None, &parsed).map_err(control_failure),
             Some("workspace_prompt_version") => workspace_prompt::version(host, &parsed).map_err(control_failure),
             Some("rollback_workspace_prompt") => workspace_prompt::rollback(host, &parsed).map_err(control_failure),
             Some("stop") => Ok(host.stop()?),

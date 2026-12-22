@@ -139,7 +139,7 @@ fn tool_error_code(error: &str) -> &'static str {
 /// 宿主可见的副作用工具：成功调用后，本次派发不再是"未产生任何状态"的纯尝试。
 fn side_effect_tool(name: &str) -> bool {
     matches!(name, "write" | "edit" | "bash" |
-        "broadcast" | "send_message" | "stop_working" | "ask_for_confirmation")
+        "broadcast" | "send_message" | "stop_working" | "ask_for_confirmation" | "update_workspace_prompt")
 }
 
 fn settle_payment_rejections(db: &Database, team: &str) -> Result<(), String> {
@@ -281,10 +281,8 @@ impl Host<'_> {
                 None => json!({"event":"prompt_prefix","call_id":call_id,"ok":false,"error":"tool_permission"}),
             }
         } else {
-            match session_config::workspace_prompt(self, &agent) {
-                Ok(Some(prompt)) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,
-                    "workspace":{"filename":prompt.filename,"text":prompt.text}}),
-                Ok(None) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"workspace":null}),
+            match workspace_prompt::snapshot(self, &agent) {
+                Ok(workspace) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"workspace":workspace}),
                 Err(error) => {
                     let (code, message) = error.split_once(':').unwrap_or(("instructions", error.as_str()));
                     emit(json!({"event":"session_config_error","id":id,"code":code,

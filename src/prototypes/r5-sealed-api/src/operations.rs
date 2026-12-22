@@ -74,6 +74,7 @@ fn pin_workspace(path: &Path) -> Result<String, Failure> {
 
 pub fn tool_catalog() -> Value {
     let entries = [
+        ("update_workspace_prompt", "修改当前会话岗位说明。仅指挥官可修改其他成员的岗位。"),
         ("broadcast", "向用户发言（不唤醒队友）或通知团队（唤醒队友）。"),
         ("send_message", "私信或回复成员。"),
         ("stop_working", "结束当前运行或交还控制权。"),
@@ -122,9 +123,7 @@ pub fn project_member_tools(config: &Path, scope: Value) -> Result<Value, Failur
         .is_none_or(|selected| selected.iter().any(|name| name == *tool))).cloned().collect();
     let available_skills = teamharness_agent_library::skills::effective(version, &Value::Null);
     let skills = teamharness_agent_library::skills::effective(version, &scope["memberSettings"]);
-    let member_prompt = member_settings.and_then(|value| value.get("personal_prompt")).and_then(Value::as_str);
-    let personal_prompt = member_prompt
-        .or_else(|| version.get("personal_prompt").and_then(Value::as_str))
+    let personal_prompt = version.get("personal_prompt").and_then(Value::as_str)
         .or_else(|| version.get("prompt").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned();
@@ -156,7 +155,6 @@ pub fn project_member_tools(config: &Path, scope: Value) -> Result<Value, Failur
         "availability": "configured",
         "writable": false,
         "personal_prompt": personal_prompt,
-        "personal_prompt_inherited": member_prompt.is_none(),
         "reasoning_effort": reasoning_effort,
         "reasoning_options": ["default", "off", "low", "medium", "high", "max"],
         "model_reasoning_effort": model_reasoning_effort,
@@ -242,8 +240,7 @@ mod tests {
         let result = project_member_tools(&path, narrowed).unwrap();
         assert_eq!(result["tools"], json!(["read"]));
         assert_eq!(result["available_tools"], json!(["read", "write", "edit", "bash"]));
-        assert_eq!(result["personal_prompt"], "会话级提示词");
-        assert_eq!(result["personal_prompt_inherited"], false);
+        assert_eq!(result["personal_prompt"], "");
         assert_eq!(result["reasoning_effort"], "medium");
         assert_eq!(result["model_reasoning_effort"], "default");
         assert_eq!(result["reasoning_options"], json!(["default", "off", "low", "medium", "high", "max"]));

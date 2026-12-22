@@ -66,12 +66,13 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
             outbound = await prepare(outbound, options?.signal, roles, forceCompaction);
             await beforeRequest?.();
           }
-          if (projectRoleMessages) {
+          if (projectRoleMessages && !automatic) {
             await beforeRequest?.();
             const first = outbound.messages.findIndex(message => message.role !== 'system');
             const index = first < 0 ? outbound.messages.length : first;
-            outbound = {...outbound, messages: [...outbound.messages.slice(0, index), ...roles,
-              ...outbound.messages.slice(index)]};
+            const rest = outbound.messages.slice(index);
+            outbound = {...outbound, messages: [...outbound.messages.slice(0, index),
+              ...(roles.render ? roles.render(rest) : [...roles, ...rest])]};
           }
           if (settings.compaction?.enabled && prepare && !automatic) {
             const implementation = await piCompaction();

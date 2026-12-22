@@ -15,7 +15,7 @@ export class ContextHistory {
 
   metadata() { return this.log.metadata(); }
 
-  async compact(settings, {beforeCommit = () => {}, snapshot, ...options} = {}) {
+  async compact(settings, {beforeCommit = () => {}, snapshot, harnessSnapshot, ...options} = {}) {
     const before = this.readActive();
     const result = await compactEntries(settings, before.entries, options);
     if (!result) return {status: 'not_needed'};
@@ -26,6 +26,7 @@ export class ContextHistory {
       ensure(current.revision === before.revision, 'conflict', '摘要生成期间上下文已改变，未提交压缩');
       const entry = {type: 'compaction', id: randomUUID(), parentId: current.last_id,
         timestamp: new Date().toISOString(), ...result,
+        ...(harnessSnapshot ? {harnessSnapshot: harnessSnapshot()} : {}),
         ...(snapshot ? {teamSnapshot: snapshot()} : {})};
       this.log.append([entry], before.revision);
       return {status: 'compacted', id: entry.id, ...result};

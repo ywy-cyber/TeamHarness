@@ -91,6 +91,11 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
         !call_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)) {
         return Err("tool_permission".into());
     }
+    if name == "update_workspace_prompt" {
+        let actor = claimed_actor(host, dispatch)?;
+        let result = workspace_prompt::update(host, Some(&actor), args).map_err(|(code,_)| code.to_owned());
+        return audited(host,&actor,name,args["agent"].as_str().unwrap_or(&actor),result).map(Outcome::Done);
+    }
     if name == "read" {
         let actor = claimed_actor(host, dispatch)?;
         return read_tool(host, dispatch, &actor, args).map(Outcome::Done);
@@ -215,7 +220,14 @@ fn read_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
     Ok(json!({"text":content, "truncated":false}))
 }
 
-/// `write`：档位授予 → 落盘（`full-access` 可写根外，其余只写工作区根内）→ 落审计。
+fn check_file_target(host: &Host<'_>, relative: &str) -> Result<(), String> {
+    if crate::session_config::load(&host.db,host.session())?
+        .is_some_and(|config| config.workspace_prompt.values().any(|path| path == relative)) {
+        return Err("tool_permission".into());
+    }
+    Ok(())
+}
+
 fn write_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments")?;
     if args.len() != 2 { return Err("arguments".into()); }
@@ -224,6 +236,7 @@ fn write_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
     let content = args.get("content").and_then(Value::as_str).ok_or("arguments")?;
     let outcome = (|| {
         authorize_tool(host, dispatch, actor, "write")?;
+        check_file_target(host,relative)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let bytes = if permission::effective(host)? == policy::Mode::FullAccess {
             full_access::write(root.path(), relative, content.as_bytes())?
@@ -247,17 +260,7 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
     let replacement = args.get("replacement").and_then(Value::as_str).ok_or("arguments")?;
     let outcome = (|| {
         authorize_tool(host, dispatch, actor, "edit")?;
-        if crate::session_config::load(&host.db, host.session())
-            .map_err(|error| if error.starts_with("config:") { "path".to_owned() } else { error })?
-            .is_some_and(|config|
-            config.workspace_prompt.values().any(|path| path == relative)) {
-            let target = workspace_prompt::target(host, actor).map_err(|(code, _)| code.to_owned())?;
-            if target.filename != relative { return Err("tool_permission".into()); }
-            if target.content.matches(old).count() != 1 { return Err("edit_mismatch".into()); }
-            let content = target.content.replacen(old, replacement, 1);
-            return workspace_prompt::commit(host, actor, &target, &content, "update", "edit")
-                .map_err(|(code, _)| code.to_owned());
-        }
+        check_file_target(host,relative)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let full = permission::effective(host)? == policy::Mode::FullAccess;
         let original = if full {
@@ -273,17 +276,6 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
             root.write(relative, updated.as_bytes(), crate::workspace_write::WriteMode::Existing)?
         };
         authorize_tool(host, dispatch, actor, "edit")?;
-        if crate::session_config::load(&host.db, host.session())
-            .map_err(|error| if error.starts_with("config:") { "path".to_owned() } else { error })?
-            .is_some_and(|config|
-            config.workspace_prompt.values().any(|path| path == relative)) {
-            let target = workspace_prompt::target(host, actor).map_err(|(code, _)| code.to_owned())?;
-            if target.filename != relative { return Err("tool_permission".into()); }
-            if target.content.matches(old).count() != 1 { return Err("edit_mismatch".into()); }
-            let content = target.content.replacen(old, replacement, 1);
-            return workspace_prompt::commit(host, actor, &target, &content, "update", "edit")
-                .map_err(|(code, _)| code.to_owned());
-        }
         Ok(json!({"path":relative, "changed":true, "bytes":bytes}))
     })();
     audited(host, actor, "edit", relative, outcome)

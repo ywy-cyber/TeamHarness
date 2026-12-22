@@ -17,4 +17,8 @@
 
 `workspace_prompt` 把成员映射到文件；推荐 `.teamharness/workspace-prompts/<成员>.md`，也支持根下单段文件名。读取会话配置时检查 `workspace_prompt_text` 和 `workspace_prompt_errors`，不要把读取失败当作空文件。[配置示例](../configs/session-config.example.json) 的成员列表必须与实际会话一致。
 
-有权限的成员可用 `read` 查看，再用 `edit` 精确替换自己的工作区提示词；空文件需要写入初始正文时使用 `write`。修改文件不会更改工具授权。工作区写入档的 Bash 临时文件使用 `$TMPDIR`，不要硬编码宿主 `/tmp`。具体边界见[权限表](harness-permissions.md)。
+默认受管文件是初始模板。首次绑定时将正文存入会话库，之后从成员卡或 `update_workspace_prompt` 更新岗位，不回写共享文件。即使多个会话共用目录，同一成员的岗位和指挥官权限也互相独立。首次请求在上下文开头展示岗位，岗位或权限变化在下一次请求末尾追加最新说明；压缩后仅把最新版放回开头。
+
+用户在主对话输入 `/commander_permission @Build @Review` 增授指挥官权限，不替换原有名单。`/commander_permission` 查看名单，`/commander_permission revoke @Review` 单独撤销。移出成员时自动撤权，重新加入不会恢复权限。每位指挥官均可安排协作和修改队友岗位，但不能通过修改提示词授予权限。
+
+工作区写入档的 Bash 临时文件使用 `$TMPDIR`，不要硬编码宿主 `/tmp`。具体边界见[权限表](harness-permissions.md)。

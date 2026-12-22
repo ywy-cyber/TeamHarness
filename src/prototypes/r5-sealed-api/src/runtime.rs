@@ -224,6 +224,7 @@ impl Host {
                             reply["result"]["generation"].as_i64().is_some_and(|value| value >= 0))),
                     "chat" => reply["result"]["event"] == "chat_accepted",
                     "goal" => reply["result"]["kind"] == "goal" && reply["result"]["goals"].is_array(),
+                    "commander_permission" => reply["result"]["kind"] == operation && receipt_strings(&reply["result"]["commanders"]),
                     "add_agent" | "remove_agent" => reply["result"]["kind"] == operation
                         && reply["result"]["message"].is_object() && receipt_strings(&reply["result"]["agents"])
                         && receipt_strings(&reply["result"]["participants"]) && receipt_strings(&reply["result"]["stopped"])
@@ -271,6 +272,7 @@ impl Host {
                         && reply["result"]["filename"].is_string(),
                     "workspace_prompt_version" => reply["result"]["version"].as_i64().is_some_and(|version| version > 0)
                         && reply["result"]["content"].is_string(),
+                    "update_workspace_prompt" => reply["result"]["version"].as_i64().is_some_and(|version| version > 0),
                     "rollback_workspace_prompt" => reply["result"]["version"].as_i64().is_some_and(|version| version > 0)
                         && reply["result"]["kind"] == "rollback",
                     _ => false,
@@ -376,6 +378,8 @@ fn host_failure(failure: Failure) -> Failure {
     match failure {
         ("runtime_rejected", message) => match message.split_once(": ") {
             Some(("permission", details)) => ("permission", details.into()),
+            Some(("edit_mismatch", details)) => ("conflict", details.into()),
+            Some(("output_limit", details)) => ("config", details.into()),
             Some(("config", details)) => ("config", details.into()),
             Some(("not_found", details)) => ("not_found", details.into()),
             Some(("prompt_target_missing", details)) => ("prompt_target_missing", details.into()),
@@ -463,7 +467,7 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
             return stop(host).map(|receipt| json!({"kind":"stop","stopped":stopped_dispatches(&receipt),
                 "deferred":false,"dispatched":false}));
         }
-        if let Some(operation) = ["add_agent", "remove_agent", "list_agent", "help"].into_iter()
+        if let Some(operation) = ["add_agent", "remove_agent", "list_agent", "help", "commander_permission"].into_iter()
             .find(|operation| name.strip_prefix('/').is_some_and(|name| name.eq_ignore_ascii_case(operation)))
         {
             if request_id.is_some() { return Err(("request_id", "聊天不支持 request_id".into())); }
@@ -939,11 +943,16 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
         }
         // P7：workspace 提示词版本读入口与回滚（版本表 append-only，回滚也追加新版本）。
         if let ["api", "v2", "conversations", id, "agents", agent, "workspace-prompt"] = parts.as_slice() {
-            if method != "GET" { return Err(missing()); }
+            if !matches!(method, "GET" | "PATCH") { return Err(missing()); }
             let name = String::from_utf8(super::decode(&agent.replace('+', "%2B")))
                 .map_err(|_| ("not_found", "Agent 不存在".into()))?;
             let session = sessions.get_mut(*id).ok_or_else(missing)?;
             session.file.check()?;
+            if method == "PATCH" {
+                if body["expected_version"].as_u64().is_none() { return Err(("config","请提供当前岗位版本".into())); }
+                return session.host.control("update_workspace_prompt", json!({"agent":name,
+                    "content":body["content"],"expected_version":body["expected_version"]})).map_err(host_failure);
+            }
             return session.host.control("workspace_prompt_versions", json!({"agent":name}))
                 .map_err(host_failure);
         }

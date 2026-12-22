@@ -10,6 +10,8 @@ const message = {text: {...string, minLength: 1}, subject: string, references: s
   type: {...string, enum: ['request', 'feedback', 'proposal', 'decision', 'update', 'question']}};
 
 export const ledgerToolDefinitions = [
+  definition('update_workspace_prompt', '完整替换自己在当前会话的岗位说明，空串清空。仅指挥官可指定其他成员 agent（不含 @）。不改个人提示词、权限或文件，不唤醒成员。下次请求追加更新，分派工作另用 send_message。',
+    {agent: {...string, minLength: 1}, content: {...string, maxLength: 10000}}, ['content']),
   definition('ask_for_confirmation', '创建用户决策卡：说明背景、一个具体问题和至少两个选项。系统另加「自行判断」和自由回复。同步调用让出执行槽等待答复，异步调用可继续其他工作。问答延迟同步队友。',
     {background: {...string, minLength: 1}, question: {...string, minLength: 1},
       options: {...strings, minItems: 2, items: {...string, minLength: 1}}}, ['background', 'question', 'options']),

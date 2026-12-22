@@ -44,7 +44,7 @@ fn agent(parsed: &Value) -> Result<&str, String> {
 
 pub fn preview(host: &Host<'_>, parsed: &Value) -> Result<Value, String> {
     let agent = agent(parsed)?;
-    run(host, agent, "context", Value::Null)
+    run(host, agent, "context", crate::workspace_prompt::snapshot(host,agent)?)
 }
 
 pub fn usage(host: &Host<'_>, _parsed: &Value) -> Result<Value, String> {

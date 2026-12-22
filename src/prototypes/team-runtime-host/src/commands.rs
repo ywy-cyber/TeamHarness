@@ -30,6 +30,9 @@ pub fn admit(host: &Host<'_>, frame: &Value) -> Result<Value, String> {
         SPACE.is_match(character.encode_utf8(&mut buffer))
     });
     let operation = frame["op"].as_str().ok_or("expected user command operation")?;
+    if operation == "commander_permission" {
+        return member_commands::commanders(host, raw);
+    }
     let parsed = parse_command(&raw.encode_utf16().collect::<Vec<_>>())
         .map_err(|error| error.message)?;
     let body = utf16(&parsed.raw)?;
