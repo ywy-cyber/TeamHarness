@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {piAgentKernel} from '../src/application/agent.mjs';
+import {validate} from '../src/infrastructure/tool-schema.mjs';
 import {chatTools} from '../src/prototypes/team-runtime-host/chat-tools.mjs';
 import {goalPreload} from '../src/prototypes/team-runtime-host/context.mjs';
 import {callReply, reply, settingsFor} from './fixtures/chat-completions.mjs';
@@ -97,7 +98,8 @@ for (const cancelled of [false, true]) {
       request: async () => ({})});
     const schema = tools.find(item => item.name === tool).parameters;
     assert.deepEqual(schema.required, ['reason']);
-    assert.equal(schema.properties.silent.type, 'boolean');
+    assert.deepEqual(Object.keys(schema.properties), ['reason']);
+    for (const silent of [true, false]) assert.throws(() => validate(schema, {...stop, silent}));
     let requests = 0;
     const outcome = await piAgentKernel.execute(settingsFor(process.cwd()), 'finish', {
       tools, terminalTools: ['stop_working'], bareFinalReminder: 'finish explicitly',

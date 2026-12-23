@@ -102,7 +102,7 @@ export function chatTools({grantedTools, view, request, observed,
         } catch (error) {
           const code = error.code ?? 'tool_permission';
           const toolError = code === 'goal_report_required' ? '尚未停止。先用 broadcast（audience=user，type=update，subject 写标题，text 写进展）成功报告当前目标。全目标已达成才在 text 开头写 [GOAL_DONE] 加证据；停工理由和私信不计确认。再同步调用 stop_working。' :
-            tool.name === 'stop_working' && code === 'arguments' ? '填写非空 reason，可选 silent 布尔值。' :
+            tool.name === 'stop_working' && code === 'arguments' ? '只传非空 reason，暂停理由会公开。' :
             tool.name === 'update_workspace_prompt' && code === 'tool_permission' ? '只能修改自己的工作规范；仅当前会话指挥官可指定其他在场成员。' :
             tool.name === 'bash' ? bashError(code) :
               code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? workspacePath.description :

@@ -583,8 +583,7 @@ fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &
 
 fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, background: bool) -> Result<Value, String> {
     let fields = args.as_object().ok_or("arguments")?;
-    if fields.keys().any(|key| !matches!(key.as_str(), "reason" | "silent")) ||
-        fields.get("silent").is_some_and(|value| !value.is_boolean()) ||
+    if fields.keys().any(|key| key != "reason") ||
         args["reason"].as_str().is_none_or(|reason| reason.trim().is_empty() || reason.contains('\0') || reason.len() > 20_000) {
         return Err("arguments".into());
     }
@@ -593,11 +592,9 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
         return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
     }
     crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
-    let publication = if args["silent"] == true { None } else {
-        let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
-        Some(broadcast(host, dispatch, actor, call_id,
-            &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?)
-    };
+    let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
+    let publication = broadcast(host, dispatch, actor, call_id,
+        &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;
     let at = now();
     db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     db.run(c"INSERT INTO ledger_agent_state(team_id,agent,state,updated_at) VALUES(?,?,'idle',?)
@@ -607,8 +604,7 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
         'inbox_cursor',inbox_cursor,'state',state,'updated_at',updated_at)
         FROM ledger_agent_state WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     let mut result: Value = serde_json::from_str(&state).map_err(|error| error.to_string())?;
-    if let Some(message) = publication { result["id"] = message["id"].clone(); }
-    else { result["silent"] = json!(true); }
+    result["id"] = publication["id"].clone();
     Ok(result)
 }
 
