@@ -20,6 +20,18 @@ pub fn roster_team(db: &Database, runtime: bool) -> Result<&'static str, (&'stat
     Ok("default")
 }
 
+pub fn activity(db: &Database, owner: u32) -> Reply {
+    let team = roster_team(db, true)?;
+    read_json(db, &format!("SELECT json_object(
+        'total',count(*), 'running',count(DISTINCT CASE WHEN agent IN (
+            SELECT agent FROM team_dispatch WHERE status='claimed' AND claimant_pid={owner}
+            AND generation=coalesce((SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'),0)
+        ) THEN agent END),
+        'unanswered',(SELECT count(*) FROM records WHERE key GLOB 'question:Q-*' AND json_extract(value,'$.answer') IS NULL)
+        ) FROM ledger_roster WHERE team_id='{team}' AND active=1"))?
+        .into_iter().next().ok_or_else(|| storage("missing session activity"))
+}
+
 pub fn read(db: &Database, runtime: Option<(u32, bool)>) -> Reply {
     let team = roster_team(db, runtime.is_some())?;
     let ready = runtime.is_some_and(|(_, pi)| pi);

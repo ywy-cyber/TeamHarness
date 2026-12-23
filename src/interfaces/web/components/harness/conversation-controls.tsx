@@ -84,20 +84,7 @@ export function ConversationControls({ catalog, current, onSelect, onCreated, on
   return (
     <div className="flex min-w-0 items-center gap-1">
       <ConversationManager catalog={catalog} onChanged={onChanged} onSelect={onSelect} onDeleted={onDeleted} />
-      <select
-        aria-label="切换会话"
-        value={current.id}
-        disabled={!catalog}
-        className="h-7 w-24 truncate rounded-sm border border-border bg-background px-1 text-[11px] sm:w-40"
-        onChange={(event) => {
-          const next = catalog?.sessions.find((session) => session.id === event.target.value);
-          if (next) onSelect(next);
-        }}
-      >
-        {(catalog?.sessions ?? [current]).map((session) => (
-          <option value={session.id} key={session.id}>{session.title}</option>
-        ))}
-      </select>
+      <span className="max-w-40 truncate px-1 text-xs font-medium" title={current.title}>{current.title}</span>
       <Button type="button" variant="outline" size="icon-sm" aria-label="新建会话" title="新建会话"
         disabled={!catalog || (!catalog.presets.length && !libraryOnly.length)}
         onClick={() => {

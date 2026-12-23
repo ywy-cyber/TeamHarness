@@ -22,7 +22,7 @@ import { MemberWorkspaceConfig } from "@/components/harness/member-workspace-con
 import { MemberToolsPanel } from "@/components/harness/member-tools";
 import { Composer } from "@/components/harness/composer";
 import { ConversationControls } from "@/components/harness/conversation-controls";
-import { DeleteConversation } from "@/components/harness/conversation-manager";
+import { ConversationDrawer, DeleteConversation } from "@/components/harness/conversation-manager";
 import { useHarness } from "@/components/harness/use-harness";
 import { WorkTrace } from "@/components/harness/work-trace";
 
@@ -72,16 +72,19 @@ export function HarnessConsole() {
 
   useEffect(() => {
     let active = true;
+    let loading = false;
     const load = (initial: boolean) => {
+      if (loading) return;
+      loading = true;
       void conversations.list().then((result) => {
         if (!active) return;
         if (initial) {
           const id = new URLSearchParams(location.search).get("session");
           setCurrent(result.sessions.find((session) => session.id === id) ?? defaultSession);
         } else {
-          // 定时同步：外部新建/删除会话后下拉要跟上；当前会话被删则退回默认会话。
           setCurrent((previous) => {
-            if (result.sessions.some((session) => session.id === previous.id)) return previous;
+            const latest = result.sessions.find(session => session.id === previous.id);
+            if (latest) return latest;
             const url = new URL(location.href);
             url.searchParams.delete("session");
             history.replaceState(null, "", url);
@@ -90,13 +93,15 @@ export function HarnessConsole() {
         }
         setCatalog(result);
       }).catch((reason) => {
+        if (active) setCatalog(previous => previous && {...previous, activity: undefined});
         if (active && initial) toast.error(`会话列表加载失败：${reason instanceof Error ? reason.message : String(reason)}`);
       }).finally(() => {
+        loading = false;
         if (active && initial) setInitialized(true);
       });
     };
     load(true);
-    const timer = setInterval(() => load(false), 10000);
+    const timer = setInterval(() => { if (!document.hidden) load(false); }, 2500);
     return () => { active = false; clearInterval(timer); };
   }, []);
 
@@ -160,6 +165,9 @@ export function HarnessConsole() {
   );
   return (
     <AgentColorsContext.Provider value={agentColors}>
+    <div className="flex h-dvh overflow-hidden">
+    <ConversationDrawer sessions={catalog?.sessions ?? [current]} activity={catalog?.activity} current={current.id} onSelect={select} onDeleted={deleted} />
+    <div className="min-w-0 flex-1">
     <ConversationWorkspace key={current.id} session={current}
       onDeleted={deleted}
       libraryAgents={mergeAgentIds([], libraryVersions.map((version) => version.id))}
@@ -178,6 +186,8 @@ export function HarnessConsole() {
           select(session);
         }} />}
     />
+    </div>
+    </div>
     </AgentColorsContext.Provider>
   );
 }
@@ -208,7 +218,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
   function resizePanel(width: number) {
     setPanelWidth(Math.max(320, Math.min(width, window.innerWidth * 0.6, 960)));
   }
-  const [traceOpen, setTraceOpen] = useState(true);
+  const [traceOpen, setTraceOpen] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [viewer, setViewer] = useState<{agent: string; target?: MessageTarget} | null>(null);
   const [reply, setReply] = useState<MessageReply | null>(null);
@@ -296,11 +306,13 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
 
   const settingsLink = <Link className={buttonVariants({variant: "outline", size: "sm"})}
     href={session.id === "default" ? "/settings/" : `/settings/?session=${encodeURIComponent(session.id)}`}>Harness 管理</Link>;
-  if (!state && !error) return <div className="flex h-dvh flex-col gap-4 p-4">
+  if (!state || typeof state.permission?.valid !== "boolean") return <div className="flex h-dvh flex-col gap-4 p-4">
     <header className="flex gap-2">{settingsLink}{controls}</header>
-    <p role="status">正在校验会话配置…</p>
+    <p role="status">{error || state ? "暂时无法获取会话状态，尚未完成配置校验。" : "正在获取会话状态…"}</p>
+    {error && <p className="text-sm text-muted-foreground">{error}</p>}
+    {(error || state) && <Button className="self-start" onClick={() => void refresh(true)}>重新获取状态</Button>}
   </div>;
-  if (state?.permission?.valid !== true || error && !state) return (
+  if (state.permission.valid === false) return (
     <div className="flex h-dvh flex-col gap-4 p-4">
       <header className="flex gap-2">{settingsLink}{controls}</header>
       <h1>会话配置无效，不能进入对话</h1>

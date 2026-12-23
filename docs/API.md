@@ -22,7 +22,7 @@ node src/interfaces/cli/main.mjs api --path /api/v2/conversations/default/state
 | GET | `/agent-library?schema=canonical` | 读取 `versions` 和可用 `profiles` |
 | PATCH | `/agent-library` | 全局改名 `{"previous":"Review","id":"Reviewer"}`，不创建版本。关联会话忙碌或新 ID 冲突时拒绝。 |
 | POST | `/agent-library` | 创建成员版本，如 `{"id":"Review","profile":"baizhi-deepseek-flash","prompt":"独立核验证据。","tools":["read"],"skills":[]}` |
-| GET | `/conversations` | 返回 `sessions`、`presets`、`default_workspace`、`available_modes` |
+| GET | `/conversations` | 返回 `sessions`、`presets`、`default_workspace`、`available_modes` 和按会话 ID 索引的 `activity`（`running`、`total`、`unanswered`）；缺少的状态表示未知 |
 | POST | `/conversations` | 新建，示例 `{"title":"导出复核","agents":["Review"],"permission_mode":"read-only"}`；可带 `workspace` 绝对路径 |
 | GET / PATCH | `/conversations/:id` | 读取会话或用 `{"title":"新名称"}` 改名 |
 | DELETE | `/conversations/:id` | 默认拒绝有未完成派发的会话。用户确认后可传 `{"stop":true}`，先停止指定会话再归档，即使有待核对记录也可删除。检查 `archived` 回执；保留工作区和审计记录，不能删除默认会话 |

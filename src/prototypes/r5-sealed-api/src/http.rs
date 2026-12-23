@@ -16,8 +16,8 @@ const MAX_PENDING: usize = 64;
 const MAX_TRANSCRIPT_STREAMS: usize = 8;
 const TRANSCRIPT_WRITE_BATCH: usize = 64 * 1024;
 const TRANSCRIPT_STALL: Duration = Duration::from_secs(5);
-pub type Wait = Box<dyn Fn() -> Option<super::Reply>>;
-type Pending = (TcpStream, Instant, Wait);
+pub type Wait = (Instant, Box<dyn Fn() -> Option<super::Reply>>);
+type Pending = (TcpStream, Wait);
 struct TranscriptStream {
     stream: TcpStream,
     endpoint: String,
@@ -346,8 +346,9 @@ fn handle(directory: &Path, web: &Path, host: &str, mut stream: TcpStream, pendi
             }
         };
         if pending.len() >= MAX_PENDING && *method == "POST"
-            && endpoint.split('?').next().is_some_and(|path| path.trim_end_matches('/').ends_with("/run")) {
-            return error(&mut stream, 400, "runtime_busy", "正在等待的手动运行过多", API_HEADERS);
+            && (endpoint.split('?').next().is_some_and(|path| path.trim_end_matches('/').ends_with("/run") || path.ends_with("/compact"))
+                || body["text"].as_str().and_then(|text| text.split_whitespace().next()).is_some_and(|name| name.eq_ignore_ascii_case("/compact"))) {
+            return error(&mut stream, 400, "runtime_busy", "正在等待的运行或压缩请求过多", API_HEADERS);
         }
         let mut wait = None;
         let reply = apply(method, endpoint, body, &mut wait);
@@ -372,7 +373,7 @@ fn handle(directory: &Path, web: &Path, host: &str, mut stream: TcpStream, pendi
             return Ok(());
         }
         if let (true, Some(wait)) = (reply.is_ok(), wait) {
-            pending.push((stream, Instant::now() + Duration::from_secs(300), wait));
+            pending.push((stream, wait));
             return Ok(());
         }
         return api_response(&mut stream, reply);
@@ -457,8 +458,9 @@ pub fn serve_bound(
             if pulse { heartbeat = tick + Duration::from_secs(10); }
         }
         transcripts.retain_mut(TranscriptStream::flush);
-        pending.retain_mut(|(stream, deadline, wait)| {
-            let reply = wait().or_else(|| (Instant::now() >= *deadline).then(|| {
+        pending.retain_mut(|(stream, (deadline, wait))| {
+            let expired = Instant::now() >= *deadline;
+            let reply = wait().or_else(|| expired.then(|| {
                 Err(("runtime_outcome_unknown", "等待手动运行结果超时".into()))
             }));
             if let Some(reply) = reply {

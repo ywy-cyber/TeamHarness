@@ -1,10 +1,13 @@
 ﻿"use client";
 
 import {useRef, useState} from "react";
+import {CircleHelp, PanelLeftClose, PanelLeftOpen, Trash2} from "lucide-react";
+import {cn} from "@/lib/utils";
 import {conversations, type ConversationCatalog, type Conversation} from "@/lib/harness-api";
 import {Button} from "@/components/ui/button";
 
-export function DeleteConversation({session, onDeleted, disabled}: {
+export function DeleteConversation({session, onDeleted, disabled, compact}: {
+  compact?: boolean;
   session: Conversation; onDeleted: (id: string) => void; disabled?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
@@ -22,10 +25,111 @@ export function DeleteConversation({session, onDeleted, disabled}: {
     } finally { setBusy(false); }
   }
   return <>
-    <Button type="button" size="sm" variant="destructive" disabled={busy || disabled}
-      onClick={() => void remove()}>{busy ? "正在删除…" : "删除会话"}</Button>
+    <Button type="button" size={compact ? "icon-sm" : "sm"} variant={compact ? "ghost" : "destructive"} disabled={busy || disabled}
+      aria-label={compact ? `删除会话：${session.title}` : undefined} title={compact ? "删除会话" : undefined}
+      className={compact ? "shrink-0 text-muted-foreground hover:bg-rose-500/10 hover:text-rose-500" : undefined}
+      onClick={() => void remove()}>{compact ? <Trash2 className="size-3.5" /> : busy ? "正在删除…" : "删除会话"}</Button>
     {error && <p role="alert" className="w-full text-sm text-rose-400">{error}</p>}
   </>;
+}
+
+export function ConversationDrawer({sessions, current, onSelect, onDeleted, activity}: {
+  activity: ConversationCatalog["activity"];
+  sessions: Conversation[];
+  current: string;
+  onSelect: (session: Conversation) => void;
+  onDeleted: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(() => {
+    if (typeof window === "undefined" || !window.matchMedia("(min-width: 1280px)").matches) return false;
+    try { return localStorage.getItem("teamharness:session-drawer") !== "closed"; }
+    catch { return true; }
+  });
+  const widthKey = "teamharness:session-drawer-width";
+  const [width, setWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem(widthKey));
+      if (saved >= 200 && saved <= 480) return saved;
+    } catch { return 240; }
+    return 240;
+  });
+  function resize(next: number, save = false) {
+    const value = Math.round(Math.max(200, Math.min(480, window.innerWidth * 0.85, next)));
+    setWidth(value);
+    if (save) {
+      try { localStorage.setItem(widthKey, String(value)); }
+      catch { return; }
+    }
+  }
+  function toggle(next: boolean) {
+    setOpen(next);
+    if (window.matchMedia("(min-width: 1280px)").matches) {
+      try { localStorage.setItem("teamharness:session-drawer", next ? "open" : "closed"); }
+      catch { return; }
+    }
+  }
+  const label = open ? "收起会话列表" : "展开会话列表";
+  return <div className={cn("relative z-50 shrink-0 w-10", open && "xl:w-[var(--drawer-width)]")}
+    style={{"--drawer-width": `${width}px`} as React.CSSProperties}
+    onKeyDown={event => { if (event.key === "Escape") toggle(false); }}>
+    {open && <button type="button" aria-label="关闭会话抽屉" className="fixed inset-0 bg-black/50 xl:hidden" onClick={() => toggle(false)} />}
+    <aside aria-label="会话抽屉" className={cn("absolute inset-y-0 left-0 flex flex-col border-r border-border bg-card",
+      open ? "w-[min(85vw,var(--drawer-width))] shadow-xl xl:shadow-none" : "w-10")}>
+      {open && <div role="separator" aria-label="调整会话列表宽度" aria-orientation="vertical"
+        tabIndex={0} aria-valuenow={width} aria-valuemin={200} aria-valuemax={480}
+        className="absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-primary/30 focus-visible:bg-primary/30 active:bg-primary/40"
+        onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)}
+        onPointerMove={event => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) resize(event.clientX);
+        }}
+        onLostPointerCapture={() => resize(width, true)}
+        onDoubleClick={() => resize(240, true)}
+        onKeyDown={event => {
+          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault();
+            resize(width + (event.key === "ArrowLeft" ? -20 : 20), true);
+          }
+        }} />}
+      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-1">
+        <Button type="button" variant="ghost" size="icon-sm" title={label} aria-label={label} aria-expanded={open}
+          onClick={() => toggle(!open)}>{open ? <PanelLeftClose /> : <PanelLeftOpen />}</Button>
+        {open && <><h2 className="text-sm font-semibold">会话</h2><span className="rounded-full bg-muted px-2 text-xs text-muted-foreground">{sessions.length}</span></>}
+      </div>
+      {open && <nav aria-label="切换会话" className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+        {sessions.map(session => {
+          const counts = activity?.[session.id];
+          const running = Boolean(counts?.running);
+          const status = !counts ? "状态未知" : running ? "运行中" : "全部空闲";
+          return <div key={session.id} className={cn("flex flex-wrap items-center rounded-lg border pr-1 transition-colors hover:brightness-110",
+            !counts ? "border-border bg-muted/40 text-muted-foreground" : running
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 shadow-[inset_3px_0_0_var(--color-emerald-500)] dark:text-emerald-300"
+              : "border-rose-500/25 bg-rose-500/10 text-rose-800 dark:text-rose-300",
+            session.id === current && "ring-2 ring-inset ring-foreground/50")}>
+          <button type="button" aria-current={session.id === current ? "page" : undefined} title={session.title}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-3 text-left text-sm aria-current:font-semibold"
+            onClick={() => {
+              onSelect(session);
+              if (!window.matchMedia("(min-width: 1280px)").matches) toggle(false);
+            }}>
+            <span className="relative mx-1 size-2 shrink-0">
+              {running && <span className="absolute inset-0 rounded-full bg-emerald-400 motion-safe:animate-ping" />}
+              <span className={cn("absolute inset-0 rounded-full", !counts ? "bg-muted-foreground" : running ? "bg-emerald-500" : "bg-rose-500")} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{session.title}</span>
+              <span className="mt-1 flex items-center gap-2 text-[11px] tabular-nums">
+                <span title="运行中的 Agent / 全部 Agent">{status}{counts && ` · ${counts.running}/${counts.total}`}</span>
+                {counts && <span title="待处理问题" aria-label={`${counts.unanswered} 个待处理问题`}
+                  className={cn("inline-flex items-center gap-1 rounded-full px-1.5 font-semibold", counts.unanswered
+                    ? "bg-yellow-300 text-yellow-950" : "text-muted-foreground")}><CircleHelp className="size-3" />{counts.unanswered}</span>}
+              </span>
+            </span>
+          </button>
+          <DeleteConversation compact session={session} onDeleted={onDeleted} />
+        </div>;})}
+      </nav>}
+    </aside>
+  </div>;
 }
 
 export function ConversationManager({catalog, onChanged, onSelect, onDeleted}: {

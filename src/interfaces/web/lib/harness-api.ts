@@ -192,6 +192,7 @@ export interface MemberTools {
 }
 
 export interface ConversationCatalog {
+  activity?: Record<string, {running: number; total: number; unanswered: number}>;
   available_modes: PermissionModeOption[];
   sessions: Conversation[];
   presets: AgentPreset[];

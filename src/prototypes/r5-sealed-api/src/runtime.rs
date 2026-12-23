@@ -9,6 +9,7 @@ mod create_session;
 #[path = "search.rs"]
 mod search;
 use std::{
+    cell::Cell, rc::Rc,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
@@ -127,9 +128,9 @@ fn writer_fixture(path: &Path, saved: Option<(&Path, &str)>, approval: Option<&A
 
 struct Host {
     child: Child,
-    frames: Receiver<Result<Value, String>>,
+    frames: Rc<Receiver<Result<Value, String>>>,
     request: u64,
-    pending: Option<Value>,
+    pending: Rc<Cell<Option<Value>>>,
 }
 
 impl Host {
@@ -179,7 +180,7 @@ impl Host {
                 }
             }
         });
-        let mut host = Self { child, frames, request: 0, pending: None };
+        let mut host = Self { child, frames: Rc::new(frames), request: 0, pending: Default::default() };
         host.await_frame("ready", None)?;
         Ok(host)
     }
@@ -200,7 +201,10 @@ impl Host {
         }
     }
 
-    fn control(&mut self, operation: &str, mut frame: Value) -> Reply {
+    fn begin_control(&mut self, operation: &str, mut frame: Value) -> Reply {
+        if Rc::strong_count(&self.frames) > 1 {
+            return Err(("session_busy", "该会话正在压缩上下文，本次请求未发送，请稍后重试".into()));
+        }
         if let Some(previous) = self.pending.take() {
             let operation = previous["op"].as_str().unwrap_or_default();
             let id = previous["request_id"].as_str();
@@ -209,31 +213,51 @@ impl Host {
             if let Err((code, detail)) = result {
                 if code != "runtime_rejected" {
                     let message = format!("上次 {operation} #{} 尚未确认，本次请求未发送：{detail}", self.request);
-                    self.pending = Some(previous);
+                    self.pending.set(Some(previous));
                     return Err(("runtime_outcome_unknown", message));
                 }
             }
         }
         self.request += 1;
         let id = self.request.to_string();
-        let result = (|| {
-            let input = self.child.stdin.as_mut().ok_or_else(|| storage("host stdin is closed"))?;
-            frame["request_id"] = json!(id);
-            frame["op"] = json!(operation);
-            writeln!(input, "{frame}").and_then(|()| input.flush())
-                .map_err(|error| ("runtime_outcome_unknown", error.to_string()))?;
-            let reply = self.await_frame_timeout("control_result", Some(&id),
-                if operation == "compact_agent" { Duration::from_secs(900) }
-                else if operation == "compact" {
-                    let count = frame["text"].as_str().unwrap_or_default().matches('@').count().max(1);
-                    Duration::from_secs(900 * count as u64)
-                }
-                else if matches!(operation, "preview_context" | "context_usage" | "rename_agent") { Duration::from_secs(60) }
-                else { Duration::from_secs(5) })?;
-            Self::validate_reply(operation, &frame, reply)
-        })();
+        let input = self.child.stdin.as_mut().ok_or_else(|| storage("host stdin is closed"))?;
+        frame["request_id"] = json!(id);
+        frame["op"] = json!(operation);
+        if let Err(error) = writeln!(input, "{frame}").and_then(|()| input.flush()) {
+            self.pending.set(Some(frame));
+            return Err(("runtime_outcome_unknown", format!("{operation} #{id} 写入未确认：{error}，勿重复提交")));
+        }
+        Ok(frame)
+    }
+
+    fn compact(&mut self, operation: &'static str, body: Value, wait: &mut Option<http::Wait>) -> Reply {
+        let frame = self.begin_control(operation, body)?;
+        let count = frame["text"].as_str().unwrap_or_default().matches('@').count().max(1);
+        let deadline = Instant::now() + Duration::from_secs(900 * count as u64);
+        let frames = Rc::clone(&self.frames);
+        let pending = Rc::clone(&self.pending);
+        *wait = Some((deadline, Box::new(move || loop {
+            let result = match frames.try_recv() {
+                Ok(Ok(reply)) if reply["request_id"] != frame["request_id"] || reply["event"] != "control_result" => continue,
+                Ok(Ok(reply)) => Self::validate_reply(operation, &frame, reply),
+                Ok(Err(detail)) => Err(("runtime_outcome_unknown", detail)),
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => return None,
+                Err(error) => Err(("runtime_outcome_unknown", format!("压缩回执未确认：{error}"))),
+            };
+            if matches!(result, Err(("runtime_outcome_unknown", _))) { pending.set(Some(frame.clone())); }
+            return Some(result.map_err(if operation == "compact" { command_failure } else { context_failure }));
+        })));
+        Ok(Value::Null)
+    }
+
+    fn control(&mut self, operation: &str, body: Value) -> Reply {
+        let frame = self.begin_control(operation, body)?;
+        let id = self.request.to_string();
+        let timeout = if matches!(operation, "preview_context" | "context_usage" | "rename_agent") { 60 } else { 5 };
+        let result = self.await_frame_timeout("control_result", Some(&id), Duration::from_secs(timeout))
+            .and_then(|reply| Self::validate_reply(operation, &frame, reply));
         if let Err(("runtime_outcome_unknown", detail)) = &result {
-            self.pending = Some(frame);
+            self.pending.set(Some(frame));
             return Err(("runtime_outcome_unknown", format!("{operation} #{id} 回执未确认：{detail}。请先核对状态，勿重复提交。")));
         }
         result
@@ -317,10 +341,29 @@ impl Host {
 }
 
 #[test]
+fn compact_wait_does_not_block_or_lose_its_receipt_to_state_polling() {
+    let child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let (send, frames) = mpsc::channel();
+    let mut host = Host {child, frames: Rc::new(frames), request: 0, pending: Default::default()};
+    let mut wait = None;
+    chat(&mut host, &json!({"text":"/compact @A @B"}), true, &mut wait).unwrap();
+    let (deadline, poll) = wait.unwrap();
+    assert!(deadline > Instant::now() + Duration::from_secs(1700));
+    assert!(poll().is_none());
+    assert_eq!(host.control("context_usage", json!({})).unwrap_err().0, "session_busy");
+    let result = json!({"kind":"compact","results":[{"agent":"A","status":"not_needed"},{"agent":"B","status":"compacted"}]});
+    send.send(Ok(json!({"event":"control_result","request_id":"1","ok":true,"result":result}))).unwrap();
+    assert_eq!(poll().unwrap().unwrap(), result);
+    drop(poll);
+    send.send(Ok(json!({"event":"control_result","request_id":"2","ok":true,"result":{}}))).unwrap();
+    assert!(host.control("context_usage", json!({})).is_ok());
+}
+
+#[test]
 fn writer_waits_for_matching_valid_late_receipt_without_replay() {
     let child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let (send, frames) = mpsc::channel();
-    let mut host = Host {child, frames, request: 1, pending: Some(json!({"op":"chat","request_id":"1"}))};
+    let mut host = Host {child, frames: Rc::new(frames), request: 1, pending: Rc::new(Cell::new(Some(json!({"op":"chat","request_id":"1"}))))};
     let receipt = |id: &str, result: Value| Ok(json!({"event":"control_result","request_id":id,"ok":true,"result":result}));
     send.send(receipt("0", json!({"event":"chat_accepted"}))).unwrap();
     send.send(receipt("1", json!({}))).unwrap();
@@ -356,7 +399,7 @@ fn manual_run(file: &WriterFile, host: &mut Host, body: Value, wait: &mut Option
     let expected_identity = file.identity;
     let owner = host.child.id();
     let agent = receipt["agent"].clone();
-    *wait = Some(Box::new(move || {
+    *wait = Some((Instant::now() + Duration::from_secs(300), Box::new(move || {
         let outcome = (|| {
             let info = crate::platform::file_info(&path).map_err(storage)?;
             if !info.is_file || info.reparse || info.links != 1 || info.identity != expected_identity {
@@ -391,7 +434,7 @@ fn manual_run(file: &WriterFile, host: &mut Host, body: Value, wait: &mut Option
             }
         })();
         outcome.transpose()
-    }));
+    })));
     Ok(Value::Null)
 }
 
@@ -480,7 +523,15 @@ fn role_reference(root: &Database, reference: &Value) -> Result<&'static str, Fa
     Ok(if matches.is_empty() { "missing" } else { "present" })
 }
 
-fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
+fn command_failure(failure: Failure) -> Failure {
+    let ("runtime_rejected", message) = failure else { return failure; };
+    if let Some(message) = message.strip_prefix("agent: ") { ("agent", message.into()) }
+    else if let Some(message) = message.strip_prefix("not_found: ") { ("not_found", message.into()) }
+    else if message.starts_with("用法：") { ("command", message) }
+    else { ("runtime_rejected", message) }
+}
+
+fn chat(host: &mut Host, body: &Value, pi: bool, wait: &mut Option<http::Wait>) -> Reply {
     let invalid = || ("chat", "用户消息字段不合法".into());
     let fields = body.as_object().ok_or_else(invalid)?;
     if !fields.keys().all(|key| matches!(key.as_str(), "text" | "targets" | "run" | "request_id")) {
@@ -518,20 +569,8 @@ fn chat(host: &mut Host, body: &Value, pi: bool) -> Reply {
             .find(|operation| name.strip_prefix('/').is_some_and(|name| name.eq_ignore_ascii_case(operation)))
         {
             if request_id.is_some() { return Err(("request_id", "聊天不支持 request_id".into())); }
-            return host.control(operation, json!({"text":text})).map_err(|failure| match failure {
-                ("runtime_rejected", message) => {
-                    if let Some(message) = message.strip_prefix("agent: ") {
-                        ("agent", message.into())
-                    } else if let Some(message) = message.strip_prefix("not_found: ") {
-                        ("not_found", message.into())
-                    } else if message.starts_with("用法：") {
-                        ("command", message)
-                    } else {
-                        ("runtime_rejected", message)
-                    }
-                }
-                other => other,
-            });
+            if operation == "compact" { return host.compact(operation, json!({"text":text}), wait); }
+            return host.control(operation, json!({"text":text})).map_err(command_failure);
         }
         return Err(("command", "未知命令，请用 /help 查看支持的命令".into()));
     }
@@ -903,7 +942,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             let session = sessions.get_mut(*id).ok_or_else(missing)?;
             session.file.check()?;
             let instructions = body.get("instructions").cloned().unwrap_or(Value::Null);
-            return session.host.control("compact_agent", json!({"agent":name, "instructions":instructions}))
+            return session.host.compact("compact_agent", json!({"agent":name, "instructions":instructions}), wait)
                 .map_err(context_failure);
         }
         if let ("GET" | "PATCH", ["api", "v2", "conversations", id, "agents", agent, "settings"]) =
@@ -1063,7 +1102,18 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
         if method == "GET" {
             let root = &sessions["default"];
             match parts.as_slice() {
-                ["api", "v2", "conversations"] => return web_reads::session_catalog(config, online_presets, &open_reader(root)?, gate),
+                ["api", "v2", "conversations"] => {
+                    let mut catalog = web_reads::session_catalog(config, online_presets, &open_reader(root)?, gate)?;
+                    let mut activity = BTreeMap::new();
+                    for (id, session) in sessions.iter_mut() {
+                        if !matches!(session.host.child.try_wait(), Ok(None)) { continue; }
+                        if let Ok(summary) = open_reader(session).and_then(|db| state::activity(&db, session.host.child.id())) {
+                            activity.insert(id, summary);
+                        }
+                    }
+                    catalog["activity"] = json!(activity);
+                    return Ok(catalog);
+                }
                 ["api", "v2", "agent-library"] => {
                     let db = open_reader(root)?;
                     return if query.split('&').any(|entry| entry == "schema=canonical") {
@@ -1136,7 +1186,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
             }
             ("POST", "chat") => {
                 session_permission_valid(file, config, gate)?;
-                chat(host, &body, node.is_some())
+                chat(host, &body, node.is_some(), wait)
             }
             ("POST", "run") if approval.is_some() && node.is_none() => Err(("network", "运维模式未启用 Agent 执行".into())),
             ("POST", "run") => {
