@@ -20,9 +20,12 @@ pub fn roster_team(db: &Database, runtime: bool) -> Result<&'static str, (&'stat
     Ok("default")
 }
 
-pub fn activity(db: &Database, owner: u32) -> Reply {
+pub fn activity(db: &Database, owner: Option<u32>) -> Reply {
     let team = roster_team(db, true)?;
+    let offline = owner.is_none();
+    let owner = owner.map_or_else(|| "NULL".into(), |pid| pid.to_string());
     read_json(db, &format!("SELECT json_object(
+        'offline',json('{offline}'),
         'total',count(*), 'running',count(DISTINCT CASE WHEN agent IN (
             SELECT agent FROM team_dispatch WHERE status='claimed' AND claimant_pid={owner}
             AND generation=coalesce((SELECT json_extract(value,'$') FROM records WHERE key='control:run-generation'),0)

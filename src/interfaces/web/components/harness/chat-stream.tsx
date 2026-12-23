@@ -33,13 +33,13 @@ export function AgentActivity({state, connected}: {state: HarnessState; connecte
     <summary className={cn('flex cursor-pointer list-none items-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold shadow-sm select-none transition-colors [&::-webkit-details-marker]:hidden',
       connected && running.size ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/25 dark:text-emerald-300' : 'border-border bg-muted hover:bg-muted/70')}>
       <Activity className="size-4" />
-      <span aria-live="polite" className="tabular-nums">{connected ? `${running.size}/${state.agents.length} 个 Agent 运行中` : '状态更新中断'}</span>
+      <span aria-live="polite" className="tabular-nums">{!connected ? '状态更新中断' : state.run_status === 'offline' ? '会话宿主离线' : `${running.size}/${state.agents.length} 个 Agent 运行中`}</span>
       <ChevronDown className="size-3.5 text-muted-foreground transition-transform group-open:rotate-180" />
     </summary>
     <ul aria-label="成员运行状态" className="absolute top-full right-0 mt-2 max-h-[min(50dvh,22rem)] w-64 max-w-[calc(100vw-2rem)] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-popover px-3 py-1 text-xs text-popover-foreground shadow-xl">
       {state.agents.map(({agent, active_tool, blocked, state: status}) => {
         const busy = running.has(agent);
-        const label = !connected ? '状态未知' : busy ? (active_tool ? `调用工具 · ${active_tool}` : '思考中')
+        const label = !connected ? '状态未知' : state.run_status === 'offline' ? '离线' : busy ? (active_tool ? `调用工具 · ${active_tool}` : '思考中')
           : blocked ? '已暂停' : queued.has(agent) ? '排队中' : status === 'waiting' ? '等待中' : status === 'error' ? '出错' : '空闲';
         return <li key={agent} {...agentTheme(agent, colors)} className="my-1 flex items-center justify-between gap-3 rounded-md px-3 py-2">
           <span className="agent-identity truncate font-medium" title={agent}>{agent}</span>

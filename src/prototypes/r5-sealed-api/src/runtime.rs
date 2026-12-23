@@ -134,6 +134,10 @@ struct Host {
 }
 
 impl Host {
+    fn is_observational(operation: &str) -> bool {
+        operation == "context_usage"
+    }
+
     fn start(file: &WriterFile, binary: &Path, worker: &Path, node: Option<&Path>, session: &str,
         approval: Option<(&Approval, (u64, u64))>, gate: policy::Gate) -> Result<Self, Failure> {
         let mut command = Command::new(binary.canonicalize().map_err(storage)?);
@@ -205,16 +209,28 @@ impl Host {
         if Rc::strong_count(&self.frames) > 1 {
             return Err(("session_busy", "该会话正在压缩上下文，本次请求未发送，请稍后重试".into()));
         }
+        if let Some(status) = self.child.try_wait().map_err(storage)? {
+            let pending = self.pending.take();
+            let uncertain = pending.as_ref().is_some_and(|frame| frame["op"] != "context_usage");
+            self.pending.set(pending);
+            return if uncertain {
+                Err(("runtime_outcome_unknown", format!("会话宿主已退出（{status}），上次操作结果待核对，本次请求未发送")))
+            } else {
+                Err(("offline", format!("会话宿主已退出（{status}），本次请求未发送，请先核对未完成任务")))
+            };
+        }
         if let Some(previous) = self.pending.take() {
             let operation = previous["op"].as_str().unwrap_or_default();
-            let id = previous["request_id"].as_str();
-            let result = self.await_frame_timeout("control_result", id, Duration::ZERO)
-                .and_then(|reply| Self::validate_reply(operation, &previous, reply));
-            if let Err((code, detail)) = result {
-                if code != "runtime_rejected" {
-                    let message = format!("上次 {operation} #{} 尚未确认，本次请求未发送：{detail}", self.request);
-                    self.pending.set(Some(previous));
-                    return Err(("runtime_outcome_unknown", message));
+            if !Self::is_observational(operation) {
+                let id = previous["request_id"].as_str();
+                let result = self.await_frame_timeout("control_result", id, Duration::ZERO)
+                    .and_then(|reply| Self::validate_reply(operation, &previous, reply));
+                if let Err((code, detail)) = result {
+                    if code != "runtime_rejected" {
+                        let message = format!("上次 {operation} #{} 尚未确认，本次请求未发送：{detail}", self.request);
+                        self.pending.set(Some(previous));
+                        return Err(("runtime_outcome_unknown", message));
+                    }
                 }
             }
         }
@@ -224,7 +240,7 @@ impl Host {
         frame["request_id"] = json!(id);
         frame["op"] = json!(operation);
         if let Err(error) = writeln!(input, "{frame}").and_then(|()| input.flush()) {
-            self.pending.set(Some(frame));
+            if !Self::is_observational(operation) { self.pending.set(Some(frame)); }
             return Err(("runtime_outcome_unknown", format!("{operation} #{id} 写入未确认：{error}，勿重复提交")));
         }
         Ok(frame)
@@ -257,7 +273,9 @@ impl Host {
         let result = self.await_frame_timeout("control_result", Some(&id), Duration::from_secs(timeout))
             .and_then(|reply| Self::validate_reply(operation, &frame, reply));
         if let Err(("runtime_outcome_unknown", detail)) = &result {
-            self.pending.set(Some(frame));
+            if !Self::is_observational(operation) {
+                self.pending.set(Some(frame));
+            }
             return Err(("runtime_outcome_unknown", format!("{operation} #{id} 回执未确认：{detail}。请先核对状态，勿重复提交。")));
         }
         result
@@ -337,6 +355,20 @@ impl Host {
                 } => Ok(reply["result"].clone()),
                 _ => Err(("runtime_outcome_unknown", "invalid host reply".into())),
             }
+    }
+}
+
+#[test]
+fn offline_host_does_not_send_or_forget_uncertain_writes() {
+    let mut child = Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    let (_, frames) = mpsc::channel();
+    let mut host = Host {child, frames: Rc::new(frames), request: 96, pending: Default::default()};
+    for (operation, expected) in [("context_usage", "offline"), ("chat", "runtime_outcome_unknown")] {
+        host.pending.set(Some(json!({"op":operation,"request_id":"96"})));
+        assert_eq!(host.control("chat", json!({})).unwrap_err().0, expected);
+        assert_eq!(host.request, 96);
+        assert_eq!(host.pending.take().unwrap()["op"], operation);
     }
 }
 
@@ -1106,8 +1138,12 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                     let mut catalog = web_reads::session_catalog(config, online_presets, &open_reader(root)?, gate)?;
                     let mut activity = BTreeMap::new();
                     for (id, session) in sessions.iter_mut() {
-                        if !matches!(session.host.child.try_wait(), Ok(None)) { continue; }
-                        if let Ok(summary) = open_reader(session).and_then(|db| state::activity(&db, session.host.child.id())) {
+                        let owner = match session.host.child.try_wait() {
+                            Ok(None) => Some(session.host.child.id()),
+                            Ok(Some(_)) => None,
+                            Err(_) => continue,
+                        };
+                        if let Ok(summary) = open_reader(session).and_then(|db| state::activity(&db, owner)) {
                             activity.insert(id, summary);
                         }
                     }
@@ -1154,7 +1190,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                 web_reads::state_compaction(&mut state, &db, &root_db, config)?;
                 drop(root_db);
                 drop(db);
-                if let Ok(usage) = host.control("context_usage", json!({})) {
+                if owner != 0 && let Ok(usage) = host.control("context_usage", json!({})) {
                     state["context_usage"] = usage;
                 }
                 Ok(state)
