@@ -4,6 +4,56 @@ use crate::workspace_setup::{ensure_bash_runtime, BASH_RUNTIME_DIR, TEAM_DIR};
 use std::process::Command;
 use teamharness_permission_policy::Mode;
 
+pub fn check_waits(script: &str) -> Result<(), String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_bash::LANGUAGE.into()).map_err(|_| "exec_denied")?;
+    check_script(&mut parser, script, 0)
+}
+
+fn check_script(parser: &mut tree_sitter::Parser, script: &str, depth: usize) -> Result<(), String> {
+    if depth > 8 { return Err("exec_denied".into()); }
+    let tree = parser.parse(script, None).ok_or("exec_denied")?;
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "command" && let Some(name) = node.child_by_field_name("name") {
+            let mut fields = node.walk();
+            let mut words = std::iter::once(name).chain(node.children_by_field_name("argument", &mut fields))
+                .map(|word| &script[word.byte_range()]).peekable();
+            while let Some(word) = words.next() {
+                let literal = word.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+                match literal.rsplit('/').next().unwrap_or_default() {
+                    "sleep" => return Err("sleep_disabled".into()),
+                    "command" if matches!(words.peek(), Some(&"-v" | &"-V")) => break,
+                    "timeout" => { words.next(); }
+                    "command" | "exec" | "env" | "time" | "nohup" | "busybox" | "nice" => continue,
+                    "bash" | "sh" | "zsh" | "dash" => {
+                        for option in words.by_ref() {
+                            if !option.starts_with('-') { break; }
+                            if !option.starts_with("--") && option.contains('c') {
+                                if let Some(body) = words.next() {
+                                    let body = body.strip_prefix('\'').and_then(|text| text.strip_suffix('\''))
+                                        .or_else(|| body.strip_prefix('"').and_then(|text| text.strip_suffix('"')))
+                                        .unwrap_or(body);
+                                    check_script(parser, body, depth + 1)?;
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    _ if word.starts_with('-') || word.contains('=') => continue,
+                    _ => break,
+                }
+            }
+        }
+        if cursor.goto_first_child() { continue; }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() { return Ok(()); }
+        }
+    }
+}
+
 pub fn command(mode: Mode, root: &WorkspaceRoot, script: &str) -> Result<Command, String> {
     if mode == Mode::ReadOnly { return Err("tool_permission".into()); }
     if !root.still_pinned() || !root.matches_path() { return Err("tool_permission".into()); }

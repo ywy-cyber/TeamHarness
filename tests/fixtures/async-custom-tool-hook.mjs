@@ -6,8 +6,8 @@ registerHooks({
     const original = `${url}?original`;
     return {format: 'module', shortCircuit: true, source: `
       import {setTimeout as delay} from 'node:timers/promises';
-      import {chatTools as base, toolActorView} from ${JSON.stringify(original)};
-      export {toolActorView};
+      import {chatTools as base} from ${JSON.stringify(original)};
+      export * from ${JSON.stringify(original)};
       export function chatTools(options) {
         return [...base(options), ...['custom_delay', 'custom.delay', '自定义校验'].map(name => ({
           name, description: 'Unmodified custom test tool',

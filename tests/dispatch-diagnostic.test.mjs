@@ -39,7 +39,7 @@ case "$2" in
       *'"exit":7'*'"stdout":"partial"'*) ;;
       *) exit 1 ;;
     esac
-    printf '{"event":"tool_request","id":%s,"generation":%s,"name":"bash","call_id":"deadline","observed_broadcast_seq":0,"args":{"command":"sleep 5","timeout":1}}\\n' "$2" "$3"
+    printf '{"event":"tool_request","id":%s,"generation":%s,"name":"bash","call_id":"deadline","observed_broadcast_seq":0,"args":{"command":"mkfifo deadline && cat deadline","timeout":1}}\\n' "$2" "$3"
     IFS= read -r reply || exit 1
     case "$reply" in
       *'"error":"tool_timeout"'*) ;;

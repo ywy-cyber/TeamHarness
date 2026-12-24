@@ -10,6 +10,8 @@ libc = "=0.2.191"
 regex = "=1.13.1"
 serde_json = "=1.0.154"
 sha2 = "=0.10.9"
+tree-sitter = "=0.25.10"
+tree-sitter-bash = "=0.25.1"
 teamharness-parse-command = { path = "../parse-command" }
 teamharness-permission-policy = { path = "../permission-policy" }
 teamharness-sqlite-new-task = { path = "../sqlite-new-task" }

@@ -843,7 +843,7 @@ test('a crashed worker closes its foreground Bash trace without pretending to kn
 process.stdin.resume();
 process.stdout.write(JSON.stringify({event:'tool_request', id, generation, name:'bash',
   call_id:'probe', observed_broadcast_seq:0,
-  args:{command:'printf started > started.tmp && mv started.tmp started; sleep 20', timeout:25}})+'\\n');
+  args:{command:'mkfifo pending && printf started > started.tmp && mv started.tmp started; cat pending', timeout:25}})+'\\n');
 `);
     const [, host, dispatch] = binaries;
     const run = start(context, host, [file, dispatch, '--pi-node', shim, '--workspace-root', workspace,

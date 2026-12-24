@@ -196,13 +196,13 @@ test('serve-operations pins the approved workspace root and exposes real read', 
       if (mode === 'invalidargs' && completed === 0) step = {name: 'read', args: {}};
       if (mode === 'nonzero' && completed === 0) {
         step = {name: 'bash', args: {command:
-          'sleep 1; printf G163_STDOUT; printf G163_STDERR >&2; printf " sk-fixtureSecretForRedaction" >&2; exit 7'}};
+          `node -e 'setTimeout(()=>process.stdout.write("G163_STDOUT"),1000)'; printf G163_STDERR >&2; printf " sk-fixtureSecretForRedaction" >&2; exit 7`}};
       }
       if (mode === 'asyncstatus') {
         const result = current.find(message => message.tool_call_id?.startsWith('th-result-'));
         if (result) asyncResult = textContent(result);
         if (!result && completed === 0) {
-          step = {name: 'bash', args: {async: true, command: 'sleep 2; printf G163_MODE_asyncstatus'}};
+          step = {name: 'bash', args: {async: true, command: `node -e 'setTimeout(()=>process.stdout.write("G163_MODE_asyncstatus"),2000)'`}};
         } else if (!result) {
           queuedRequest.resolve();
           await releaseQueued.promise;
@@ -214,7 +214,7 @@ test('serve-operations pins the approved workspace root and exposes real read', 
             textContent(message).includes('G163_MODE_asyncdetached original user instruction')).length, 1,
           'dedicated async wake must include exactly one copy of the originating chat instruction');
         } else if (completed === 0) {
-          step = {name: 'bash', args: {async: true, command: 'sleep 2; printf G163_DETACHED_TIMER'}};
+          step = {name: 'bash', args: {async: true, command: `node -e 'setTimeout(()=>process.stdout.write("G163_DETACHED_TIMER"),2000)'`}};
         }
       }
       if (mode === 'revoked' && completed === 0) {

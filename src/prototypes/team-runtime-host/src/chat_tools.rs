@@ -327,6 +327,7 @@ fn bash_arguments(args: &Value) -> Result<(&str, Duration), String> {
     let command = args.get("command").and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty() && text.len() <= 32_768 && !text.contains('\0')).ok_or("arguments")?;
     if crate::trace::has_http_url_credentials(command) { return Err("credential_in_url".into()); }
+    crate::bash::check_waits(command)?;
     let timeout = match args.get("timeout") {
         None => 120,
         Some(value) => value.as_u64().filter(|seconds| (1..=600).contains(seconds)).ok_or("arguments")?,
@@ -452,6 +453,7 @@ fn static_code(error: &str) -> &'static str {
         "exec_denied" => "exec_denied",
         "exec_failed" => "exec_failed",
         "credential_in_url" => "credential_in_url",
+        "sleep_disabled" => "sleep_disabled",
         "sandbox_unavailable" => "sandbox_unavailable",
         "tool_timeout" => "tool_timeout",
         "edit_mismatch" => "edit_mismatch",
@@ -652,6 +654,21 @@ mod tests {
         db.run(c"UPDATE team_dispatch SET status='claimed'", &[]).unwrap();
         db.run(c"UPDATE records SET value='8' WHERE key='control:run-generation'", &[]).unwrap();
         assert_eq!(claim_gate(&db, "fixture", 1, 7, 42, "A"), Err("control_stop".into()));
+    }
+
+    #[test]
+    fn bash_rejects_sleep_commands_not_prose() {
+        for command in [
+            "sleep 290; python3 poll15.py; date", "echo before && /bin/sleep 1",
+            "while true; do sleep 2; done", "echo \"$(sleep 10)\"", "env A=1 command sleep 3",
+            "bash -lc 'date; sleep 4'", "sleep 10 &", "date | 'sleep' 2", "A=1 /usr/bin/sleep 1",
+        ] {
+            assert_eq!(bash_arguments(&json!({"command":command})), Err("sleep_disabled".into()), "{command}");
+        }
+        for command in ["echo sleep", "rg 'sleep 290' .", "date # sleep 10", "cat <<'EOF'\nsleep 2\nEOF",
+            "python3 sleep.py", "printf 'a; sleep 5'", "bash -c 'echo sleep'"] {
+            assert!(bash_arguments(&json!({"command":command})).is_ok(), "{command}");
+        }
     }
 
     #[test]

@@ -68,7 +68,8 @@ test('only Bash is advertised and shell text is forwarded without interpretation
   assert.match(tool.parameters.properties.command.description, /UTF-8 最多 32 KiB/);
   const args = {command: 'ls -la | head -5', timeout: 60};
   assert.deepEqual(JSON.parse((await tool.execute('ok', args)).content[0].text), args);
-  for (const [code, hint] of [['arguments', /命令文本.*32 KiB.*write/], ['tool_permission', /授权/], ['sandbox_unavailable', /无沙箱/]]) {
+  for (const [code, hint] of [['arguments', /命令文本.*32 KiB.*write/], ['tool_permission', /授权/],
+    ['sleep_disabled', /禁止调用 sleep.*未执行.*async:true/], ['sandbox_unavailable', /无沙箱/]]) {
     const result = await tool.execute(code, {command: 'ls'});
     assert.equal(result.details.code, code);
     assert.match(result.content[0].text, hint);

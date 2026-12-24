@@ -28,7 +28,8 @@ const editTool = {
   parameters: {type: 'object', properties: {path: workspacePath, old: {type: 'string'},
     replacement: {type: 'string'}}, required: ['path', 'old', 'replacement'], additionalProperties: false},
 };
-function bashError(code) {
+export function bashError(code) {
+  if (code === 'sleep_disabled') return '禁止调用 sleep，整条命令未执行。请直接检查状态，或用 async:true 启动有实际工作的命令，等待完成回执。不要用其他方式空等或反复轮询。';
   if (code === 'credential_in_url') return '命令中的 HTTP(S) URL 含内嵌凭据，已拒绝执行。';
   if (code === 'tool_timeout') return '命令已超时。可能已产生部分效果；先核对结果，不要原样重跑。可以缩小范围或换用其他办法。';
   if (code === 'exec_failed') return '命令未能启动或以非零状态退出。先检查原因及可能产生的部分效果，再决定下一步。';
@@ -39,7 +40,7 @@ function bashError(code) {
 
 const bashTool = {
   name: 'bash', label: 'bash',
-  description: '从工作区启动非交互式 Bash，默认超时 120 秒。仅工作区档：临时文件写入 "$TMPDIR"，不能访问宿主网络或 localhost，macOS 沙箱还禁止监听端口。',
+  description: '从工作区启动非交互式 Bash，默认超时 120 秒。禁止 sleep 空等；耗时任务用 async:true，完成后自动回传。仅工作区档：临时文件写入 "$TMPDIR"，不要用 /tmp；不能访问宿主网络或 localhost（127.0.0.1），macOS 沙箱还禁止本地监听，请用离线测试。',
   parameters: {type: 'object', properties: {command: {type: 'string',
     description: '非空 Bash 命令，UTF-8 最多 32 KiB。不含 NUL；较长脚本先用 write 保存到工作区。'},
     timeout: {type: 'integer', minimum: 1, maximum: 600}}, required: ['command'], additionalProperties: false},

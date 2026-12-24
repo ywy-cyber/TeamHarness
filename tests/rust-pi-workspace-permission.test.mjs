@@ -48,8 +48,9 @@ const scripts = {
   revoked: [{name: 'read', args: {path: 'fixture.txt'}}, STOP],
   asyncactive: [WAIT('asyncactive'), {name: 'read', args: {path: 'fixture.txt'}}, STOP],
   asyncidle: [WAIT('asyncidle'), STOP, STOP],
-  asyncbash: [{name: 'bash', args: {async: true, command: 'sleep 1; printf G162_MODE_asyncbash; exit 7'}}, STOP, STOP],
-  asyncbashtimeout: [{name: 'bash', args: {async: true, command: 'sleep 5', timeout: 1}}, STOP, STOP],
+  asyncbash: [{name: 'bash', args: {async: true, command: `node -e 'setTimeout(()=>process.stdout.write("G162_MODE_asyncbash"),1000)'; exit 7`}}, STOP, STOP],
+  asyncbashtimeout: [{name: 'bash', args: {async: true, command: 'cat fifo', timeout: 1}}, STOP, STOP],
+  bashsleep: [{name: 'bash', args: {command: 'echo changed > fixture.txt; sleep 290; date', timeout: 350}}, STOP],
   bashnonzero: [{name: 'bash', args: {command: 'printf DIAGNOSTIC; exit 7', timeout: 60}}, STOP],
   editmismatch: [{name: 'edit', args: {path: 'fixture.txt', old: 'FIXTURE_STALE_TEXT', replacement: 'unexpected'}}, STOP],
   asynccustom: [{name: 'custom_delay', args: {async: true, marker: 'G162_MODE_asynccustom'}}, STOP, STOP],
@@ -383,6 +384,9 @@ for (const api of ['openai-chat-completions', 'openai-responses']) test(`${api}:
     assert.equal(nonzero.event, 'finished', stderr);
     assert.match(received.get('bashnonzero:0'), /exec_failed[\s\S]*"exit":7[\s\S]*"stdout":"DIAGNOSTIC"/);
     assertAsyncTrace('bash', ['exec_failed', 'tool_timeout', 'exec_failed']);
+    assert.equal((await run('bashsleep')).event, 'finished', stderr);
+    assert.match(received.get('bashsleep:0'), /sleep_disabled.*整条命令未执行/);
+    assert.equal(readFileSync(join(workspace, 'fixture.txt'), 'utf8'), 'G162_POSITIVE_BYTES');
   }
 
   writeConfig(['read', 'edit']);

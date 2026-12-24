@@ -1,5 +1,6 @@
 import {redact} from '../../infrastructure/config.mjs';
 import {boundedText} from '../../infrastructure/bounded-text.mjs';
+import {bashError} from './chat-tools.mjs';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 
 export function asyncTools(tools, {admit, publish, prefix, settings, timeoutMs = 120_000}) {
@@ -65,9 +66,11 @@ export function asyncTools(tools, {admit, publish, prefix, settings, timeoutMs =
     messages: jobs => jobs.flatMap(({job, name, result}) => {
       const timestamp = Date.now();
       const toolCallId = `th-result-${job}`;
+      const hint = name === 'bash' && !result.ok && bashError(result.error);
       const text = result.conflict
         ? `channel_conflict：本次广播未发送。请结合 ${result.conflict.source} 的广播 #${result.conflict.seq} 判断是否需要重发，以及重发时应发送什么内容。`
-        : result.text ?? (result.ok ? JSON.stringify(result.result ?? null) : result.error ?? 'tool_failed');
+        : result.text ?? (result.ok ? JSON.stringify(result.result ?? null) :
+          hint ? `${result.error}: ${hint}` : result.error ?? 'tool_failed');
       return [{
         role: 'assistant', content: [{type: 'toolCall', id: toolCallId, name,
           arguments: {async_result_for: job}}], api: settings.api, provider: settings.provider_id,
