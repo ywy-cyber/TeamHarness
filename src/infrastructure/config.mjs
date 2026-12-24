@@ -189,6 +189,7 @@ export function redact(text) {
   for (const secret of knownSecrets) output = output.split(secret).join('[REDACTED]');
   // 形态兜底收紧：要求足够长的密码片段，避免把 disk-space / risk-averse 这类普通词误伤。
   return output
+    .replace(/(https?:\/\/)[^\s/?#"'<>|]*@/gi, '$1[REDACTED]@')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
     .replace(/sk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]');
 }

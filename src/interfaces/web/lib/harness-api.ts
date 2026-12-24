@@ -192,7 +192,7 @@ export interface MemberTools {
 }
 
 export interface ConversationCatalog {
-  activity?: Record<string, {running: number; total: number; unanswered: number; offline?: boolean}>;
+  activity?: Record<string, {running: number; total: number; unanswered: number; offline?: boolean; pending_async_tools?: number}>;
   available_modes: PermissionModeOption[];
   sessions: Conversation[];
   presets: AgentPreset[];
@@ -229,6 +229,8 @@ export const goalLabels: Record<Goal["status"], string> = {
 };
 
 export interface HarnessState {
+  pending_async_tools?: number;
+  background_goal_ids?: string[];
   questions_disabled?: boolean;
   questions?: Array<{id: string; agent: string; goal: string; background: string; question: string;
     options: string[]; answer?: string; answered_at?: number; automatic?: boolean; created_at: number}>;

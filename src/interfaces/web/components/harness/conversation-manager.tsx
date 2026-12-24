@@ -99,11 +99,14 @@ export function ConversationDrawer({sessions, current, onSelect, onDeleted, acti
         {sessions.map(session => {
           const counts = activity?.[session.id];
           const running = Boolean(counts?.running);
-          const status = !counts ? "状态未知" : counts.offline ? "宿主离线" : running ? "运行中" : "全部空闲";
+          const background = counts?.pending_async_tools ?? 0;
+          const backgroundOnly = !running && !counts?.offline && background > 0;
+          const status = !counts ? "状态未知" : counts.offline ? "宿主离线" : running ? "运行中" : backgroundOnly ? "后台运行中" : "全部空闲";
           return <div key={session.id} className={cn("flex flex-wrap items-center rounded-lg border pr-1 transition-colors hover:brightness-110",
             !counts ? "border-border bg-muted/40 text-muted-foreground" : running
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 shadow-[inset_3px_0_0_var(--color-emerald-500)] dark:text-emerald-300"
-              : "border-rose-500/25 bg-rose-500/10 text-rose-800 dark:text-rose-300",
+              : backgroundOnly ? "border-orange-500/40 bg-orange-500/10 text-orange-800 dark:text-orange-300"
+                : "border-rose-500/25 bg-rose-500/10 text-rose-800 dark:text-rose-300",
             session.id === current && "ring-2 ring-inset ring-foreground/50")}>
           <button type="button" aria-current={session.id === current ? "page" : undefined} title={session.title}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-3 text-left text-sm aria-current:font-semibold"
@@ -113,12 +116,14 @@ export function ConversationDrawer({sessions, current, onSelect, onDeleted, acti
             }}>
             <span className="relative mx-1 size-2 shrink-0">
               {running && <span className="absolute inset-0 rounded-full bg-emerald-400 motion-safe:animate-ping" />}
-              <span className={cn("absolute inset-0 rounded-full", !counts ? "bg-muted-foreground" : running ? "bg-emerald-500" : "bg-rose-500")} />
+              <span className={cn("absolute inset-0 rounded-full", !counts ? "bg-muted-foreground" : running ? "bg-emerald-500"
+                : backgroundOnly ? "bg-orange-500" : "bg-rose-500")} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate">{session.title}</span>
               <span className="mt-1 flex items-center gap-2 text-[11px] tabular-nums">
                 <span title={counts?.offline ? "会话宿主已退出，请核对未完成任务" : "运行中的 Agent / 全部 Agent"}>{status}{counts && ` · ${counts.running}/${counts.total}`}</span>
+                {background > 0 && !counts?.offline && <span className="shrink-0" title="待返回的异步工具">{background} 个后台</span>}
                 {counts && <span title="待处理问题" aria-label={`${counts.unanswered} 个待处理问题`}
                   className={cn("inline-flex items-center gap-1 rounded-full px-1.5 font-semibold", counts.unanswered
                     ? "bg-yellow-300 text-yellow-950" : "text-muted-foreground")}><CircleHelp className="size-3" />{counts.unanswered}</span>}

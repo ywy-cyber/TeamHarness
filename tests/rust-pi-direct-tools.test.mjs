@@ -719,7 +719,8 @@ test('record-only chat delivers visible context without dispatch or mention inte
 });
 
 test('Rust state counts active background work without disclosing its contents', {timeout: 15000}, async context => {
-  const {file, inspect} = fixture();
+  const {work, file, inspect} = fixture();
+  context.after(() => rmSync(work, {recursive: true, force: true}));
   const [front, host, worker] = binaries;
   const candidate = start(context, front, ['serve-runtime', file, host, worker, '--pi-node', process.execPath],
     {...process.env, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1'});
@@ -730,15 +731,24 @@ test('Rust state counts active background work without disclosing its contents',
     return response.json();
   };
   const marker = 'private-async-fixture';
-  const job = {agent: 'A', generation: 7, origin: 1, job: '1-1', name: marker, delegated: 1, wake: 0};
-  inspect(store => store.put('async-tool:1-1', job));
+  const job = inspect(store => {
+    const origin = new SqliteDispatch(store).enqueue(7, 'A', {policyGoal: 'G-0001'});
+    store.database.prepare("UPDATE team_dispatch SET status='finished' WHERE id=?").run(origin);
+    store.put('goal:G-0001', {id: 'G-0001', objective: '后台目标', status: 'running'});
+    const pending = {agent: 'A', generation: 7, origin, job: `${origin}-1`, name: marker, delegated: 1, wake: 1};
+    store.put(`async-tool:${pending.job}`, pending);
+    store.put(`async-tool:${origin}-2`, {...pending, job: `${origin}-2`, generation: 6});
+    return pending;
+  });
   const pending = await load();
   assert.deepEqual(pending.running, []);
   assert.equal(pending.pending_async_tools, 1);
+  assert.deepEqual(pending.background_goal_ids, ['G-0001']);
   assert(!JSON.stringify(pending).includes(marker));
-  inspect(store => store.put('async-tool:1-1', {...job, result: {ok: true, text: marker}}));
+  inspect(store => store.put(`async-tool:${job.job}`, {...job, wake: 0, result: {ok: true, text: marker}}));
   const settled = await load();
   assert.equal(settled.pending_async_tools, 0);
+  assert.deepEqual(settled.background_goal_ids, []);
   assert(!JSON.stringify(settled).includes(marker));
   assert(!Object.hasOwn(settled, 'background_waits'));
 });

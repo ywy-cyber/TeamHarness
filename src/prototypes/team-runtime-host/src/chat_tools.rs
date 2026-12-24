@@ -326,6 +326,7 @@ fn bash_arguments(args: &Value) -> Result<(&str, Duration), String> {
     if args.keys().any(|key| !matches!(key.as_str(), "command" | "timeout")) { return Err("arguments".into()); }
     let command = args.get("command").and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty() && text.len() <= 32_768 && !text.contains('\0')).ok_or("arguments")?;
+    if crate::trace::has_http_url_credentials(command) { return Err("credential_in_url".into()); }
     let timeout = match args.get("timeout") {
         None => 120,
         Some(value) => value.as_u64().filter(|seconds| (1..=600).contains(seconds)).ok_or("arguments")?,
@@ -450,6 +451,7 @@ fn static_code(error: &str) -> &'static str {
         "not_text" => "not_text",
         "exec_denied" => "exec_denied",
         "exec_failed" => "exec_failed",
+        "credential_in_url" => "credential_in_url",
         "sandbox_unavailable" => "sandbox_unavailable",
         "tool_timeout" => "tool_timeout",
         "edit_mismatch" => "edit_mismatch",
@@ -650,6 +652,20 @@ mod tests {
         db.run(c"UPDATE team_dispatch SET status='claimed'", &[]).unwrap();
         db.run(c"UPDATE records SET value='8' WHERE key='control:run-generation'", &[]).unwrap();
         assert_eq!(claim_gate(&db, "fixture", 1, 7, 42, "A"), Err("control_stop".into()));
+    }
+
+    #[test]
+    fn bash_rejects_inline_http_url_credentials() {
+        for command in [
+            "git ls-remote 'https://oauth2:example@host.test/repo'",
+            r#"git ls-remote "https://oauth2:${TOKEN}@host.test/repo""#,
+            "curl HTTPS://account@host.test",
+        ] {
+            assert_eq!(bash_arguments(&json!({"command":command})), Err("credential_in_url".into()));
+        }
+        for command in ["curl https://host.test/repo/@path?email=a@b.test", "printf '%s' 'name@host.test'"] {
+            assert!(bash_arguments(&json!({"command":command})).is_ok());
+        }
     }
 
     #[test]

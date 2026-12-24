@@ -172,10 +172,10 @@ pub fn check_queue(db: &Database) -> Result<(), Failure> {
     if !seals.is_empty() { return Err(storage("sealed database cannot be used as a writer")); }
     let outstanding = read_json(db, "SELECT json_object('status',status,'count',count(*)) FROM team_dispatch d
         WHERE status NOT IN ('finished','discarded')
-        AND NOT (status='needs_check' AND json_extract(context,'$.needsCheckReason') IS 'http_402')
+        AND NOT (status='needs_check' AND coalesce(json_extract(context,'$.needsCheckReason'),'') IN ('http_402','compaction'))
         AND NOT (status='pending' AND EXISTS (SELECT 1 FROM team_dispatch prior
             WHERE prior.agent=d.agent AND prior.generation=d.generation AND prior.id<d.id
-            AND prior.status='needs_check' AND json_extract(prior.context,'$.needsCheckReason') IS 'http_402'))
+            AND prior.status='needs_check' AND json_extract(prior.context,'$.needsCheckReason') IN ('http_402','compaction')))
         GROUP BY status ORDER BY status")?;
     if !outstanding.is_empty() {
         return Err(storage(format!("operator must reconcile nonterminal dispatches before startup: {outstanding:?}")));

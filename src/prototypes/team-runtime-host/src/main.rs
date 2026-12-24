@@ -128,11 +128,11 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 24] = ["arguments", "message", "targets", "tool_permission", "goal_report_required",
+    const KNOWN: [&str; 25] = ["arguments", "message", "targets", "tool_permission", "goal_report_required",
         "prompt_target_missing", "audit", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
-        "sandbox_unavailable", "exec_denied", "exec_failed", "tool_timeout", "edit_mismatch"];
+        "sandbox_unavailable", "exec_denied", "exec_failed", "tool_timeout", "edit_mismatch", "credential_in_url"];
     KNOWN.iter().copied().find(|code| *code == error).unwrap_or("tool_failed")
 }
 
@@ -142,14 +142,15 @@ fn side_effect_tool(name: &str) -> bool {
         "broadcast" | "send_message" | "stop_working" | "ask_for_confirmation" | "update_workspace_prompt")
 }
 
-fn settle_payment_rejections(db: &Database, team: &str) -> Result<(), String> {
+fn settle_known_failures(db: &Database, team: &str) -> Result<(), String> {
     db.immediate(|| {
         db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=? WHERE team_id=? AND state='error'
-            AND agent IN (SELECT agent FROM team_dispatch WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason')='http_402')
+            AND agent IN (SELECT agent FROM team_dispatch WHERE status='needs_check')
             AND NOT EXISTS (SELECT 1 FROM team_dispatch d WHERE d.agent=ledger_agent_state.agent AND d.status='needs_check'
-                AND json_extract(d.context,'$.needsCheckReason') IS NOT 'http_402')", &[Integer(now()), Text(team)])?;
-        db.run(c"UPDATE team_dispatch SET status='finished',context=json_set(json_remove(context,'$.needsCheckReason'),'$.goalFailure','http_402')
-            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason')='http_402'", &[])
+                AND coalesce(json_extract(d.context,'$.needsCheckReason'),'') NOT IN ('http_402','compaction'))", &[Integer(now()), Text(team)])?;
+        db.run(c"UPDATE team_dispatch SET status='finished',context=json_set(json_remove(context,'$.needsCheckReason'),
+                '$.goalFailure',json_extract(context,'$.needsCheckReason'))
+            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason') IN ('http_402','compaction')", &[])
     })
 }
 
@@ -708,9 +709,14 @@ impl Host<'_> {
                 VALUES (?,?,'idle',?) ON CONFLICT(team_id,agent) DO UPDATE SET
                 state='idle', updated_at=excluded.updated_at",
                 &[Text(self.team()), Text(&agent), Integer(at)])?;
-            let summary = if reason == "http_402" {
-                format!("{agent} 运行失败：供应商拒绝请求（HTTP 402 Payment Required），请检查密钥余额或计费状态后重试。")
-            } else { format!("{agent} 运行失败：{reason}") };
+            let detail = match reason {
+                "http_402" => "供应商拒绝请求（HTTP 402 Payment Required），请检查密钥余额或计费状态后重试。",
+                "compaction_length" => "上下文压缩失败：摘要达到输出上限，未保存截断的摘要。原历史已保留。",
+                "compaction_empty" => "上下文压缩失败：模型未返回摘要正文。原历史已保留。",
+                "compaction" => "上下文压缩失败：摘要未正常生成。原历史已保留。",
+                _ => reason,
+            };
+            let summary = format!("{agent} 运行失败：{detail}");
             let indexed = format!("system\n{agent}\n{reason}\n{summary}");
             let payload = json!({"agent":agent, "error":reason, "status":status, "dispatch_id":id,
                 "session":session}).to_string();
@@ -811,7 +817,8 @@ impl Host<'_> {
             };
             let run = self.runs.get(&id).cloned();
             let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
-                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "http_402")));
+                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "http_402"
+                    | "compaction" | "compaction_length" | "compaction_empty")));
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");
                 self.finish_failed(id, status, reason, run.as_ref())?;
@@ -1049,7 +1056,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         emit(json!({"event":"session_config_invalid","session":host.session(),"error":error}));
     }
     async_tools::interrupt(&host.db, host.generation, true)?;
-    settle_payment_rejections(&host.db, host.team())?;
+    settle_known_failures(&host.db, host.team())?;
     if host.operations_pi.is_some() {
         host.db.immediate(|| goals::reconcile_reports(&host.db, host.team(), host.generation, None))?;
     }

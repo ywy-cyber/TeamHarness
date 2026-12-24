@@ -29,6 +29,7 @@ const editTool = {
     replacement: {type: 'string'}}, required: ['path', 'old', 'replacement'], additionalProperties: false},
 };
 function bashError(code) {
+  if (code === 'credential_in_url') return '命令中的 HTTP(S) URL 含内嵌凭据，已拒绝执行。';
   if (code === 'tool_timeout') return '命令已超时。可能已产生部分效果；先核对结果，不要原样重跑。可以缩小范围或换用其他办法。';
   if (code === 'exec_failed') return '命令未能启动或以非零状态退出。先检查原因及可能产生的部分效果，再决定下一步。';
   if (code === 'arguments') return 'command 须为非空 Bash 命令文本（UTF-8 最多 32 KiB，不含 NUL）；较长内容先用 write 写入工作区，再用短命令执行。可选 timeout 为 1–600 秒（默认 120 秒）。';

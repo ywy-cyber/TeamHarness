@@ -150,11 +150,11 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
     tools, messages: structuredClone(messages)}, streamFn, toolExecution: 'sequential',
     ...(preloadToolResults ? {steeringMode: 'all'} : {}),
     prepareNextTurnWithContext: preloadNext ? () => ({messages: prepared.splice(0)}) : undefined,
-    finishTurn: ({message}, signal) => {
+    finishTurn: ({message, toolResults}, signal) => {
       if (stoppedByTool) return {action: 'end'};
       if (!signal?.aborted) {
         const completed = preloadToolResults?.() ?? [];
-        prepared = preloadNext?.(completed.length > 0, channelConflict?.seq) ?? [];
+        prepared = preloadNext?.(toolResults.length > 0 || completed.length > 0, channelConflict?.seq) ?? [];
         if (channelConflict) {
           const {callId, seq} = channelConflict;
           channelConflict = undefined;

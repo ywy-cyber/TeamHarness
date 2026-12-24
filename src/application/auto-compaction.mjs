@@ -47,8 +47,9 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
           parentId: index ? String(index - 1) : null, timestamp: new Date().toISOString(), message}));
         const {estimateTokens} = await piCompaction();
         const minimum = protectedIndex < 0 ? 0 : history.slice(protectedIndex).reduce((sum, message) => sum + estimateTokens(message), 0);
-        const result = await compactEntries({...settings, max_output: Math.min(settings.max_output, 4096),
-          length_retry_max_output: undefined}, entries, {...limits, transport, signal, beforeSend, streamProvider, onProviderError,
+        const result = await compactEntries({...settings, max_output: Math.min(settings.max_output, 8192),
+          length_retry_max_output: Math.min(settings.max_output, 16384, settings.length_retry_max_output ?? Infinity)},
+        entries, {...limits, transport, signal, beforeSend, streamProvider, onProviderError,
           minimumKeepTokens: minimum, acceptCut: cut => (protectedIndex < 0 || Number(cut) <= protectedIndex) &&
             !history[Number(cut)]?.teamConflictCallId});
         ensure(result, 'context_limit', '上下文超限且没有可安全压缩的历史');

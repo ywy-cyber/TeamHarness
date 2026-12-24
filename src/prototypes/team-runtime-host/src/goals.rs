@@ -911,14 +911,16 @@ mod tests {
     }
 
     #[test]
-    fn payment_rejection_does_not_lock_members_or_replay_failed_work() {
-        let (_file,db)=fixture();
-        send(&db,"/goal @A @B first goal").unwrap();
-        db.run(c"UPDATE team_dispatch SET status='needs_check',context=json_set(context,'$.needsCheckReason',CASE id WHEN 1 THEN 'http_402' ELSE 'unknown_outcome' END)",&[]).unwrap();
-        super::super::settle_payment_rejections(&db,"t").unwrap();
-        assert_eq!(db.text(c"SELECT status||':'||json_extract(context,'$.goalFailure') FROM team_dispatch WHERE id=1",&[]).unwrap(),"finished:http_402");
-        send(&db,"/goal @A next").unwrap();
-        assert_eq!(send(&db,"/goal @B next").unwrap_err(),"Goal: B：派发 #2 待核对（unknown_outcome）");
+    fn known_failures_do_not_lock_members_or_replay_failed_work() {
+        for reason in ["http_402", "compaction"] {
+            let (_file,db)=fixture();
+            send(&db,"/goal @A @B first goal").unwrap();
+            db.run(c"UPDATE team_dispatch SET status='needs_check',context=json_set(context,'$.needsCheckReason',CASE id WHEN 1 THEN ? ELSE 'unknown_outcome' END)",&[Text(reason)]).unwrap();
+            super::super::settle_known_failures(&db,"t").unwrap();
+            assert_eq!(db.text(c"SELECT status||':'||json_extract(context,'$.goalFailure') FROM team_dispatch WHERE id=1",&[]).unwrap(),format!("finished:{reason}"));
+            send(&db,"/goal @A next").unwrap();
+            assert_eq!(send(&db,"/goal @B next").unwrap_err(),"Goal: B：派发 #2 待核对（unknown_outcome）");
+        }
     }
 
     #[test]

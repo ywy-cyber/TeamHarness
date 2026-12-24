@@ -26,26 +26,27 @@ const QUICK_COMMANDS = [
   { name: "/help", arguments: "" },
 ];
 
+export type ComposerDraft = {text: string; reply: MessageReply | null; sending: boolean};
+
 export function Composer({
   onSend,
-  reply,
-  onClearReply,
+  draft,
+  updateDraft,
   disabled,
   participants,
   presets,
   libraryAgents = [],
 }: {
   onSend: (text: string, requestId?: string) => Promise<boolean>;
-  reply: MessageReply | null;
-  onClearReply: () => void;
+  draft: ComposerDraft;
+  updateDraft: (update: (previous: ComposerDraft) => ComposerDraft) => void;
   disabled?: boolean;
   participants: string[];
   presets: string[];
   /** Agent 版本库里的 agent id（`versions[].id` 去重）；读不到时留空即可。 */
   libraryAgents?: string[];
 }) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const {text, reply, sending} = draft;
   const [focused, setFocused] = useState(false);
   const [composing, setComposing] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -53,11 +54,9 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const activeOption = useRef<HTMLButtonElement>(null);
-  const draftRevision = useRef(0);
   const submitting = useRef(false);
   const menuId = useId();
   useEffect(() => {
-    draftRevision.current += 1;
     if (reply) input.current?.focus();
   }, [reply]);
   const prefix = reply ? "" : text.trimStart();
@@ -91,7 +90,7 @@ export function Composer({
 
   async function submit(event?: React.FormEvent) {
     event?.preventDefault();
-    if (!text.trim() || disabled || submitting.current) return;
+    if (!text.trim() || disabled || sending || submitting.current) return;
     const value = reply ? replyText(reply, text) : text.trim();
     if (reply && value.length > 20000) {
       toast.error("引用和回复合计超过 20000 字符，请缩短回复或取消引用。");
@@ -105,26 +104,23 @@ export function Composer({
       void onSend(value);
       return;
     }
-    const revision = draftRevision.current;
+    const submitted = {...draft, sending: true};
     submitting.current = true;
-    setSending(true);
+    updateDraft(() => submitted);
+    let accepted = false;
     try {
-      const accepted = await onSend(value);
-      if (accepted && revision === draftRevision.current) {
-        setText("");
-        if (reply) onClearReply();
-      }
+      accepted = await onSend(value);
     } finally {
       submitting.current = false;
-      setSending(false);
+      const clear = accepted;
+      updateDraft(previous => !previous.sending ? previous : clear && previous === submitted
+        ? {text: "", reply: null, sending: false}
+        : {...previous, sending: false});
     }
   }
 
   function editDraft(next: string) {
-    if (next !== text) {
-      draftRevision.current += 1;
-      setText(next);
-    }
+    updateDraft(previous => next === previous.text ? previous : {...previous, text: next});
   }
 
   function complete(command: (typeof QUICK_COMMANDS)[number]) {
@@ -179,7 +175,8 @@ export function Composer({
               {reply.restricted && <span className="ml-2 text-amber-600 dark:text-amber-300">引用将公开到群聊</span>}
               <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-muted-foreground wrap-anywhere">{reply.content}</p>
             </div>
-            <button type="button" aria-label="取消引用" className="cursor-pointer rounded p-1 hover:bg-muted" onClick={onClearReply}>
+            <button type="button" aria-label="取消引用" className="cursor-pointer rounded p-1 hover:bg-muted"
+              onClick={() => updateDraft(previous => ({...previous, reply: null}))}>
               <X className="size-4" />
             </button>
           </div>}

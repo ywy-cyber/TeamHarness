@@ -22,10 +22,17 @@ static BEARER: LazyLock<Regex> =
         .expect("valid bearer redaction"));
 static SECRET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"sk-[A-Za-z0-9_-]+").expect("valid secret redaction"));
+static HTTP_URL_CREDENTIALS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(https?://)[^\s/?#"'<>|]*@"#).expect("valid URL credential redaction"));
+
+pub fn has_http_url_credentials(text: &str) -> bool {
+    HTTP_URL_CREDENTIALS.is_match(text)
+}
 
 /// `config.mjs::redact` 的同口径实现。
 pub fn redact(text: &str) -> String {
-    let bearer = BEARER.replace_all(text, "Bearer [REDACTED]");
+    let url = HTTP_URL_CREDENTIALS.replace_all(text, "${1}[REDACTED]@");
+    let bearer = BEARER.replace_all(&url, "Bearer [REDACTED]");
     SECRET.replace_all(&bearer, "[REDACTED]").into_owned()
 }
 
@@ -168,7 +175,8 @@ pub fn tool_failure_code(error: &str) -> &'static str {
 pub fn failure_code(reason: &str) -> &'static str {
     match reason {
         "malformed_tool_arguments" => "malformed_tool_arguments",
-        "truncated_tool_call" | "output_limit" => "output_limit",
+        "truncated_tool_call" | "output_limit" | "compaction_length" => "output_limit",
+        "compaction_empty" => "provider_protocol_error",
         "missing_key" => "missing_credential",
         "turn_limit" => "turn_limit",
         "context_limit" => "context_limit",
@@ -207,6 +215,7 @@ mod tests {
         assert_eq!(redact("Authorization: Bearer sk-abc_DEF-1"),
             "Authorization: Bearer [REDACTED]");
         assert_eq!(redact("token sk-live-123456"), "token [REDACTED]");
+        assert_eq!(redact("HTTPS://name:example@host.test"), "HTTPS://[REDACTED]@host.test");
         assert_eq!(redact("no secret here"), "no secret here");
     }
 

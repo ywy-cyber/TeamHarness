@@ -20,7 +20,7 @@ import type { MessageTarget } from "@/lib/transcript-location";
 import { SessionPermissionDialog } from "@/components/harness/session-permission";
 import { MemberWorkspaceConfig } from "@/components/harness/member-workspace-config";
 import { MemberToolsPanel } from "@/components/harness/member-tools";
-import { Composer } from "@/components/harness/composer";
+import { Composer, type ComposerDraft } from "@/components/harness/composer";
 import { ConversationControls } from "@/components/harness/conversation-controls";
 import { ConversationDrawer, DeleteConversation } from "@/components/harness/conversation-manager";
 import { useHarness } from "@/components/harness/use-harness";
@@ -63,10 +63,12 @@ function LoadingState() {
 }
 
 const defaultSession: Conversation = {id: "default", title: "默认会话", created_at: null};
+const emptyDraft: ComposerDraft = {text: "", reply: null, sending: false};
 
 export function HarnessConsole() {
   const [catalog, setCatalog] = useState<ConversationCatalog | null>(null);
   const [current, setCurrent] = useState(defaultSession);
+  const [drafts, setDrafts] = useState(() => new Map<string, ComposerDraft>());
   const [initialized, setInitialized] = useState(false);
   const [libraryVersions, setLibraryVersions] = useState<AgentVersion[]>([]);
 
@@ -156,8 +158,25 @@ export function HarnessConsole() {
   }
 
   function deleted(id: string) {
+    setDrafts(previous => {
+      const next = new Map(previous);
+      next.delete(id);
+      return next;
+    });
     setCatalog(previous => previous && {...previous, sessions: previous.sessions.filter(item => item.id !== id)});
     if (new URLSearchParams(location.search).get("session") === id) select(defaultSession);
+  }
+
+  function updateDraft(id: string, update: (previous: ComposerDraft) => ComposerDraft) {
+    setDrafts(previous => {
+      const before = previous.get(id) ?? emptyDraft;
+      const after = update(before);
+      if (before === after) return previous;
+      const next = new Map(previous);
+      if (after.text || after.reply || after.sending) next.set(id, after);
+      else next.delete(id);
+      return next;
+    });
   }
 
   if (!initialized) return (
@@ -170,6 +189,8 @@ export function HarnessConsole() {
     <div className="min-w-0 flex-1">
     <ConversationWorkspace key={current.id} session={current}
       onDeleted={deleted}
+      draft={drafts.get(current.id) ?? emptyDraft}
+      updateDraft={update => updateDraft(current.id, update)}
       libraryAgents={mergeAgentIds([], libraryVersions.map((version) => version.id))}
       presets={catalog?.presets.map((preset) => preset.id) ?? []}
       controls={<ConversationControls catalog={catalog} current={current} onSelect={select} onDeleted={deleted}
@@ -192,9 +213,11 @@ export function HarnessConsole() {
   );
 }
 
-function ConversationWorkspace({session, controls, presets, libraryAgents, onDeleted}: {
+function ConversationWorkspace({session, controls, presets, libraryAgents, onDeleted, draft, updateDraft}: {
   onDeleted: (id: string) => void;
   session: Conversation; controls: ReactNode; presets: string[]; libraryAgents: string[];
+  draft: ComposerDraft;
+  updateDraft: (update: (previous: ComposerDraft) => ComposerDraft) => void;
 }) {
   const { state, connected, error, refresh, send, stop, setReception } = useHarness(session.id);
   const orderKey = `teamharness:agent-order:${session.id}`;
@@ -221,13 +244,17 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
   const [traceOpen, setTraceOpen] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [viewer, setViewer] = useState<{agent: string; target?: MessageTarget} | null>(null);
-  const [reply, setReply] = useState<MessageReply | null>(null);
   function beginReply(message: MessageReply) {
     setViewer(null);
-    setReply(message);
+    updateDraft(previous => ({...previous, reply: message}));
   }
   const [editingAgent, setEditingAgent] = useState<string | null>(null);
   const active = state?.goals?.filter(goal => goal.status === "running").length ?? 0;
+  const background = connected && state?.run_status !== "offline" ? state?.pending_async_tools ?? 0 : 0;
+  const backgroundGoals = state?.goals?.filter(goal => state.background_goal_ids?.includes(goal.id)) ?? [];
+  const backgroundLabel = backgroundGoals.length
+    ? `后台正在运行的目标：${backgroundGoals.map(goal => `${goal.id} ${goal.objective}`).join("；")}`
+    : `${background} 个后台工具正在运行`;
 
   async function handleSend(text: string, requestId?: string) {
     const command = text.trim();
@@ -398,11 +425,13 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
           <div className="terminal-gutter border-b border-border py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h1 id="chat-title" className="text-sm font-semibold"><span aria-hidden="true" className="mr-2 text-primary">&gt;</span>对话</h1>
-              <div className="ml-auto flex items-center gap-3">
-                <span className="hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:inline-flex">
+              <div className="ml-auto flex min-w-0 items-center gap-3">
+                {(active > 0 || !background) && <span className="hidden shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground sm:inline-flex">
                   <span className={cn("size-1.5 rounded-full", active ? "bg-emerald-300" : "bg-muted-foreground/40")} />
                   {active ? `${active} 个进行中的目标` : "没有进行中的目标"}
-                </span>
+                </span>}
+                {background > 0 && <span className="min-w-0 truncate text-[11px] font-medium text-orange-800 dark:text-orange-300"
+                  title={backgroundLabel}>{backgroundLabel}</span>}
                 {displayState && <AgentActivity key={session.id} state={displayState} connected={connected} />}
               </div>
             </div>
@@ -428,7 +457,7 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
                     </div>
                   )
                   : <LoadingState />}
-              <Composer onSend={handleSend} reply={reply} onClearReply={() => setReply(null)} disabled={!state} participants={state?.participants ?? []} presets={presets}
+              <Composer onSend={handleSend} draft={draft} updateDraft={updateDraft} disabled={!state} participants={state?.participants ?? []} presets={presets}
                 libraryAgents={libraryAgents} />
           </div>
         </section>

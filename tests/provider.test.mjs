@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import test from 'node:test';
-import {config, loadConfig} from '../src/infrastructure/config.mjs';
+import {config, loadConfig, redactValue} from '../src/infrastructure/config.mjs';
 import {assistant, complete, wireRequest} from '../src/infrastructure/provider.mjs';
 import {runAgent} from '../src/application/agent.mjs';
 import {chatTools} from '../src/prototypes/team-runtime-host/chat-tools.mjs';
@@ -15,6 +15,19 @@ import {ContextHistory} from '../src/application/context-history.mjs';
 import {ContextLog} from '../src/infrastructure/context-log.mjs';
 import {Store} from '../src/infrastructure/store.mjs';
 import {callReply, reply, settingsFor} from './fixtures/chat-completions.mjs';
+
+test('Bash URL credential errors and transcript redaction do not disclose the credential', async () => {
+  const command = 'git ls-remote "https://oauth2:fixture-secret@host.test/repo"';
+  const bash = chatTools({grantedTools: ['bash'], workspaceRead: true, observed: () => 0, request: async () => {
+    throw Object.assign(new Error(command), {code: 'credential_in_url'});
+  }}).find(tool => tool.name === 'bash');
+  const receipt = await bash.execute('fixture-call', {command});
+  assert.equal(receipt.details.code, 'credential_in_url');
+  assert(!JSON.stringify(receipt).includes('fixture-secret'));
+  assert.deepEqual(redactValue({command}), {command: 'git ls-remote "https://[REDACTED]@host.test/repo"'});
+  const publicUrl = 'https://host.test/repo/@path?email=a@b.test';
+  assert.equal(redactValue(publicUrl), publicUrl);
+});
 
 test('provider dispatcher works with the real fetch transport on loopback', async () => {
   const server = createServer((request, response) => {
@@ -275,6 +288,31 @@ async function providerTests(test, settings) {
     assert.deepEqual([summaries, checkpoints, executions, requests], [1, 1, 1, 2]);
     assert(result.messages.some(message => message.content?.[0]?.text === marker));
   });
+  await test('自动摘要截断时只扩大摘要预算，完整摘要只提交一次', async () => {
+    const configured = config({...settings, context_window: 65536, max_output: 12000,
+      length_retry_max_output: undefined, max_context_chars: 10000, compaction: {keepRecentTokens: 1000}});
+    const budgets = [];
+    let checkpoints = 0;
+    const result = await runAgent(configured, 'latest task', {
+      messages: [{role: 'user', content: [{type: 'text', text: 'old '.repeat(4000)}], timestamp: 1},
+        assistant(settings, {content: 'old reply'})],
+      onCompacted: count => { checkpoints += count; },
+      tools: [tool('probe')],
+      transport: async (_url, request) => {
+        const wire = checkedWire(request);
+        if (wire.tools) {
+          assert.match(request.body, /complete checkpoint/);
+          assert.doesNotMatch(request.body, /partial checkpoint/);
+          return reply('done')();
+        }
+        budgets.push(wire.max_tokens);
+        return budgets.length === 1 ? choice('length', {content: 'partial checkpoint'}) : reply('complete checkpoint')();
+      },
+    });
+    assert.equal(result.status, 'ended', result.error);
+    assert.deepEqual(budgets, [8192, 12000]);
+    assert.equal(checkpoints, 1);
+  });
   await test('原生 Pi 摘要通过统一 provider，原历史不变且截断摘要拒绝保存', async () => {
     const entries = [
       {type: 'message', id: 'c-user', parentId: null, timestamp: new Date(0).toISOString(),
@@ -323,7 +361,10 @@ async function providerTests(test, settings) {
     assert(calls > 0);
     assert.equal(JSON.stringify(entries), original);
     await assert.rejects(compactEntries({...settings, length_retry_max_output: undefined}, entries,
-      {keepRecentTokens: 5, transport: async () => choice('length', {content: 'partial checkpoint'})}));
+      {keepRecentTokens: 5, transport: async () => choice('length', {content: 'partial checkpoint'})}),
+    {code: 'compaction_length'});
+    await assert.rejects(compactEntries(settings, entries,
+      {keepRecentTokens: 5, transport: async () => choice('stop', {content: ' '})}), {code: 'compaction_empty'});
     assert.equal(JSON.stringify(entries), original);
   });
   await test('Pi1.7压缩准备沿用原生边界，不切断工具结果，阈值和重复压缩守卫一致', async () => {

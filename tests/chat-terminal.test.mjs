@@ -59,6 +59,30 @@ test('preload between writes leaves both calls intact and follows both receipts'
     ['replace', 'append', 'peer update']);
 });
 
+test('a synchronous tool receipt releases deferred progress once before the next request', async () => {
+  const pending = [];
+  const tools = chatTools({actor: 'A', grantedTools: ['bash', 'stop_working'], workspaceRead: true,
+    observed: () => 0, request: async (name, id) => {
+      if (id === 'first') pending.push({role: 'user', delivery: 'deferred', teamBroadcastSeq: 42,
+        timestamp: Date.now(), content: [{type: 'text', text: 'peer progress'}]});
+      return {ok: true};
+    }});
+  const requests = [];
+  const outcome = await piAgentKernel.execute(settingsFor(process.cwd()), 'check', {
+    tools, terminalTools: ['stop_working'], preloadNext: wake => wake ? pending.splice(0) : [],
+    preloadToolResults: () => [],
+    transport: async (_url, request) => {
+      requests.push(JSON.parse(request.body).messages);
+      if (requests.length > 2) return callReply('stop_working', stop, 'stop');
+      return callReply('bash', {command: 'pwd'}, requests.length === 1 ? 'first' : 'second');
+    },
+  });
+  assert.equal(outcome.terminatedBy, 'stop_working', outcome.error);
+  assert.equal(requests[1].at(-2).tool_call_id, 'first');
+  assert.equal(requests[1].at(-1).content, 'peer progress');
+  assert.equal(requests[2].filter(message => message.content === 'peer progress').length, 1);
+});
+
 test('active Goal treats goal commands as queue notices without hiding ordinary feedback', () => {
   for (const command of ['/goal @A another objective', '/goal pause G-0001']) {
     const message = {role: 'user', streamKind: 'user', teamChatSeq: 12,
