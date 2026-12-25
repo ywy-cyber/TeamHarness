@@ -691,7 +691,7 @@ test('memory pressure keeps automatic work pending and rejects manual runs befor
     assert.equal((await state()).memory_blocked, false);
   });
 
-test('memory permits serialize workers across hosts and wake a pending dispatch after release',
+test('startup reservations across hosts expire while the first worker is still alive',
   {skip: process.platform === 'win32', timeout: 15000}, async context => {
     const {file, work, inspect} = fixture();
     const peer = join(work, 'direct.r5-runtime', 'peer.manual-dispatch-fixture.sqlite');
@@ -700,7 +700,7 @@ test('memory permits serialize workers across hosts and wake a pending dispatch 
     writeWorkerShim(shim, `process.stdin.resume();`);
     const [, host, worker] = binaries;
     const launch = database => start(context, host, [database, worker, '--pi-node', shim],
-      {...process.env, TEAMHARNESS_MEMORY_LIMIT: '960'});
+      {...process.env, TEAMHARNESS_MEMORY_LIMIT: '480'});
     inspect(store => new SqliteDispatch(store).enqueue(7, 'A', {replyMode: 'user_chat'}));
     const first = launch(file);
     await first.wait(frame => frame.event === 'started');
@@ -711,9 +711,10 @@ test('memory permits serialize workers across hosts and wake a pending dispatch 
       const ready = await second.wait(frame => frame.event === 'ready');
       assert(ready.nextDeadline > 0);
       assert.equal(secondStore.database.prepare('SELECT status FROM team_dispatch').get().status, 'pending');
+      await second.wait(frame => frame.event === 'started');
+      assert.equal(first.child.exitCode, null);
       first.child.stdin.end();
       await first.closed;
-      await second.wait(frame => frame.event === 'started');
     } finally { secondStore.close(); }
   });
 
@@ -905,14 +906,14 @@ process.stdout.write(JSON.stringify({event:'pi_cursors', id, generation, cursors
   });
 });
 
-test('a running worker cannot launch Bash without an additional memory reservation',
+test('a memory-blocked Bash waits inside the host and runs once without a denial',
   {skip: process.platform === 'win32'}, async context => {
     const {work, file, inspect} = fixture();
     const workspace = join(work, 'workspace');
     mkdirSync(workspace);
     const info = lstatSync(workspace, {bigint: true});
     inspect(store => {
-      store.put('conversation-permission', 'workspace-write');
+      store.put('conversation-permission', 'full-access');
       store.put('fixture:rust-r4-tool-policy:A', {tools: ['bash']});
       new SqliteDispatch(store).enqueue(7, 'A', {replyMode: 'user_chat'});
     });
@@ -924,14 +925,98 @@ require('node:readline').createInterface({input:process.stdin}).once('line', lin
   process.stdout.write(JSON.stringify({event:'pi_cursors', id, generation, cursors:[0,0,0]})+'\\n', () => process.exit());
 });
 process.stdout.write(JSON.stringify({event:'tool_request', id, generation, name:'bash',
-  call_id:'probe', observed_broadcast_seq:0, args:{command:'touch started'}})+'\\n');
+  call_id:'probe', observed_broadcast_seq:0, args:{command:'echo started >> started'}})+'\\n');
 `);
     const [, host, dispatch] = binaries;
     const run = start(context, host, [file, dispatch, '--pi-node', shim, '--workspace-root', workspace,
-      '--workspace-root-identity', `${info.dev}:${info.ino}`], {...process.env, TEAMHARNESS_MEMORY_LIMIT: '960'});
-    await run.wait(frame => frame.event === 'finished');
-    assert.equal(JSON.parse(readFileSync(receipt, 'utf8')).error, 'memory_limit');
+      '--workspace-root-identity', `${info.dev}:${info.ino}`], {...process.env, TEAMHARNESS_MEMORY_LIMIT: '360',
+      TEAMHARNESS_ENABLE_FULL_ACCESS: '1'});
+    await run.wait(frame => frame.event === 'started');
+    await sleep(200);
+    assert.equal(existsSync(receipt), false);
     assert.equal(existsSync(join(workspace, 'started')), false);
+    await run.wait(frame => frame.event === 'finished');
+    assert.equal(JSON.parse(readFileSync(receipt, 'utf8')).ok, true);
+    assert.equal(readFileSync(join(workspace, 'started'), 'utf8'), 'started\n');
+    inspect(store => assert.equal(store.database.prepare(
+      "SELECT count(*) AS total FROM audit_event WHERE tool='bash'").get().total, 1));
+  });
+
+test('4 GiB allows 16 concurrent lightweight async Bash jobs after startup bursts',
+  {skip: !['darwin', 'linux'].includes(process.platform), timeout: 15000}, async context => {
+    const {work, file, inspect} = fixture();
+    const workspace = join(work, 'workspace');
+    mkdirSync(workspace);
+    const info = lstatSync(workspace, {bigint: true});
+    assert.equal(spawnSync('mkfifo', [join(workspace, 'barrier')]).status, 0);
+    inspect(store => {
+      store.put('conversation-permission', 'full-access');
+      store.put('fixture:rust-r4-tool-policy:A', {tools: ['bash']});
+      new SqliteDispatch(store).enqueue(7, 'A', {replyMode: 'user_chat'});
+    });
+    const shim = join(work, 'memory-pi');
+    writeWorkerShim(shim, `
+process.stdin.resume();
+const send = frame => process.stdout.write(JSON.stringify({id, generation, name:'bash', ...frame})+'\\n');
+for (let index = 1; index <= 16; index++) {
+  const job = id + '-' + index;
+  send({event:'async_tool_begin', call_id:'begin-' + index, job});
+  send({event:'tool_request', async_job:job, call_id:job, observed_broadcast_seq:0,
+    args:{command:'echo ' + index + ' >> started; read -r line < barrier'}});
+}
+`);
+    const [, host, dispatch] = binaries;
+    const run = start(context, host, [file, dispatch, '--pi-node', shim, '--workspace-root', workspace,
+      '--workspace-root-identity', `${info.dev}:${info.ino}`], {...process.env, TEAMHARNESS_ENABLE_FULL_ACCESS: '1',
+      TEAMHARNESS_MEMORY_LIMIT: '4096'});
+    await run.wait(frame => frame.event === 'started');
+    const marker = join(workspace, 'started');
+    const count = () => existsSync(marker) ? new Set(readFileSync(marker, 'utf8').trim().split('\n')).size : 0;
+    for (let attempt = 0; attempt < 80 && count() < 16; attempt++) await sleep(100);
+    assert.equal(count(), 16);
+    inspect(store => assert.equal(store.database.prepare(
+      "SELECT count(*) AS total FROM records WHERE key GLOB 'async-tool:*' AND json_type(value,'$.result') IS NULL"
+    ).get().total, 16));
+    run.child.stdin.write('stop\n');
+    await run.wait(frame => frame.event === 'stopped');
+  });
+
+test('Bash RSS watchdog stops a heavy descendant, releases its permit and lets the next command run',
+  {skip: !['darwin', 'linux'].includes(process.platform), timeout: 15000}, async context => {
+    const {work, file, inspect} = fixture();
+    const workspace = join(work, 'workspace');
+    mkdirSync(workspace);
+    const info = lstatSync(workspace, {bigint: true});
+    inspect(store => {
+      store.put('conversation-permission', 'full-access');
+      store.put('fixture:rust-r4-tool-policy:A', {tools: ['bash']});
+      new SqliteDispatch(store).enqueue(7, 'A', {replyMode: 'user_chat'});
+    });
+    const shim = join(work, 'memory-pi');
+    const receipt = join(work, 'receipt');
+    const heavy = `"${process.execPath}" -e 'global.data=Buffer.alloc(64*1024*1024,1);setInterval(()=>{},1000)' & wait`;
+    writeWorkerShim(shim, `
+const replies = [];
+const send = (call_id, command) => process.stdout.write(JSON.stringify({event:'tool_request', id, generation,
+  name:'bash', call_id, observed_broadcast_seq:0, args:{command,timeout:4}})+'\\n');
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  replies.push(JSON.parse(line));
+  if (replies.length === 1) return send('small','printf alive');
+  require('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(replies));
+  process.stdout.write(JSON.stringify({event:'pi_cursors', id, generation, cursors:[0,0,0]})+'\\n', () => process.exit());
+});
+send('heavy',${JSON.stringify(heavy)});
+`);
+    const [, host, dispatch] = binaries;
+    const run = start(context, host, [file, dispatch, '--pi-node', shim, '--workspace-root', workspace,
+      '--workspace-root-identity', `${info.dev}:${info.ino}`], {...process.env, TEAMHARNESS_ENABLE_FULL_ACCESS: '1',
+      TEAMHARNESS_MEMORY_LIMIT: '740', TEAMHARNESS_PER_BASH_MB: '40'});
+    await run.wait(frame => frame.event === 'finished');
+    const [heavyReply, smallReply] = JSON.parse(readFileSync(receipt, 'utf8'));
+    assert.equal(heavyReply.error, 'bash_memory_limit');
+    assert.equal(smallReply.result.stdout, 'alive');
+    inspect(store => assert.equal(store.database.prepare(
+      "SELECT count(*) AS total FROM audit_event WHERE tool='bash' AND reason='bash_memory_limit'").get().total, 1));
   });
 
 test('a crashed worker closes its foreground Bash trace without pretending to know the outcome',

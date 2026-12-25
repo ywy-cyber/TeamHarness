@@ -122,7 +122,7 @@ test('trace lists recent records with the advertised read-only actions', async (
   assert.equal(seen.length, 2);
 });
 
-for (const code of ['tool_timeout', 'exec_failed', 'tool_permission', 'sandbox_unavailable', 'audit', 'tool_failed']) {
+for (const code of ['tool_timeout', 'memory_limit', 'bash_memory_limit', 'exec_failed', 'tool_permission', 'sandbox_unavailable', 'audit', 'tool_failed']) {
   test(`Pi ${code}: only known tool failures reach the next model turn`, async () => {
     const canContinue = !['audit', 'tool_failed'].includes(code);
     const tools = chatTools({actor: 'A', grantedTools: ['bash'], workspaceRead: true,

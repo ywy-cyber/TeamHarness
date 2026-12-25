@@ -1,11 +1,24 @@
-use std::{collections::HashMap, fs::File, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, fs::File, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const MIB: u64 = 1024 * 1024;
-const RESERVE: u64 = 512 * MIB;
-pub type Permit = Option<File>;
+const MARGIN: u64 = 128 * MIB;
+const WORKER: u64 = 192 * MIB;
+const BASH: u64 = 64 * MIB;
+const BURST: usize = 4;
+
+pub struct Permit(Option<(File, Instant)>);
+
+impl Permit {
+    pub fn expire(&mut self) {
+        if self.0.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+            self.0 = None;
+        }
+    }
+}
 
 pub struct Budget {
     limit: u64,
+    bash_limit: u64,
     root: u32,
     directory: PathBuf,
 }
@@ -17,37 +30,120 @@ impl Budget {
             Some(raw) => raw.to_str().and_then(|value| value.parse::<u64>().ok())
                 .filter(|value| (1..=65536).contains(value)).ok_or("invalid TEAMHARNESS_MEMORY_LIMIT")? * MIB,
         };
-        if limit != 0 && !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err("memory_limit requires Linux or macOS".into());
-        }
         let root = std::env::var("TEAMHARNESS_API_PID").ok().and_then(|value| value.parse().ok())
             .unwrap_or_else(std::process::id);
         let parent = database.parent().ok_or("missing database directory")?;
         let directory = if parent.extension().is_some_and(|ext| ext == "conversations") {
             parent.parent().ok_or("missing root database directory")?
         } else { parent };
-        Ok(Self { limit, root, directory: directory.into() })
+        let bash_limit = match std::env::var_os("TEAMHARNESS_PER_BASH_MB").or_else(|| std::env::var_os("PER_BASH_MB")) {
+            Some(raw) => raw.to_str().and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| (1..=65536).contains(value)).ok_or("invalid TEAMHARNESS_PER_BASH_MB")? * MIB,
+            None => 0,
+        };
+        if (limit != 0 || bash_limit != 0) && !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err("memory_limit requires Linux or macOS".into());
+        }
+        Ok(Self { limit, bash_limit: if limit == 0 { bash_limit } else { bash_limit.min(limit) }, root, directory: directory.into() })
     }
 
     pub fn acquire(&self) -> Result<Permit, String> {
-        if self.limit == 0 { return Ok(None); }
-        self.reserve(|| headroom(self.root, self.limit)).map(Some).ok_or_else(|| "memory_limit".into())
+        self.admit(WORKER)
     }
 
-    fn reserve(&self, available: impl FnOnce() -> Option<u64>) -> Option<File> {
+    pub fn bash(&self) -> Result<Permit, String> {
+        self.admit(BASH)
+    }
+
+    fn admit(&self, cost: u64) -> Result<Permit, String> {
+        if self.limit == 0 { return Ok(Permit(None)); }
+        self.reserve(cost, || headroom(self.root, self.limit, &processes()?))
+            .map(|file| Permit(Some((file, Instant::now() + SAMPLE_INTERVAL))))
+            .ok_or_else(|| "memory_limit".into())
+    }
+
+    fn reserve(&self, cost: u64, available: impl FnOnce() -> Option<u64>) -> Option<File> {
         let mut permit = None;
-        let mut reserved = RESERVE;
-        for index in 0..self.limit / RESERVE {
-            let path = self.directory.join(format!(".teamharness-memory-{index}.lock"));
-            match crate::operations::lease(&path) {
-                Ok(file) if permit.is_none() => permit = Some(file),
-                Ok(_) => (),
-                Err(_) => reserved += RESERVE,
+        let mut reserved = MARGIN + cost;
+        let other = if cost == WORKER { BASH } else { WORKER };
+        for bytes in [cost, other] {
+            let kind = if bytes == WORKER { "worker" } else { "bash" };
+            for index in 0..BURST {
+                let path = self.directory.join(format!(".teamharness-memory-{kind}-{index}.lock"));
+                match crate::operations::lease(&path) {
+                    Ok(file) if cost == bytes && permit.is_none() => permit = Some(file),
+                    Ok(_) => (),
+                    Err(_) => reserved += bytes,
+                }
             }
         }
         let permit = permit?;
         (available()? >= reserved).then_some(permit)
     }
+
+    fn claim_pressure_action(&self) -> bool {
+        use std::io::Write;
+        let path = self.directory.join(".teamharness-memory-pressure.lock");
+        let Ok(mut lock) = crate::operations::lease(&path) else { return false };
+        let Ok(metadata) = lock.metadata() else { return false };
+        if metadata.len() != 0 && metadata.modified().ok().and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < SAMPLE_INTERVAL) {
+            return false;
+        }
+        lock.write_all(b"1").is_ok()
+    }
+
+    pub fn watch(&self, pids: impl Iterator<Item = u32>) -> HashSet<u32> {
+        if self.limit == 0 && self.bash_limit == 0 { return HashSet::new(); }
+        let mut pids = pids.peekable();
+        if pids.peek().is_none() { return HashSet::new(); }
+        let Some(rows) = processes() else {
+            eprintln!("memory watchdog: process sample unavailable");
+            return HashSet::new();
+        };
+        let pressure = self.limit != 0 && headroom(self.root, self.limit, &rows)
+            .is_some_and(|free| free < 64 * MIB);
+        if !pressure && self.bash_limit == 0 { return HashSet::new(); }
+        let mut exceeded = HashSet::new();
+        let mut largest = None;
+        for pid in pids {
+            let bytes = group_bytes(pid, &rows);
+            if self.bash_limit != 0 && bytes > self.bash_limit { exceeded.insert(pid); }
+            if bytes >= BASH && largest.is_none_or(|(_, size)| bytes > size) {
+                largest = Some((pid, bytes));
+            }
+        }
+        if exceeded.is_empty() && pressure && let Some((pid, _)) = largest && self.claim_pressure_action() {
+            exceeded.insert(pid);
+        }
+        exceeded
+    }
+}
+
+pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    kib: u64,
+}
+
+fn group_bytes(leader: u32, rows: &[Process]) -> u64 {
+    let mut members = HashSet::from([leader]);
+    let mut children = HashMap::<u32, Vec<u32>>::new();
+    for row in rows {
+        if row.group == leader { members.insert(row.pid); }
+        children.entry(row.parent).or_default().push(row.pid);
+    }
+    let mut pending: Vec<_> = members.iter().copied().collect();
+    while let Some(pid) = pending.pop() {
+        for child in children.remove(&pid).unwrap_or_default() {
+            if members.insert(child) { pending.push(child); }
+        }
+    }
+    rows.iter().filter(|row| members.contains(&row.pid)).map(|row| row.kib).sum::<u64>() * 1024
 }
 
 fn tree_bytes(root: u32, processes: impl Iterator<Item = (u32, u32, u64)>) -> Option<u64> {
@@ -67,42 +163,79 @@ fn tree_bytes(root: u32, processes: impl Iterator<Item = (u32, u32, u64)>) -> Op
 }
 
 #[cfg(target_os = "macos")]
-fn headroom(root: u32, limit: u64) -> Option<u64> {
-    let output = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,rss="]).output().ok()?;
+fn processes() -> Option<Vec<Process>> {
+    let output = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,rss="]).output().ok()?;
     if !output.status.success() { return None; }
     let rows = std::str::from_utf8(&output.stdout).ok()?.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
-        Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        Some(Process {pid: fields.next()?.parse().ok()?, parent: fields.next()?.parse().ok()?,
+            group: fields.next()?.parse().ok()?, kib: fields.next()?.parse().ok()?})
     });
-    limit.checked_sub(tree_bytes(root, rows)?)
+    Some(rows.collect())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_stat(stat: &str, page_kib: u64) -> Option<Process> {
+    let (pid, rest) = stat.split_once(" (")?;
+    let mut fields = rest.rsplit_once(") ")?.1.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    let pages = fields.nth(18)?.parse::<u64>().ok()?;
+    Some(Process {pid: pid.parse().ok()?, parent, group, kib: pages.checked_mul(page_kib)?})
 }
 
 #[cfg(target_os = "linux")]
-fn headroom(root: u32, limit: u64) -> Option<u64> {
+fn processes() -> Option<Vec<Process>> {
     use std::fs;
+    let page_kib = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()? / 1024;
     let rows = fs::read_dir("/proc").ok()?.filter_map(|entry| {
         let entry = entry.ok()?;
-        let pid = entry.file_name().to_str()?.parse().ok()?;
-        let status = fs::read_to_string(entry.path().join("status")).ok()?;
-        let field = |key| status.lines().find_map(|line| line.strip_prefix(key))?.split_whitespace().next();
-        Some((pid, field("PPid:")?.parse().ok()?, field("VmRSS:")?.parse().ok()?))
+        entry.file_name().to_str()?.parse::<u32>().ok()?;
+        linux_stat(&String::from_utf8_lossy(&fs::read(entry.path().join("stat")).ok()?), page_kib)
     });
-    let mut free = limit.checked_sub(tree_bytes(root, rows)?)?;
+    Some(rows.collect())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_free(max: u64, current: u64, stat: &str) -> u64 {
+    let inactive = stat.lines().find_map(|line| line.strip_prefix("inactive_file ")?.trim().parse().ok()).unwrap_or(0);
+    max.saturating_sub(current.saturating_sub(inactive))
+}
+
+fn headroom(root: u32, limit: u64, rows: &[Process]) -> Option<u64> {
+    let rss = tree_bytes(root, rows.iter().map(|row| (row.pid, row.parent, row.kib)))?;
+    let free = limit.saturating_sub(rss);
+    #[cfg(not(target_os = "linux"))]
+    return Some(free);
+    #[cfg(target_os = "linux")]
+    linux_free(free)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_free(mut free: u64) -> Option<u64> {
+    use std::fs;
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let available = info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?
         .split_whitespace().next()?.parse::<u64>().ok()?;
     free = free.min(available.checked_mul(1024)?);
-    if let Ok(max) = fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        if max.trim() != "max" {
-            let current = fs::read_to_string("/sys/fs/cgroup/memory.current").ok()?;
-            free = free.min(max.trim().parse::<u64>().ok()?.saturating_sub(current.trim().parse().ok()?));
-        }
+    let base = Path::new("/sys/fs/cgroup");
+    let relative = fs::read_to_string("/proc/self/cgroup").ok().and_then(|raw|
+        raw.lines().find_map(|line| line.strip_prefix("0::/").map(PathBuf::from)))
+        .filter(|path| path.components().all(|part| matches!(part, std::path::Component::Normal(_))))
+        .unwrap_or_default();
+    let current_group = base.join(relative);
+    for group in current_group.ancestors().take_while(|path| path.starts_with(base)) {
+        let Ok(max) = fs::read_to_string(group.join("memory.max")) else { continue };
+        if max.trim() == "max" { continue; }
+        let current = fs::read_to_string(group.join("memory.current")).ok()?;
+        let stat = fs::read_to_string(group.join("memory.stat")).unwrap_or_default();
+        free = free.min(cgroup_free(max.trim().parse().ok()?, current.trim().parse().ok()?, &stat));
     }
     Some(free)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn headroom(_: u32, _: u64) -> Option<u64> { None }
+fn processes() -> Option<Vec<Process>> { None }
 
 #[cfg(test)]
 mod tests {
@@ -116,17 +249,51 @@ mod tests {
     }
 
     #[test]
+    fn counts_group_and_nested_sessions_once_including_reparented_members() {
+        let rows = [
+            Process {pid: 10, parent: 1, group: 10, kib: 10},
+            Process {pid: 11, parent: 10, group: 10, kib: 20},
+            Process {pid: 12, parent: 11, group: 12, kib: 30},
+            Process {pid: 13, parent: 1, group: 10, kib: 40},
+            Process {pid: 14, parent: 1, group: 14, kib: 50},
+        ];
+        assert_eq!(group_bytes(10, &rows), 100 * 1024);
+    }
+
+    #[test]
+    fn parses_linux_process_names_and_rss_pages() {
+        let stat = format!("87 (shell name) here) S 2 87 {} 1234 99", "0 ".repeat(18));
+        let row = linux_stat(&stat, 4).unwrap();
+        assert_eq!((row.pid, row.parent, row.group, row.kib), (87, 2, 87, 4936));
+    }
+
+    #[test]
+    fn cgroup_only_credits_inactive_file_once() {
+        assert_eq!(cgroup_free(4096, 3900, "file 3200\ninactive_file 3000\nshmem 200\n"), 3196);
+        assert_eq!(cgroup_free(4096, 3900, "file 3200\n"), 196);
+        assert_eq!(cgroup_free(4096, 4200, ""), 0);
+    }
+
+    #[test]
     fn shared_reservations_release_even_when_sampling_fails() {
         let directory = std::env::temp_dir().join(format!("memory-test-{}-{}", std::process::id(), crate::now()));
         std::fs::create_dir(&directory).unwrap();
-        let budget = Budget { directory: directory.clone(), limit: 3 * RESERVE, root: 1 };
-        let first = budget.reserve(|| Some(RESERVE)).unwrap();
-        let second = budget.reserve(|| Some(2 * RESERVE)).unwrap();
+        let budget = Budget { directory: directory.clone(), limit: 4096 * MIB, bash_limit: 0, root: 1 };
+        assert!(budget.claim_pressure_action());
+        assert!(!budget.claim_pressure_action());
+        let first = budget.reserve(WORKER, || Some(MARGIN + WORKER)).unwrap();
+        let second = budget.reserve(BASH, || Some(MARGIN + WORKER + BASH)).unwrap();
         drop(first);
-        assert!(budget.reserve(|| Some(2 * RESERVE - 1)).is_none());
+        assert!(budget.reserve(BASH, || Some(MARGIN + 2 * BASH - 1)).is_none());
         drop(second);
-        assert!(budget.reserve(|| None).is_none());
-        assert!(budget.reserve(|| Some(RESERVE)).is_some());
+        assert!(budget.reserve(BASH, || None).is_none());
+        let mut live = Vec::new();
+        for _ in 0..32 {
+            let file = budget.reserve(BASH, || Some(MARGIN + BASH)).unwrap();
+            let mut permit = Permit(Some((file, Instant::now())));
+            permit.expire();
+            live.push(permit);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

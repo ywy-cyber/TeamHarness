@@ -129,7 +129,7 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 27] = ["memory_limit", "arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
+    const KNOWN: [&str; 28] = ["memory_limit", "bash_memory_limit", "arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
         "prompt_target_missing", "audit", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
@@ -176,9 +176,8 @@ fn emit(message: Value) {
     println!("{message}");
 }
 
-/// 已启动、等待收尾的 `bash`：连同轨迹步骤一起挂起，退出或超时后统一回执。
 struct PendingTool {
-    exec: chat_tools::PendingExec,
+    exec: chat_tools::Execution,
     run: Option<trace::Run>,
     step: Option<String>,
     job: Option<String>,
@@ -202,7 +201,7 @@ impl WorkerReader {
 
 struct Worker {
     child: Child,
-    _permit: memory::Permit,
+    permit: memory::Permit,
 }
 
 impl std::ops::Deref for Worker {
@@ -231,6 +230,7 @@ struct Host<'fixture> {
     deadline: Option<i64>,
     memory: memory::Budget,
     memory_blocked: bool,
+    next_memory_sample: Instant,
     children: BTreeMap<i64, Worker>,
     detached: BTreeMap<i64, Worker>,
     side_effects: BTreeSet<i64>,
@@ -405,7 +405,7 @@ impl Host<'_> {
         }
         let pid = child.id();
         // 先登记子进程再写轨迹：轨迹失败时 `drop` 仍能杀掉已启动的 worker。
-        self.children.insert(id, Worker { child, _permit: permit });
+        self.children.insert(id, Worker { child, permit });
         let run = trace::begin(&self.db, id, &agent, now())?;
         // worker 已启动、尚未读回执：先把生命周期落到 state，避免整段运行期间前端显示 idle。
         self.set_agent_state(&agent, "running")?;
@@ -431,8 +431,8 @@ impl Host<'_> {
             Some(run) => Some(trace::tool_started(&self.db, run, name, now())?),
             None => None,
         };
-        let outcome = if name == "bash" && job.is_none() && self.pending.iter()
-                .any(|((dispatch, _), tool)| *dispatch == id && tool.job.is_none()) {
+        let outcome = if name == "bash" && (self.pending.contains_key(&(id, call_id.to_owned())) ||
+            job.is_none() && self.pending.iter().any(|((dispatch, _), tool)| *dispatch == id && tool.job.is_none())) {
             Err("runtime_busy".into())
         } else {
             chat_tools::run(self, id, name, call_id, &frame["args"], observed, true, job)
@@ -446,8 +446,7 @@ impl Host<'_> {
             Err(error) => (json!({"event":"tool_result","call_id":call_id,"ok":false,
                 "error":tool_error_code(&error)}), Some(trace::tool_failure_code(&error))),
             Ok(chat_tools::Outcome::Pending(exec)) => {
-                // 已启动的命令挂了槽位，主循环每轮轮询；期间仍能服务其他 worker。
-                self.side_effects.insert(id);
+                if exec.waiting().is_none() { self.side_effects.insert(id); }
                 self.pending.insert((id, call_id.to_owned()), PendingTool {exec, run, step, job: job.map(str::to_owned)});
                 return Ok(());
             }
@@ -512,15 +511,52 @@ impl Host<'_> {
     }
 
     /// 主循环轮询已启动的命令，不让慢命令阻塞其他成员。
-    fn poll_pending(&mut self) -> Result<bool, String> {
-        let ready: Vec<_> = self.pending.iter_mut().filter_map(|(key, tool)| {
-            tool.exec.ready().then(|| key.clone())
+    fn poll_pending(&mut self) -> Result<(), String> {
+        use chat_tools::Execution::{Running, Waiting};
+        for worker in self.children.values_mut().chain(self.detached.values_mut()) {
+            worker.permit.expire();
+        }
+        if self.pending.is_empty() { return Ok(()); }
+        let sample = Instant::now() >= self.next_memory_sample;
+        let exceeded = if sample {
+            self.next_memory_sample = Instant::now() + memory::SAMPLE_INTERVAL;
+            self.memory.watch(self.pending.values().filter_map(|tool| match &tool.exec {
+                Running(exec) => Some(exec.pid()),
+                Waiting { .. } => None,
+            }))
+        } else { Default::default() };
+        let mut ready: Vec<_> = self.pending.iter_mut().filter_map(|(key, tool)| {
+            let Running(exec) = &mut tool.exec else { return None };
+            exec.ready(exceeded.contains(&exec.pid())).then(|| key.clone())
         }).collect();
-        for key in &ready {
-            let Some(tool) = self.pending.remove(key) else { continue };
+        if sample || !ready.is_empty() {
+            let mut waiting: Vec<_> = self.pending.iter().filter_map(|(key, tool)|
+                tool.exec.waiting().map(|since| (since, key.clone()))).collect();
+            waiting.sort_unstable();
+            ready.extend(waiting.into_iter().map(|(_, key)| key));
+        }
+        for key in ready {
+            let Some(mut tool) = self.pending.remove(&key) else { continue };
+            let result = match tool.exec {
+                Running(exec) => chat_tools::exec_finish(self, exec, tool.job.is_some()),
+                Waiting { ref actor, ref args, since } => {
+                    match chat_tools::resume(self, key.0, actor, args, tool.job.as_deref(), since) {
+                        Ok(Some(exec)) => {
+                            if self.children.contains_key(&key.0) { self.side_effects.insert(key.0); }
+                            tool.exec = Running(exec);
+                            self.pending.insert(key, tool);
+                            continue;
+                        }
+                        Ok(None) => {
+                            self.pending.insert(key, tool);
+                            break;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
             let (id, call_id) = key;
-            let PendingTool {exec, run, step, job} = tool;
-            let result = chat_tools::exec_finish(self, exec, job.is_some());
+            let PendingTool {run, step, job, ..} = tool;
             let (reply, failure) = match result {
                 Ok(value) => {
                     let failure = value["exit"].as_i64().filter(|exit| *exit != 0)
@@ -543,10 +579,10 @@ impl Host<'_> {
                 async_tools::complete(&self.db, &job, &reply)?;
                 self.deadline = Some(now());
             } else {
-                self.reply_tool(*id, reply);
+                self.reply_tool(id, reply);
             }
         }
-        Ok(!ready.is_empty())
+        Ok(())
     }
 
     fn recover(&mut self) -> Result<(), String> {
@@ -1056,6 +1092,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         approved_root: approval.is_some_and(|grant| grant.2), session, workspace_read, gate,
         dispatch_worker: &worker,
         node: node.as_deref(), recovery, db, memory: memory::Budget::new(&fixture)?, memory_blocked: false,
+        next_memory_sample: Instant::now(),
         owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(), detached: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
         receipts: BTreeMap::new(), pending: BTreeMap::new(), worker_tools };

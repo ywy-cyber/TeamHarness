@@ -83,6 +83,7 @@ async function evaluate(directory) {
   {cwd: workspace, stdio: ['pipe', 'pipe', 'inherit'], env: {PATH: env.PATH, HOME: directory, EVAL_MODEL_KEY: key,
     TEAMHARNESS_FROZEN_RUNTIME: root, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1', TEAMHARNESS_SESSION_LIMIT: limit,
     TEAMHARNESS_MEMORY_LIMIT: values.memory_limit ?? env.TEAMHARNESS_MEMORY_LIMIT ?? '3072',
+    TEAMHARNESS_PER_BASH_MB: env.TEAMHARNESS_PER_BASH_MB ?? env.PER_BASH_MB,
     ...(env.NODE_EXTRA_CA_CERTS && {NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS})}});
   const exit = once(child, 'close');
   const lines = createInterface({input: child.stdout});

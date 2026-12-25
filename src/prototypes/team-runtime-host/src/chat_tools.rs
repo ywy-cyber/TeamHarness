@@ -15,17 +15,19 @@ pub struct PendingExec {
     pub dispatch: i64,
     pub actor: String,
     child: Child,
-    _permit: crate::memory::Permit,
+    permit: crate::memory::Permit,
     pub deadline: Instant,
     #[cfg(unix)]
     output: [Vec<u8>; 2],
     #[cfg(unix)]
-    output_error: Option<&'static str>,
+    failure: Option<&'static str>,
     truncated: bool,
     sandboxed: bool,
 }
 
 impl PendingExec {
+    pub fn pid(&self) -> u32 { self.child.id() }
+
     fn terminate_group(&self) {
         #[cfg(unix)]
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
@@ -37,10 +39,16 @@ impl PendingExec {
         let _ = self.child.wait();
     }
 
-    pub fn ready(&mut self) -> bool {
+    pub fn ready(&mut self, exceeded: bool) -> bool {
+        self.permit.expire();
+        #[cfg(unix)]
+        if exceeded && matches!(self.child.try_wait(), Ok(None)) {
+            self.failure = Some("bash_memory_limit");
+            return true;
+        }
         #[cfg(unix)]
         if let Err(error) = self.drain() {
-            self.output_error = Some(error);
+            self.failure = Some(error);
             return true;
         }
         self.child.try_wait().map(|status| status.is_some()).unwrap_or(true)
@@ -78,9 +86,27 @@ impl PendingExec {
     }
 }
 
+pub enum Execution {
+    Waiting { actor: String, args: Value, since: Instant },
+    Running(PendingExec),
+}
+
+impl Execution {
+    pub fn terminate(&mut self) {
+        if let Self::Running(exec) = self { exec.terminate(); }
+    }
+
+    pub fn waiting(&self) -> Option<Instant> {
+        match self {
+            Self::Waiting { since, .. } => Some(*since),
+            Self::Running(_) => None,
+        }
+    }
+}
+
 pub enum Outcome {
     Done(Value),
-    Pending(PendingExec),
+    Pending(Execution),
 }
 
 /// `defer` 为真时 `bash` 只做授权与启动，由调用方轮询收尾，避免一条慢命令卡住整个宿主。
@@ -113,7 +139,14 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
             }
         };
         if name == "bash" && defer {
-            return exec_begin(host, dispatch, &actor, args).map(Outcome::Pending);
+            let queued = host.pending.values().any(|tool| tool.exec.waiting().is_some());
+            return match exec_begin(host, dispatch, &actor, args, None, queued) {
+                Ok(exec) => Ok(Outcome::Pending(Execution::Running(exec))),
+                Err(error) if error == "memory_limit" => Ok(Outcome::Pending(Execution::Waiting {
+                    actor, args: args.clone(), since: Instant::now(),
+                })),
+                Err(error) => Err(error),
+            };
         }
         return match name {
             "write" => write_tool(host, dispatch, &actor, args),
@@ -283,21 +316,56 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
 }
 
 fn exec_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<Value, String> {
-    let mut pending = exec_begin(host, dispatch, actor, args)?;
-    while !pending.ready() {
+    let mut pending = match exec_begin(host, dispatch, actor, args, None, false) {
+        Err(error) if error == "memory_limit" => return audited(host, actor, "bash", "", Err(error)),
+        result => result?,
+    };
+    let mut sample = Instant::now();
+    loop {
+        let exceeded = if Instant::now() >= sample {
+            sample = Instant::now() + crate::memory::SAMPLE_INTERVAL;
+            !host.memory.watch(std::iter::once(pending.pid())).is_empty()
+        } else { false };
+        if pending.ready(exceeded) { break; }
         std::thread::sleep(Duration::from_millis(10));
     }
     exec_finish(host, pending, false)
 }
 
-fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Result<PendingExec, String> {
+pub fn resume(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value, job: Option<&str>,
+    since: Instant) -> Result<Option<PendingExec>, String> {
+    if since.elapsed() >= Duration::from_secs(60) {
+        return audited(host, actor, "bash", "", Err("memory_limit".into())).map(|_| unreachable!());
+    }
+    match exec_begin(host, dispatch, actor, args, job, false) {
+        Err(error) if error == "memory_limit" => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value, job: Option<&str>,
+    queued: bool) -> Result<PendingExec, String> {
     let started = (|| {
         let (script, timeout) = bash_arguments(args)?;
-        authorize_tool(host, dispatch, actor, "bash")?;
+        if let Some(job) = job {
+            let key = format!("async-tool:{job}");
+            if host.db.integer(GENERATION, &[])?.unwrap_or(0) != host.generation ||
+                host.db.integer(c"SELECT 1 FROM records JOIN ledger_roster r ON r.agent=json_extract(value,'$.agent')
+                    WHERE key=? AND r.team_id=? AND r.active=1 AND r.agent=? AND json_extract(value,'$.origin')=?
+                    AND json_extract(value,'$.generation')=? AND json_extract(value,'$.delegated')=1
+                    AND json_extract(value,'$.name')='bash' AND json_type(value,'$.result') IS NULL",
+                    &[Text(&key), Text(host.team()), Text(actor), Integer(dispatch), Integer(host.generation)])? != Some(1) {
+                return Err("control_stop".to_owned());
+            }
+            require_tool_grant(host, actor, "bash")?;
+        } else {
+            authorize_tool(host, dispatch, actor, "bash")?;
+        }
         let mode = permission::effective(host)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let sandboxed = mode == policy::Mode::WorkspaceWrite;
-        let permit = host.memory.acquire()?;
+        if queued { return Err("memory_limit".into()); }
+        let permit = host.memory.bash()?;
         let mut child = crate::bash::command(mode, root, script)?.stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|_| if sandboxed { "sandbox_unavailable" } else { "exec_failed" }.to_owned())?;
@@ -316,9 +384,10 @@ fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
         Ok((child, timeout, sandboxed, permit))
     })();
     match started {
-        Ok((child, timeout, sandboxed, permit)) => Ok(PendingExec {dispatch, actor: actor.to_owned(), _permit: permit,
+        Ok((child, timeout, sandboxed, permit)) => Ok(PendingExec {dispatch, actor: actor.to_owned(), permit,
             child, deadline: Instant::now() + timeout, truncated: false, sandboxed,
-            #[cfg(unix)] output: Default::default(), #[cfg(unix)] output_error: None}),
+            #[cfg(unix)] output: Default::default(), #[cfg(unix)] failure: None}),
+        Err(error) if error == "memory_limit" => Err(error),
         Err(error) => audited(host, actor, "bash", "", Err(error)).map(|_| unreachable!()),
     }
 }
@@ -341,8 +410,12 @@ fn bash_arguments(args: &Value) -> Result<(&str, Duration), String> {
 pub fn exec_finish(host: &Host<'_>, mut pending: PendingExec, background: bool) -> Result<Value, String> {
     let actor = pending.actor.clone();
     #[cfg(unix)]
-    if let Some(code) = pending.output_error {
+    if let Some(code) = pending.failure {
         pending.terminate();
+        if code == "bash_memory_limit" {
+            audit_write(host, &actor, "bash", "", 0, "allowed", code)?;
+            return Err(code.into());
+        }
         return audited(host, &actor, "bash", "", Err(code.into()));
     }
     let finished = pending.child.try_wait().map_err(|_| "exec_failed".to_owned());

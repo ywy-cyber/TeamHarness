@@ -164,6 +164,8 @@ pub fn tool_failure_code(error: &str) -> &'static str {
         "unknown" => "unknown_outcome",
         "arguments" => "invalid_tool_arguments",
         "tool_timeout" => "tool_timeout",
+        "memory_limit" => "memory_limit",
+        "bash_memory_limit" => "bash_memory_limit",
         "exec_failed" => "exec_failed",
         "edit_mismatch" => "edit_mismatch",
         _ => "tool_error",

@@ -195,7 +195,8 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             Some("compact_agent") => crate::context_ops::compact(host, &parsed),
             Some("context_usage") => crate::context_ops::usage(host, &parsed).map(|usage| {
                 if parsed["include_memory"] == true {
-                    json!({"usage":usage, "memory_blocked":host.memory_blocked})
+                    json!({"usage":usage, "memory_blocked":host.memory_blocked ||
+                        host.pending.values().any(|tool| tool.exec.waiting().is_some())})
                 } else { usage }
             }),
             Some("conversation_config") => session_config::view(host),
