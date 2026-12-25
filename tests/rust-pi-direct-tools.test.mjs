@@ -553,6 +553,10 @@ test('transcript history pages recover every evicted frame without mixing agents
     const {file, inspect} = fixture();
     const expected = [];
     inspect(store => {
+      for (const [actor, created_at] of [['A', 1], ['A', 2], ['B', 3]]) {
+        const id = `legacy-${created_at}`;
+        store.put(`session:${id}`, {id, actor, created_at});
+      }
       for (const [dispatch, total] of [[9, 135], [10, 4], [11, 6]]) {
         for (let sequence = 1; sequence <= total; sequence++) {
           const text = `${dispatch}.${sequence}`;
@@ -575,6 +579,7 @@ test('transcript history pages recover every evicted frame without mixing agents
       return response.json();
     };
     const window = await load();
+    assert.equal(window.session, 'legacy-2');
     assert.equal(window.older_cursor, '11.3');
     inspect(store => store.put('agent-transcript:A:11:7', {dispatch: 11, sequence: 7,
       entries: [{kind: 'text', text: 'new live frame'}]}));
@@ -660,6 +665,28 @@ frames.push({event:'pi_local_tool', id, generation, name:'trace', failure:null})
       assert.deepEqual(events.map(event => event.kind), ['run_started', 'tool_started', 'tool_finished', 'run_finished']);
     });
   });
+
+test('session limit clamps saved concurrency without rewriting it and rejects larger updates', async context => {
+  const {file, inspect} = fixture();
+  inspect(store => store.put('conversation-concurrency', 8));
+  const [front, host, dispatch] = binaries;
+  const candidate = start(context, front, ['serve-runtime', file, host, dispatch, '--pi-node', process.execPath],
+    {...process.env, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1', TEAMHARNESS_SESSION_LIMIT: '2'});
+  const {address} = await candidate.wait(frame => frame.address);
+  const api = `http://${address}/api/v2`;
+  const state = await (await fetch(`${api}/state`)).json();
+  assert.equal(state.concurrency, 2);
+  assert.deepEqual(state.permission.concurrency_range, [1, 2]);
+  const update = concurrency => fetch(`${api}/permission`, {method: 'PATCH',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({concurrency})});
+  const denied = await update(3);
+  assert.equal(denied.ok, false);
+  assert.match(await denied.text(), /1–2/);
+  inspect(store => assert.equal(store.get('conversation-concurrency'), 8));
+  const accepted = await update(1);
+  assert.equal(accepted.status, 200);
+  assert.equal((await accepted.json()).concurrency, 1);
+});
 
 test('mention interrupts A, preloads running B and leaves idle C asleep', {timeout: 15000}, async context => {
   const {file, inspect} = fixture();

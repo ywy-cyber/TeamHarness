@@ -12,7 +12,7 @@ docker load -i teamharness.tar.gz
 ```sh
 docker build -t teamharness-log-review:local .
 docker run --rm --network none teamharness-log-review:local --check
-docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+docker run --rm --cpus=2 --memory=4g --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=512m \
   --mount type=bind,src="$PWD/events.jsonl",dst=/input/events.jsonl,readonly \
   -e CYBER_ARENA_AI_PROVIDER_API_BASE_URL -e CYBER_ARENA_AI_PROVIDER_API_BASE_KEY \
   -e MODEL_NAME=deepseek-flash -e MODEL_PROTOCOL=openai.responses \
@@ -21,6 +21,8 @@ docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
 
 预先在宿主环境设置 HTTPS 模型网关基址和密钥。可将协议切换为 `openai.chat`。只提交获准发送到模型网关的脱敏日志，每行一个 JSON 对象，文件上限 240 KiB；容器以非 root 身份读取。`file`、`jq` 与 SHA-256 预处理文件，成员只能读取副本和清单、使用团队工具。只读指工作区权限，模型请求仍需联网。
 
-每次启动使用独立临时库。10 人共同参与一个非阻塞 Goal，遵守现行 8 个并发槽限制，最多 4 轮，轮询上限 30 分钟。标准输出为 JSON，含目标状态、样本摘要及最近 200 条消息中的公开报告。完成退出 0，受阻、超时或执行失败退出非零。`--check` 仅验证预处理、服务启动和团队配置，不调用模型。
+每次启动使用独立临时库。10 人共同参与一个非阻塞 Goal，默认同时派发 2 人，其余排队；用 `-e TEAMHARNESS_SESSION_LIMIT=1` 可改为串行，允许 1–8。最多 4 轮，轮询上限 30 分钟，降低并发可能增加耗时。示例中的 `/tmp` 临时库按实际用量占用容器内存，达到 512 MiB 后写入会失败。
+
+标准输出为 JSON，含目标状态、样本摘要及最近 200 条消息中的公开报告。完成退出 0，受阻、超时或执行失败退出非零。`--check` 仅验证预处理、服务启动和团队配置，不调用模型。
 
 本镜像不接入比赛题目领取、目标交互或判分提交，不能替代 Cyber Arena 的在线参赛 Agent。

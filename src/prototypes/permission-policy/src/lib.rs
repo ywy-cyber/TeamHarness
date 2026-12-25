@@ -8,6 +8,16 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub const STORAGE_KEY: &str = "conversation-permission";
+
+pub fn session_limit() -> i64 {
+    std::env::var("TEAMHARNESS_SESSION_LIMIT").ok()
+        .and_then(|raw| raw.parse().ok()).filter(|limit| (1..=8).contains(limit)).unwrap_or(8)
+}
+
+pub fn session_concurrency(saved: Option<i64>) -> i64 {
+    saved.filter(|value| (1..=8).contains(value)).unwrap_or(3).min(session_limit())
+}
+
 /// Harness 必需的团队工具：始终装载，不受会话权限或 Agent 可选工具配置影响。
 pub const REQUIRED_TOOLS: [&str; 6] = [
     "update_workspace_prompt",

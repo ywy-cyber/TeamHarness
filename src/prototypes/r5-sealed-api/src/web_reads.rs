@@ -79,10 +79,9 @@ pub fn permission(db: &Database, _config: &Path, gate: policy::Gate) -> Reply {
     payload["valid"] = json!(valid);
     payload["stored_mode"] = json!(stored_text);
     payload["mode_clamped"] = json!(stored_mode.is_some_and(|saved| gate.effective(saved) != saved));
-    let concurrency = record(db, "conversation-concurrency")?.and_then(|value| value.as_i64())
-        .filter(|value| (1..=8).contains(value)).unwrap_or(3);
-    payload["concurrency"] = json!(concurrency);
-    payload["concurrency_range"] = json!([1, 8]);
+    let concurrency = record(db, "conversation-concurrency")?.and_then(|value| value.as_i64());
+    payload["concurrency"] = json!(policy::session_concurrency(concurrency));
+    payload["concurrency_range"] = json!([1, policy::session_limit()]);
     // Node 现役的会话权限响应不再带工具清单；工具始终装载，权限在调用时拒绝。
     if let Some(object) = payload.as_object_mut() {
         object.remove("granted_tools");
@@ -165,17 +164,19 @@ fn transcript_runs(db: &Database, agent: &str, before: Option<(i64, i64)>) -> Re
     let boundary = before.map(|(dispatch, sequence)| format!("AND (dispatch, sequence) < ({dispatch}, {sequence})"))
         .unwrap_or_default();
     let live = read_json(db, &format!("WITH history AS (
-        SELECT value, json_extract(value,'$.dispatch') AS dispatch, json_extract(value,'$.sequence') AS sequence
+        SELECT key, length(CAST(value AS BLOB)) AS size,
+            json_extract(value,'$.dispatch') AS dispatch, json_extract(value,'$.sequence') AS sequence
         FROM records WHERE key >= {prefix} AND key < ({prefix} || char(127))), newest AS (
         SELECT * FROM history WHERE dispatch > 0 AND sequence > 0 {boundary}
         ORDER BY dispatch DESC, sequence DESC LIMIT 129), budget AS (
         SELECT *, count(*) OVER () AS available,
             row_number() OVER (ORDER BY dispatch DESC, sequence DESC) AS position,
-            coalesce(sum(length(CAST(value AS BLOB))) OVER
+            coalesce(sum(size) OVER
                 (ORDER BY dispatch DESC, sequence DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS bytes
         FROM newest) SELECT json_object('dispatch', dispatch, 'sequence', sequence,
             'entries', json_extract(value,'$.entries'), 'older', position < available)
-        FROM budget WHERE position <= 128 AND bytes < 524288 ORDER BY dispatch, sequence"))?;
+        FROM budget JOIN records USING(key)
+        WHERE position <= 128 AND bytes < 524288 ORDER BY dispatch, sequence"))?;
     let older = live.first().filter(|entry| entry["older"] == 1)
         .map(|entry| format!("{}.{}", entry["dispatch"], entry["sequence"]));
     let mut runs = Vec::new();
@@ -239,9 +240,10 @@ pub fn agent_transcript(db: &Database, agent: &str) -> Reply {
     let broadcast = record(db, &format!("team-broadcast-seen:{agent}"))?.and_then(|value| value.as_i64()).unwrap_or(0);
     let (runs, older) = transcript_runs(db, agent, None)?;
     let conversation = transcript_messages(db, agent, &runs)?;
-    let mut sessions = read_json(db, "SELECT value FROM records WHERE substr(key,1,8)='session:'")?;
-    sessions.sort_by_key(|session| std::cmp::Reverse(session["created_at"].as_i64().unwrap_or(0)));
-    let session = sessions.into_iter().find(|session| session["actor"].as_str() == Some(agent));
+    let session = read_json(db, &format!("SELECT value FROM records WHERE key=(
+        SELECT key FROM records WHERE key GLOB 'session:*' AND json_extract(value,'$.actor')={}
+        ORDER BY CASE WHEN json_type(value,'$.created_at')='integer' THEN json_extract(value,'$.created_at')
+            ELSE 0 END DESC, rowid LIMIT 1)", text_literal(agent)))?.pop();
     let session_id = session.as_ref().and_then(|session| session["id"].as_str()).map(str::to_owned);
     let mut last_run = Vec::new();
     if let Some(messages) = session.as_ref().and_then(|session| session["messages"].as_array()) {
@@ -272,7 +274,7 @@ pub fn agent_transcript_monitor(db: &Database, agent: &str) -> Reply {
         .pop().ok_or_else(|| storage("missing transcript monitor count".to_owned()))?;
     let prefix = text_literal(&format!("agent-transcript:{agent}:"));
     let mut rows = read_json(db, &format!("WITH newest AS (
-        SELECT value,json_extract(value,'$.dispatch') AS dispatch,json_extract(value,'$.sequence') AS sequence
+        SELECT key,json_extract(value,'$.dispatch') AS dispatch,json_extract(value,'$.sequence') AS sequence
         FROM records WHERE key >= {prefix} AND key < ({prefix} || char(127))
         ORDER BY dispatch DESC, sequence DESC LIMIT 24
     ), items AS (
@@ -285,7 +287,7 @@ pub fn agent_transcript_monitor(db: &Database, agent: &str) -> Reply {
                 THEN coalesce(entry.value->>'$.code', CASE WHEN length(entry.value->>'$.text')<=24
                     THEN entry.value->>'$.text' END)
             END AS code
-        FROM newest,json_each(newest.value,'$.entries') AS entry
+        FROM newest JOIN records USING(key),json_each(records.value,'$.entries') AS entry
         WHERE dispatch=(SELECT max(dispatch) FROM newest) AND entry.type='object'
             AND entry.value->>'$.kind' IN ('thinking','text','tool','tool_result')
         ORDER BY sequence DESC,position DESC LIMIT 24

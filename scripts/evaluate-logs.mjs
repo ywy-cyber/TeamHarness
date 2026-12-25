@@ -46,6 +46,9 @@ function prepare(workspace) {
 }
 
 async function evaluate(directory) {
+  const limit = env.TEAMHARNESS_SESSION_LIMIT ?? '2';
+  if (!/^[1-8]$/.test(limit)) throw Error('TEAMHARNESS_SESSION_LIMIT 必须是 1–8 的整数');
+  const concurrency = Number(limit);
   const api = protocols.get(env.MODEL_PROTOCOL || 'openai.responses');
   const base = new URL(env.CYBER_ARENA_AI_PROVIDER_API_BASE_URL || (check ? 'https://example.invalid/v1' : ''));
   const key = check ? 'unused' : env.CYBER_ARENA_AI_PROVIDER_API_BASE_KEY;
@@ -74,7 +77,7 @@ async function evaluate(directory) {
   const child = spawn(binary('r5-sealed-api'), ['serve-operations', '--approve-write-root', database, settings, web,
     String(port), binary('team-runtime-host'), binary('sqlite-manual-dispatch'), '--pi-node', realpathSync(process.execPath)],
   {cwd: workspace, stdio: ['pipe', 'pipe', 'inherit'], env: {PATH: env.PATH, HOME: directory, EVAL_MODEL_KEY: key,
-    TEAMHARNESS_FROZEN_RUNTIME: root, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1',
+    TEAMHARNESS_FROZEN_RUNTIME: root, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1', TEAMHARNESS_SESSION_LIMIT: limit,
     ...(env.NODE_EXTRA_CA_CERTS && {NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS})}});
   const exit = once(child, 'close');
   const lines = createInterface({input: child.stdout});
@@ -94,9 +97,9 @@ async function evaluate(directory) {
     }
     const session = await request('conversations', {title: 'Offline log review', agents, workspace, permission_mode: 'read-only'});
     const prefix = `conversations/${session.id}`;
-    await request(`${prefix}/permission`, {concurrency: 8}, 'PATCH');
+    await request(`${prefix}/permission`, {concurrency}, 'PATCH');
     const initial = await request(`${prefix}/state`);
-    if (initial.concurrency !== 8 || initial.participants.length !== agents.length ||
+    if (initial.concurrency !== concurrency || initial.participants.length !== agents.length ||
         !agents.every(agent => initial.participants.includes(agent))) throw Error('团队配置校验失败');
     if (check) return {status: 'ready', agents, concurrency: initial.concurrency, model, api};
     await request(`${prefix}/chat`, {text: `/goal ${agents.map(agent => `@${agent}`).join(' ')} ` +

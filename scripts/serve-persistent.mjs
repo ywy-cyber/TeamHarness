@@ -4,6 +4,9 @@ import {DatabaseSync} from 'node:sqlite';
 import {loadAcceptanceRelease} from './cutover-runtime.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
+if (process.env.TEAMHARNESS_SESSION_LIMIT !== undefined && !/^[1-8]$/.test(process.env.TEAMHARNESS_SESSION_LIMIT)) {
+  throw new Error('TEAMHARNESS_SESSION_LIMIT 必须是 1–8 的整数');
+}
 const bundle = fs.realpathSync(process.argv[2]);
 const {bin, runtime} = loadAcceptanceRelease(path.join(bundle, 'package'));
 const database = path.join(root, 'var/data/harness.sqlite');

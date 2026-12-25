@@ -55,6 +55,8 @@ node scripts/serve-persistent.mjs "$release"
 
 正式入口固定为 `127.0.0.1:8765`。更新前先构建验证，再确认所有会话和后台作业空闲、停止旧服务，最后执行启动命令。重启已有版本时把 `release` 设为实际目录，不要重新初始化数据库。发布包须与本机平台、架构和 Node 版本匹配。
 
+**2 核、4 GiB 内存、10 GiB 磁盘**：在同平台构建机打包，目标机只部署已验证的发布包、静态页面、启动脚本及所需配置和数据，不复制整个 `var/releases`、构建缓存或测试目录。用 `TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release"` 启动。每个会话的自动派发并发取配置与此上限的较小值，不改写已存配置；不设置时仍默认 3、可调 1–8。多会话、手动运行、后台工具和 Bash 子进程不共享这一额度，建议一次只运行一个活跃会话。定期用 `du -sh var/*` 检查发布包、会话库、日志和工作区占用，留出更新和 SQLite 写入空间。
+
 默认不开放完全访问。仅在信任成员和工作区时，才用 `TEAMHARNESS_ENABLE_FULL_ACCESS=1 node scripts/serve-persistent.mjs "$release"` **替代**普通启动。该开关允许选择此档，不会把所有会话升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。
 
 普通重启保留会话和文件。专用 `work` 调试重置与独立验收不是普通启动步骤，见[隔离规则](docs/acceptance-campaign.md)。

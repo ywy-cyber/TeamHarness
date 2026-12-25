@@ -19,23 +19,19 @@ pub fn mode(db: &Database) -> Result<Mode, String> {
     Mode::from_record((!raw.is_empty()).then_some(raw.as_str()))
 }
 
-pub const DEFAULT_CONCURRENCY: i64 = 3;
-
 pub fn concurrency(db: &Database) -> Result<i64, String> {
     let raw = db.text(c"SELECT coalesce((SELECT value FROM records WHERE key='conversation-concurrency'),'')", &[])?;
-    let value = serde_json::from_str::<Value>(&raw).ok().and_then(|value| value.as_i64())
-        .filter(|value| (1..=8).contains(value))
-        .unwrap_or(DEFAULT_CONCURRENCY);
-    Ok(value)
+    Ok(policy::session_concurrency(serde_json::from_str(&raw).ok()))
 }
 
 /// 并发上限修改：只接受 `{"concurrency": 1..8}`；不推进代次、不打断正在运行的成员。
 pub fn set_concurrency(db: &Database, expected: i64, patch: &Value) -> Result<i64, String> {
     let fields = patch.as_object().filter(|fields| fields.len() == 1)
         .ok_or("permission: 只接受 mode 或 concurrency")?;
+    let limit = policy::session_limit();
     let value = fields.get("concurrency").and_then(Value::as_i64)
-        .filter(|value| (1..=8).contains(value))
-        .ok_or("permission: 并发上限须为 1–8 的整数")?;
+        .filter(|value| (1..=limit).contains(value))
+        .ok_or_else(|| format!("permission: 并发上限须为 1–{limit} 的整数"))?;
     db.immediate(|| {
         if db.integer(GENERATION, &[])?.unwrap_or(0) != expected {
             return Err("control_stop".into());
@@ -211,7 +207,7 @@ pub fn conversation_state(host: &Host<'_>) -> Result<Value, String> {
     payload["stored_mode"] = json!(stored.as_str());
     payload["mode_clamped"] = json!(stored != active);
     payload["concurrency"] = json!(concurrency(&host.db)?);
-    payload["concurrency_range"] = json!([1, 8]);
+    payload["concurrency_range"] = json!([1, policy::session_limit()]);
     Ok(payload)
 }
 
@@ -236,6 +232,6 @@ pub fn state(host: &Host<'_>) -> Result<Value, String> {
     payload["mode_clamped"] = json!(stored != active);
     payload["agents"] = json!(agents);
     payload["concurrency"] = json!(concurrency(&host.db)?);
-    payload["concurrency_range"] = json!([1, 8]);
+    payload["concurrency_range"] = json!([1, policy::session_limit()]);
     Ok(payload)
 }

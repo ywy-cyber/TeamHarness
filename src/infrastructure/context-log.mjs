@@ -103,8 +103,9 @@ export class ContextLog {
         start = kept.seq;
       }
     }
-    return db.prepare(`SELECT payload FROM context_log_entry
-      WHERE history_key=? AND seq>=? ORDER BY seq`).all(key, start).map(row => JSON.parse(row.payload));
+    const rows = db.prepare(`SELECT payload FROM context_log_entry
+      WHERE history_key=? AND seq>=? ORDER BY seq`).iterate(key, start);
+    return Array.from(rows, row => JSON.parse(row.payload));
   }
 
   read({active = false} = {}) {
