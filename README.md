@@ -64,7 +64,8 @@ TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release" --memor
 - `TEAMHARNESS_SESSION_LIMIT` 只限制每个会话的自动派发并发，不改写已存配置；不设置时仍默认 3、可调 1–8。
 - `--memory_limit` 设置所有会话共享的内存预算（Linux、macOS）。整数单位 MiB，范围 1–65536；启动脚本也接受 `3GiB`。参数优先于 `TEAMHARNESS_MEMORY_LIMIT`，常驻服务两者均未设置时不启用。需重新构建发布包。
 - 启动前按服务进程树 RSS 计算余量，保留 128 MiB 缓冲。Linux 同时检查系统可用内存及可见的 cgroup v2 各级限额，扣除 `inactive_file` 缓存。跨会话启动时 Worker 和 Bash 分别暂留 192 和 64 MiB，各最多同时起步 4 个，约 500 ms 后按实际占用计量。预检和上下文助手运行期间沿用 Worker 预留。
-- 自动派发保留在队列中，约每秒重试；手动运行不足时返回 HTTP 503 `memory_limit`。Agent 的 Bash 在宿主内按到达顺序等待，最长 60 秒，超时只返回一次 `memory_limit`（未执行）。执行超时从启动时算起。`state` 的 `memory_limit_mib` 和 `memory_blocked` 显示预算及当前会话是否在等内存，停止操作可取消等待。
+- 服务 RSS 达到预算的 80%，或 Linux 可见的任一级受限 cgroup 工作集达到该级上限的 80%，跨会话暂停新工作，直到所有指标都低于 60%。启用预算后，每轮模型请求附带临时 UTC 时间、服务 RSS、占比和准入状态，不写入历史。cgroup 还可能包含其他服务，因此 RSS 占比不高时也可能暂停。
+- 自动派发保留在队列中，约每秒重试；手动运行不足时返回 HTTP 503 `memory_limit`。Agent 工作工具排队最长 60 秒，超时返回 `memory_limit`（未执行）；沟通、确认和停止不排队。Bash 执行超时从启动时算起。`state` 的 `memory_limit_mib` 和 `memory_blocked` 显示预算及当前会话是否在等内存，停止操作可取消等待。
 - Bash 运行中约每 500 ms 检查内存。余量低于 64 MiB 时，宿主尝试终止本会话中最大的 Bash 进程组（RSS 至少 64 MiB），跨宿主每个采样间隔至多一次。默认不平分预算；可用 `TEAMHARNESS_PER_BASH_MB=1792` 单独限制每条命令的 RSS（MiB）。被终止的调用返回 `bash_memory_limit`，可能已有副作用，不会自动重跑。
 - 采样可能漏掉瞬时峰值，不能代替容器或 cgroup 的硬限制。运行期间不要删除数据目录中的 `.teamharness-memory-*.lock`。
 

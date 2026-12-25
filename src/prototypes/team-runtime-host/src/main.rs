@@ -231,6 +231,7 @@ struct Host<'fixture> {
     memory: memory::Budget,
     memory_blocked: bool,
     next_memory_sample: Instant,
+    memory_waiters: std::collections::VecDeque<(i64, String, Instant)>,
     children: BTreeMap<i64, Worker>,
     detached: BTreeMap<i64, Worker>,
     side_effects: BTreeSet<i64>,
@@ -300,7 +301,8 @@ impl Host<'_> {
             }
         } else {
             match workspace_prompt::snapshot(self, &agent) {
-                Ok(workspace) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"workspace":workspace}),
+                Ok(workspace) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"workspace":workspace,
+                    "memory":self.memory.snapshot()}),
                 Err(error) => {
                     let (code, message) = error.split_once(':').unwrap_or(("instructions", error.as_str()));
                     emit(json!({"event":"session_config_error","id":id,"code":code,
@@ -378,7 +380,7 @@ impl Host<'_> {
                         tool_started = true;
                         if !enqueue(frame) { return None; }
                     } else if matches!(frame["event"].as_str(), Some("prompt_request" | "pi_usage" | "pi_history" | "pi_local_tool" |
-                        "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
+                        "memory_wait" | "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
                         if receipt.is_some() { return None; }
                         if matches!(frame["event"].as_str(), Some("async_tool_begin" | "pi_local_tool")) { tool_started = true; }
                         if !enqueue(frame) { return None; }
@@ -516,7 +518,7 @@ impl Host<'_> {
         for worker in self.children.values_mut().chain(self.detached.values_mut()) {
             worker.permit.expire();
         }
-        if self.pending.is_empty() { return Ok(()); }
+        if self.pending.is_empty() && self.children.is_empty() { return Ok(()); }
         let sample = Instant::now() >= self.next_memory_sample;
         let exceeded = if sample {
             self.next_memory_sample = Instant::now() + memory::SAMPLE_INTERVAL;
@@ -525,6 +527,17 @@ impl Host<'_> {
                 Waiting { .. } => None,
             }))
         } else { Default::default() };
+        if sample && !self.memory_waiters.is_empty() {
+            let blocked = self.memory.blocked();
+            while let Some((id, call_id, since)) = self.memory_waiters.front() {
+                let expired = since.elapsed() >= memory::QUEUE_TIMEOUT;
+                if blocked && !expired { break; }
+                let id = *id;
+                let reply = json!({"event":"tool_result","call_id":call_id,"ok":!expired});
+                self.memory_waiters.pop_front();
+                self.reply_tool(id, reply);
+            }
+        }
         let mut ready: Vec<_> = self.pending.iter_mut().filter_map(|(key, tool)| {
             let Running(exec) = &mut tool.exec else { return None };
             exec.ready(exceeded.contains(&exec.pid())).then(|| key.clone())
@@ -860,6 +873,7 @@ impl Host<'_> {
         for &(id, success) in &exited {
             self.flush_transcript(id)?;
             self.children.remove(&id);
+            self.memory_waiters.retain(|(owner, _, _)| *owner != id);
             async_tools::worker_exited(&self.db, id)?;
             let foreground: Vec<_> = self.pending.iter().filter(|((dispatch, _), tool)|
                 *dispatch == id && tool.job.is_none()).map(|(key, _)| key.clone()).collect();
@@ -984,6 +998,7 @@ impl Host<'_> {
     /// 派发被取消时先杀未收尾的命令：命令可能已产生副作用，取消不代表它是纯尝试。
     fn drop_pending(&mut self, ids: &[i64], generation: i64) -> Result<(), String> {
         let changed = generation != self.generation;
+        self.memory_waiters.retain(|(id, _, _)| !changed && !ids.contains(id));
         if changed {
             for (id, mut child) in std::mem::take(&mut self.detached) {
                 let _ = child.kill();
@@ -1093,6 +1108,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         dispatch_worker: &worker,
         node: node.as_deref(), recovery, db, memory: memory::Budget::new(&fixture)?, memory_blocked: false,
         next_memory_sample: Instant::now(),
+        memory_waiters: Default::default(),
         owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(), detached: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
         receipts: BTreeMap::new(), pending: BTreeMap::new(), worker_tools };
@@ -1216,7 +1232,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                 let failure = match frame.get("failure") {
                     Some(Value::Null) => None,
                     Some(Value::String(code)) if matches!(code.as_str(),
-                        "invalid_tool_arguments" | "unknown_outcome" | "tool_timeout" | "exec_failed" |
+                        "invalid_tool_arguments" | "unknown_outcome" | "tool_timeout" | "memory_limit" | "exec_failed" |
                         "edit_mismatch" | "tool_error") => Some(code.as_str()),
                     _ => continue,
                 };
@@ -1227,6 +1243,15 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                 })?;
             } else if frame["event"] == "prompt_request" {
                 host.worker_prompt(id, generation, &frame)?;
+            } else if frame["event"] == "memory_wait" {
+                if host.generation == generation && host.children.contains_key(&id)
+                    && let Some(call_id) = frame["call_id"].as_str().filter(|value| value.len() <= 128) {
+                    if !host.memory_waiters.is_empty() || host.memory.blocked() {
+                        host.memory_waiters.push_back((id, call_id.to_owned(), Instant::now()));
+                    } else {
+                        host.reply_tool(id, json!({"event":"tool_result","call_id":call_id,"ok":true}));
+                    }
+                }
             } else if frame["event"] == "async_tool_local" {
                 host.worker_async_local(id, generation, &frame)?;
             } else if frame["event"] == "async_tool_begin" {

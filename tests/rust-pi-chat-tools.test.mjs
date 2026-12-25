@@ -118,6 +118,11 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         assert.match(body.messages[1].content,/当前会话指挥官/);
         assert.doesNotMatch(raw,/former assignment|outdated assignment/);
       }
+      if (compact && process.platform !== 'win32') {
+        assert.match(body.messages[0].content, /内存调度.*80%.*60%.*memory_limit/);
+        assert.equal(body.messages.filter(message => message.content?.includes('[Harness 运行状态')).length, 1);
+        assert.match(body.messages.pop().content, /当前时间 .*Z；服务进程树 RSS \d+\/4096 MiB.*内存准入：开放/);
+      }
       const index = calls.push(body) - 1;
       if (changeCatalog === 'C' && index === 0) {
         const created = await fetch(`http://${address}/api/v2/conversations`, {method: 'POST',
@@ -214,6 +219,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
 
   const candidate = spawn(binary(crates[0]), ['serve-runtime', file, ...crates.slice(1).map(binary), '--pi-node',
     process.execPath], {cwd: root, env: {...process.env, NODE_EXTRA_CA_CERTS: cert,
+    ...(compact && process.platform !== 'win32' ? {TEAMHARNESS_MEMORY_LIMIT: '4096'} : {}),
     [providerConfigEnv]: config, G86_PROVIDER_KEY: 'g86-synthetic-key', TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1',
     TEAMHARNESS_ACCEPTANCE: acceptance ? '1' : '0'},
   stdio: ['pipe', 'pipe', 'pipe']});

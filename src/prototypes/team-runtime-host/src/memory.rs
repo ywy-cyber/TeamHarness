@@ -57,7 +57,10 @@ impl Budget {
 
     fn admit(&self, cost: u64) -> Result<Permit, String> {
         if self.limit == 0 { return Ok(Permit(None)); }
-        self.reserve(cost, || headroom(self.root, self.limit, &processes()?))
+        self.reserve(cost, || {
+            let sample = headroom(self.root, self.limit, &processes()?)?;
+            (!self.update_gate(sample)?).then_some(sample.free)
+        })
             .map(|file| Permit(Some((file, Instant::now() + SAMPLE_INTERVAL))))
             .ok_or_else(|| "memory_limit".into())
     }
@@ -81,6 +84,32 @@ impl Budget {
         (available()? >= reserved).then_some(permit)
     }
 
+    fn update_gate(&self, sample: Sample) -> Option<bool> {
+        let lock = crate::operations::lease(&self.directory.join(".teamharness-memory-gate.lock")).ok()?;
+        let paused = lock.metadata().ok()?.len() != 0;
+        let next = sample.high || (paused && !sample.low);
+        if next != paused { lock.set_len(u64::from(next)).ok()?; }
+        Some(next)
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.limit != 0 && processes().and_then(|rows| headroom(self.root, self.limit, &rows))
+            .and_then(|sample| self.update_gate(sample)).unwrap_or(true)
+    }
+
+    pub fn snapshot(&self) -> Option<String> {
+        if self.limit == 0 { return None; }
+        let rows = processes()?;
+        let rss = tree_bytes(self.root, rows.iter().map(|row| (row.pid, row.parent, row.kib)))?;
+        let state = match headroom(self.root, self.limit, &rows).and_then(|sample| self.update_gate(sample)) {
+            Some(false) => "开放",
+            Some(true) => "暂停",
+            None => "未知",
+        };
+        Some(format!("服务进程树 RSS {}/{} MiB（{:.1}%），内存准入：{state}",
+            rss / MIB, self.limit / MIB, 100.0 * rss as f64 / self.limit as f64))
+    }
+
     fn claim_pressure_action(&self) -> bool {
         use std::io::Write;
         let path = self.directory.join(".teamharness-memory-pressure.lock");
@@ -96,13 +125,16 @@ impl Budget {
     pub fn watch(&self, pids: impl Iterator<Item = u32>) -> HashSet<u32> {
         if self.limit == 0 && self.bash_limit == 0 { return HashSet::new(); }
         let mut pids = pids.peekable();
-        if pids.peek().is_none() { return HashSet::new(); }
+        if self.limit == 0 && pids.peek().is_none() { return HashSet::new(); }
         let Some(rows) = processes() else {
             eprintln!("memory watchdog: process sample unavailable");
             return HashSet::new();
         };
         let pressure = self.limit != 0 && headroom(self.root, self.limit, &rows)
-            .is_some_and(|free| free < 64 * MIB);
+            .is_some_and(|sample| {
+                self.update_gate(sample);
+                sample.free < 64 * MIB
+            });
         if !pressure && self.bash_limit == 0 { return HashSet::new(); }
         let mut exceeded = HashSet::new();
         let mut largest = None;
@@ -121,6 +153,7 @@ impl Budget {
 }
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+pub const QUEUE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct Process {
@@ -202,9 +235,23 @@ fn cgroup_free(max: u64, current: u64, stat: &str) -> u64 {
     max.saturating_sub(current.saturating_sub(inactive))
 }
 
-fn headroom(root: u32, limit: u64, rows: &[Process]) -> Option<u64> {
+#[derive(Clone, Copy)]
+struct Sample {
+    free: u64,
+    high: bool,
+    low: bool,
+}
+
+impl Sample {
+    fn new(limit: u64, free: u64) -> Self {
+        let remaining = u128::from(free) * 5;
+        Self { free, high: remaining <= u128::from(limit), low: remaining > 2 * u128::from(limit) }
+    }
+}
+
+fn headroom(root: u32, limit: u64, rows: &[Process]) -> Option<Sample> {
     let rss = tree_bytes(root, rows.iter().map(|row| (row.pid, row.parent, row.kib)))?;
-    let free = limit.saturating_sub(rss);
+    let free = Sample::new(limit, limit.saturating_sub(rss));
     #[cfg(not(target_os = "linux"))]
     return Some(free);
     #[cfg(target_os = "linux")]
@@ -212,12 +259,12 @@ fn headroom(root: u32, limit: u64, rows: &[Process]) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_free(mut free: u64) -> Option<u64> {
+fn linux_free(mut sample: Sample) -> Option<Sample> {
     use std::fs;
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let available = info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?
         .split_whitespace().next()?.parse::<u64>().ok()?;
-    free = free.min(available.checked_mul(1024)?);
+    sample.free = sample.free.min(available.checked_mul(1024)?);
     let base = Path::new("/sys/fs/cgroup");
     let relative = fs::read_to_string("/proc/self/cgroup").ok().and_then(|raw|
         raw.lines().find_map(|line| line.strip_prefix("0::/").map(PathBuf::from)))
@@ -229,9 +276,13 @@ fn linux_free(mut free: u64) -> Option<u64> {
         if max.trim() == "max" { continue; }
         let current = fs::read_to_string(group.join("memory.current")).ok()?;
         let stat = fs::read_to_string(group.join("memory.stat")).unwrap_or_default();
-        free = free.min(cgroup_free(max.trim().parse().ok()?, current.trim().parse().ok()?, &stat));
+        let max = max.trim().parse().ok()?;
+        let group = Sample::new(max, cgroup_free(max, current.trim().parse().ok()?, &stat));
+        sample.free = sample.free.min(group.free);
+        sample.high |= group.high;
+        sample.low &= group.low;
     }
-    Some(free)
+    Some(sample)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -272,6 +323,17 @@ mod tests {
         assert_eq!(cgroup_free(4096, 3900, "file 3200\ninactive_file 3000\nshmem 200\n"), 3196);
         assert_eq!(cgroup_free(4096, 3900, "file 3200\n"), 196);
         assert_eq!(cgroup_free(4096, 4200, ""), 0);
+    }
+
+    #[test]
+    fn pressure_is_shared_and_resumes_only_below_sixty_percent() {
+        let directory = std::env::temp_dir().join(format!("memory-gate-{}-{}", std::process::id(), crate::now()));
+        std::fs::create_dir(&directory).unwrap();
+        let host = || Budget { directory: directory.clone(), limit: 100, bash_limit: 0, root: 1 };
+        for (used, blocked) in [(79, false), (80, true), (70, true), (60, true), (59, false), (75, false)] {
+            assert_eq!(host().update_gate(Sample::new(100, 100 - used)), Some(blocked));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

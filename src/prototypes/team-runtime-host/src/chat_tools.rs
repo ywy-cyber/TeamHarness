@@ -334,7 +334,7 @@ fn exec_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
 
 pub fn resume(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value, job: Option<&str>,
     since: Instant) -> Result<Option<PendingExec>, String> {
-    if since.elapsed() >= Duration::from_secs(60) {
+    if since.elapsed() >= crate::memory::QUEUE_TIMEOUT {
         return audited(host, actor, "bash", "", Err("memory_limit".into())).map(|_| unreachable!());
     }
     match exec_begin(host, dispatch, actor, args, job, false) {

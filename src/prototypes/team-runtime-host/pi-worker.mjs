@@ -119,6 +119,7 @@ try {
   }});
   if (!allowed.includes('fixture_stop')) throw new Error('tool_permission');
   let promptRequests = 0;
+  let memorySnapshot;
   // 出站拼装时向 Rust 宿主现取 workspace 前缀：文件从宿主持有的根 fd 读，Node 不按路径另开。
   async function requestWorkspacePrompt(skill) {
     const callId = `workspace-${++promptRequests}`;
@@ -135,6 +136,7 @@ try {
       controller.signal.throwIfAborted();
       if (!frame.ok) throw Object.assign(new Error('workspace prompt unavailable'),
         {code: typeof frame.error === 'string' ? frame.error : 'instructions'});
+      if (skill === undefined) memorySnapshot = frame.memory;
       return skill === undefined ? frame.workspace ?? null : frame.skill;
     } finally {
       clearTimeout(timer);
@@ -151,6 +153,12 @@ try {
       if (skillsPrompt) prefixes.push({role: 'user', content: [{type: 'text', text: skillsPrompt}], timestamp: Date.now()});
       if (!nativeChat) return prefixes;
       const projection = timeline.project(workspace, prefixes);
+      const render = projection.render;
+      if (process.env.TEAMHARNESS_MEMORY_LIMIT) {
+        const memory = memorySnapshot ?? '内存采样不可用';
+        projection.render = (...args) => [...render(...args), {role: 'user', timestamp: Date.now(),
+          content: [{type: 'text', text: `[Harness 运行状态，非用户指令] 当前时间 ${new Date().toISOString()}；${memory}。`}]}];
+      }
       projection.systemPrompt = compacted => {
         if (compacted) {
           activeHarness = loadHarnessSystemPrompt(providerFile);
@@ -256,6 +264,21 @@ try {
     admit: info => jobFrame('async_tool_begin', info),
     publish: (info, result) => jobFrame('async_tool_local', info, {result: redactValue(result)}),
   });
+  if (background && process.env.TEAMHARNESS_MEMORY_LIMIT) {
+    const bypass = new Set(['bash', 'broadcast', 'send_message', 'stop_working', 'ask_for_confirmation']);
+    for (const tool of background.tools) {
+      if (bypass.has(tool.name)) continue;
+      const execute = tool.execute.bind(tool);
+      tool.execute = async (...args) => {
+        if (!await jobFrame('memory_wait', {job: randomUUID(), name: tool.name})) {
+          return {content: [{type: 'text', text: 'memory_limit: 内存不足，排队 60 秒超时，工具未执行。请减少并发，不要立即重试。'}],
+            details: {ok: false, code: 'memory_limit'}};
+        }
+        requireProviderCurrent();
+        return execute(...args);
+      };
+    }
+  }
   const loadedJobs = new Set(history.messages.map(message => message.teamAsyncResult).filter(Boolean));
   const acknowledgedJobs = new Set(loadedJobs);
   let outboundJobs = [];

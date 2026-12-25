@@ -30,7 +30,7 @@ const editTool = {
 };
 export function bashError(code) {
   if (code === 'bash_memory_limit') return '命令运行时内存超限，已终止该 Bash 进程组。可能已产生部分效果，请先核对结果，缩小批次或降低并行度后再试。';
-  if (code === 'memory_limit') return '内存不足，命令未启动。请减少并行任务或稍后重试，不要连续重试。';
+  if (code === 'memory_limit') return '内存不足，排队 60 秒超时，命令未启动。请减少并行任务或报告阻塞，不要立即重试。';
   if (code === 'sleep_disabled') return '禁止调用 sleep，整条命令未执行。请直接检查状态，或用 async:true 启动有实际工作的命令，等待完成回执。不要用其他方式空等或反复轮询。';
   if (code === 'credential_in_url') return '命令中的 HTTP(S) URL 含内嵌凭据，已拒绝执行。';
   if (code === 'tool_timeout') return '命令已超时。可能已产生部分效果；先核对结果，不要原样重跑。可以缩小范围或换用其他办法。';
