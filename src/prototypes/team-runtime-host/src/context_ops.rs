@@ -9,6 +9,7 @@ fn run(host: &Host<'_>, agent: &str, command: &str, instructions: Value) -> Resu
     let root = scope.identity["root"].as_str()
         .ok_or("provider_config: 缺少根目录身份")?;
     let instructions = serde_json::to_string(&instructions).map_err(|error| error.to_string())?;
+    let _permit = host.memory.acquire()?;
     let mut process = crate::node_worker(node, "context-worker.mjs")?;
     process.arg(host.fixture)
         .arg(root)

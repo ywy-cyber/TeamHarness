@@ -193,7 +193,11 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             Some("patch_reception") => crate::reception::patch(host, &parsed),
             Some("preview_context") => crate::context_ops::preview(host, &parsed),
             Some("compact_agent") => crate::context_ops::compact(host, &parsed),
-            Some("context_usage") => crate::context_ops::usage(host, &parsed),
+            Some("context_usage") => crate::context_ops::usage(host, &parsed).map(|usage| {
+                if parsed["include_memory"] == true {
+                    json!({"usage":usage, "memory_blocked":host.memory_blocked})
+                } else { usage }
+            }),
             Some("conversation_config") => session_config::view(host),
             Some("set_conversation_config") => session_config::set(host, &parsed["config"]),
             Some("patch_conversation_config") => session_config::patch(host, &parsed["patch"]),

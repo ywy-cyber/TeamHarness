@@ -141,6 +141,10 @@ impl Host {
     fn start(file: &WriterFile, binary: &Path, worker: &Path, node: Option<&Path>, session: &str,
         approval: Option<(&Approval, (u64, u64))>, gate: policy::Gate) -> Result<Self, Failure> {
         let mut command = Command::new(binary.canonicalize().map_err(storage)?);
+        if let Some(limit) = crate::MEMORY_LIMIT.get() {
+            command.env("TEAMHARNESS_API_PID", std::process::id().to_string())
+                .env("TEAMHARNESS_MEMORY_LIMIT", limit.to_string());
+        }
         command.arg(&file.path).arg(worker.canonicalize().map_err(storage)?);
         if let Some((grant, _)) = approval {
             command.arg("--approved-operations").arg(&grant.config)
@@ -226,7 +230,7 @@ impl Host {
                 let result = self.await_frame_timeout("control_result", id, Duration::ZERO)
                     .and_then(|reply| Self::validate_reply(operation, &previous, reply));
                 if let Err((code, detail)) = result {
-                    if code != "runtime_rejected" {
+                    if !matches!(code, "runtime_rejected" | "memory_limit") {
                         let message = format!("上次 {operation} #{} 尚未确认，本次请求未发送：{detail}", self.request);
                         self.pending.set(Some(previous));
                         return Err(("runtime_outcome_unknown", message));
@@ -283,6 +287,7 @@ impl Host {
 
     fn validate_reply(operation: &str, frame: &Value, reply: Value) -> Reply {
             match reply["ok"].as_bool() {
+                Some(false) if reply["error"] == "memory_limit" => Err(("memory_limit", "内存不足，未启动，请稍后重试".into())),
                 Some(false) => Err(("runtime_rejected", reply["error"].as_str().unwrap_or("host rejected request").into())),
                 Some(true) if match operation {
                     "manual_run" => reply["result"]["agent"] == frame["body"]["agent"] &&
@@ -1190,7 +1195,12 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                 web_reads::state_compaction(&mut state, &db, &root_db, config)?;
                 drop(root_db);
                 drop(db);
-                if owner != 0 && let Ok(usage) = host.control("context_usage", json!({})) {
+                if owner != 0 && let Ok(mut usage) = host.control("context_usage", json!({"include_memory":crate::MEMORY_LIMIT.get().is_some()})) {
+                    if let Some(limit) = crate::MEMORY_LIMIT.get() {
+                        state["memory_limit_mib"] = json!(limit);
+                        state["memory_blocked"] = usage["memory_blocked"].take();
+                        usage = usage["usage"].take();
+                    }
                     state["context_usage"] = usage;
                 }
                 Ok(state)

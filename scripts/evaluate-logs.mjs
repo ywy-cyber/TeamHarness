@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {parseArgs} from 'node:util';
 import {initializeDatabase} from '../src/interfaces/cli/init-db.mjs';
 
 const roles = {
@@ -18,7 +19,10 @@ const roles = {
 const agents = Object.keys(roles);
 const root = resolve(import.meta.dirname, '..');
 const binary = name => join(process.env.HARNESS_ACCEPTANCE_BIN_DIR || join(root, 'bin'), `teamharness-${name}`);
-const check = process.argv[2] === '--check';
+const {values, positionals} = parseArgs({allowPositionals: true, options: {
+  check: {type: 'boolean'}, memory_limit: {type: 'string'},
+}});
+const check = values.check;
 const env = process.env;
 const model = env.MODEL_NAME || 'deepseek-flash';
 const protocols = new Map([['openai.chat', 'openai-chat-completions'], ['openai.responses', 'openai-responses'],
@@ -28,7 +32,7 @@ function prepare(workspace) {
   const input = join(workspace, 'events.jsonl');
   if (check) writeFileSync(input, '{"event":"login","status":"ok"}\n');
   else {
-    const source = process.argv[2] || '/input/events.jsonl';
+    const source = positionals[0] || '/input/events.jsonl';
     const info = statSync(source);
     if (!info.isFile() || !info.size || info.size > 240 * 1024) throw Error('需要 1–240 KiB 的脱敏 JSONL 日志');
     writeFileSync(input, readFileSync(source));
@@ -78,6 +82,7 @@ async function evaluate(directory) {
     String(port), binary('team-runtime-host'), binary('sqlite-manual-dispatch'), '--pi-node', realpathSync(process.execPath)],
   {cwd: workspace, stdio: ['pipe', 'pipe', 'inherit'], env: {PATH: env.PATH, HOME: directory, EVAL_MODEL_KEY: key,
     TEAMHARNESS_FROZEN_RUNTIME: root, TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1', TEAMHARNESS_SESSION_LIMIT: limit,
+    TEAMHARNESS_MEMORY_LIMIT: values.memory_limit ?? env.TEAMHARNESS_MEMORY_LIMIT ?? '3072',
     ...(env.NODE_EXTRA_CA_CERTS && {NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS})}});
   const exit = once(child, 'close');
   const lines = createInterface({input: child.stdout});

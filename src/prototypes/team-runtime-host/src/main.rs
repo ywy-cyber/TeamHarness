@@ -14,6 +14,7 @@ mod full_access;
 mod operations;
 mod manual_fixture;
 mod manual_run;
+mod memory;
 mod members;
 mod commands;
 mod goals;
@@ -128,7 +129,7 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 26] = ["arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
+    const KNOWN: [&str; 27] = ["memory_limit", "arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
         "prompt_target_missing", "audit", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
@@ -199,6 +200,20 @@ impl WorkerReader {
     }
 }
 
+struct Worker {
+    child: Child,
+    _permit: memory::Permit,
+}
+
+impl std::ops::Deref for Worker {
+    type Target = Child;
+    fn deref(&self) -> &Child { &self.child }
+}
+
+impl std::ops::DerefMut for Worker {
+    fn deref_mut(&mut self) -> &mut Child { &mut self.child }
+}
+
 struct Host<'fixture> {
     fixture: &'fixture Path,
     approved_config: Option<&'fixture Path>,
@@ -214,8 +229,10 @@ struct Host<'fixture> {
     owner: i64,
     generation: i64,
     deadline: Option<i64>,
-    children: BTreeMap<i64, Child>,
-    detached: BTreeMap<i64, Child>,
+    memory: memory::Budget,
+    memory_blocked: bool,
+    children: BTreeMap<i64, Worker>,
+    detached: BTreeMap<i64, Worker>,
     side_effects: BTreeSet<i64>,
     runs: BTreeMap<i64, trace::Run>,
     receipts: BTreeMap<i64, WorkerReader>,
@@ -307,7 +324,7 @@ impl Host<'_> {
             &[Text(self.team()), Text(agent), Text(state), Integer(now())]))
     }
 
-    fn start_worker(&mut self, id: i64) -> Result<(), String> {
+    fn start_worker(&mut self, id: i64, permit: memory::Permit) -> Result<(), String> {
         let agent = self.db.text(c"SELECT coalesce((SELECT agent FROM team_dispatch WHERE id=?),'')", &[Integer(id)])?;
         let granted = serde_json::to_string(&permission::grants(self, &agent)?)
             .map_err(|error| error.to_string())?;
@@ -388,7 +405,7 @@ impl Host<'_> {
         }
         let pid = child.id();
         // 先登记子进程再写轨迹：轨迹失败时 `drop` 仍能杀掉已启动的 worker。
-        self.children.insert(id, child);
+        self.children.insert(id, Worker { child, _permit: permit });
         let run = trace::begin(&self.db, id, &agent, now())?;
         // worker 已启动、尚未读回执：先把生命周期落到 state，避免整段运行期间前端显示 idle。
         self.set_agent_state(&agent, "running")?;
@@ -536,14 +553,21 @@ impl Host<'_> {
         async_tools::tick(&self.db, self.team(), self.generation, now())?;
         let mut assistance = goals::tick(&self.db, self.team(), self.generation)?;
         let concurrency = permission::concurrency(&self.db)?;
+        let mut permits = Vec::new();
+        let mut blocked = false;
         let result = self.recovery.recover_with_limit(self.generation, now(), self.owner, alive,
-            |_| true, concurrency as usize)?;
+            |_| match self.memory.acquire() {
+                Ok(permit) => { permits.push(permit); true }
+                Err(_) => { blocked = true; false }
+            }, concurrency as usize)?;
         if !result.claimed.is_empty() {
             assistance = goals::tick(&self.db, self.team(), self.generation)?;
         }
-        self.deadline = result.next_deadline.into_iter().chain(assistance).min();
-        for id in result.claimed {
-            self.start_worker(id)?;
+        self.memory_blocked = blocked;
+        self.deadline = result.next_deadline.into_iter().chain(assistance)
+            .chain(blocked.then(|| now() + 1000)).min();
+        for (id, permit) in result.claimed.into_iter().zip(permits) {
+            self.start_worker(id, permit)?;
         }
         self.settle_agent_state()?;
         Ok(())
@@ -564,6 +588,7 @@ impl Host<'_> {
     }
 
     fn dispatch(&mut self, prompt: &str) -> Result<(), String> {
+        let permit = self.memory.acquire()?;
         let (id, generation) = manual_fixture::dispatch(self.fixture, self.dispatch_worker, now() as u64, prompt)?;
         self.db.immediate(|| {
             if generation != self.generation || self.db.integer(GENERATION, &[])?.unwrap_or(0) != generation {
@@ -574,7 +599,7 @@ impl Host<'_> {
             if self.db.integer(c"SELECT changes()", &[])? != Some(1) { return Err("control_stop".into()); }
             Ok(())
         })?;
-        self.start_worker(id)
+        self.start_worker(id, permit)
     }
 
     fn run_preflight(&self, agent: &str, value: &str, task: &Value) -> Result<Value, String> {
@@ -594,6 +619,7 @@ impl Host<'_> {
         if self.operations_pi.is_none() {
             return Ok(if self.node.is_some() { ("ready", members.to_vec()) } else { ("offline", vec![]) });
         }
+        let _permit = self.memory.acquire()?;
         let statuses = self.run_preflight("--statuses", &json!(members).to_string(), &Value::Null)?;
         let statuses = statuses.as_array().filter(|list| list.len() == members.len())
             .ok_or("approved command preflight unavailable")?;
@@ -612,6 +638,7 @@ impl Host<'_> {
     }
 
     fn kickoff(&mut self, body: &Value) -> Result<Value, String> {
+        let permit = self.memory.acquire()?;
         // 派发前对账：无效成员先移除；若调用方仍点名它，admit 会明确拒绝 unknown_member。
         members::reconcile(self)?;
         let catalog = members::Catalog::load(self)?;
@@ -635,7 +662,7 @@ impl Host<'_> {
             },
         )?;
         if let Some(id) = receipt["dispatch"].as_i64() {
-            if let Err(error) = self.start_worker(id) {
+            if let Err(error) = self.start_worker(id, permit) {
                 self.db.immediate(|| self.db.run(c"UPDATE team_dispatch SET status='needs_check'
                     WHERE id=? AND generation=? AND status='claimed' AND claimant_pid=?",
                     &[Integer(id), Integer(self.generation), Integer(self.owner)]))?;
@@ -904,6 +931,7 @@ impl Host<'_> {
                 WHERE team_id=? AND state IN ('waiting','running')", &[Integer(now()), Text(self.team())])
         })?;
         self.deadline = None;
+        self.memory_blocked = false;
         let cancelled: Vec<_> = self.children.keys().copied().collect();
         self.drop_pending(&cancelled, generation)?;
         self.generation = generation;
@@ -1027,7 +1055,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
     let mut host = Host { fixture: &fixture, approved_config: approval.map(|grant| grant.0), operations_pi,
         approved_root: approval.is_some_and(|grant| grant.2), session, workspace_read, gate,
         dispatch_worker: &worker,
-        node: node.as_deref(), recovery, db,
+        node: node.as_deref(), recovery, db, memory: memory::Budget::new(&fixture)?, memory_blocked: false,
         owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(), detached: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
         receipts: BTreeMap::new(), pending: BTreeMap::new(), worker_tools };

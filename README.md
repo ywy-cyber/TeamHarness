@@ -55,7 +55,17 @@ node scripts/serve-persistent.mjs "$release"
 
 正式入口固定为 `127.0.0.1:8765`。更新前先构建验证，再确认所有会话和后台作业空闲、停止旧服务，最后执行启动命令。重启已有版本时把 `release` 设为实际目录，不要重新初始化数据库。发布包须与本机平台、架构和 Node 版本匹配。
 
-**2 核、4 GiB 内存、10 GiB 磁盘**：在同平台构建机打包，目标机只部署已验证的发布包、静态页面、启动脚本及所需配置和数据，不复制整个 `var/releases`、构建缓存或测试目录。用 `TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release"` 启动。每个会话的自动派发并发取配置与此上限的较小值，不改写已存配置；不设置时仍默认 3、可调 1–8。多会话、手动运行、后台工具和 Bash 子进程不共享这一额度，建议一次只运行一个活跃会话。定期用 `du -sh var/*` 检查发布包、会话库、日志和工作区占用，留出更新和 SQLite 写入空间。
+**2 核、4 GiB 内存、10 GiB 磁盘**：在同平台构建机打包，目标机只部署已验证的发布包、静态页面、启动脚本及所需配置和数据，不复制整个 `var/releases`、构建缓存或测试目录。定期用 `du -sh var/*` 检查磁盘占用。用下面的命令替代普通启动：
+
+```sh
+TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release" --memory_limit 3072
+```
+
+- `TEAMHARNESS_SESSION_LIMIT` 只限制每个会话的自动派发并发，不改写已存配置；不设置时仍默认 3、可调 1–8。
+- `--memory_limit` 限制所有会话共享的启动预算（Linux、macOS）。整数单位 MiB，范围 1–65536；启动脚本也接受 `3GiB`。参数优先于 `TEAMHARNESS_MEMORY_LIMIT`，常驻服务两者均未设置时不启用。需重新构建发布包。
+- 每次启动前计算服务进程树 RSS，再为每个在运行和即将启动的 Worker、Bash、上下文助手或预检进程额外预留 512 MiB。Linux 还检查系统可用内存和可见的 cgroup v2 根限额。预算低于服务基础开销加 512 MiB 时连首个 Worker 也无法启动；Worker 调用 Bash 还需另一份预留。
+- 自动派发保留在队列中，约每秒重试；`state` 的 `memory_limit_mib` 和 `memory_blocked` 显示预算和当前会话是否在等内存。手动运行不足时返回 HTTP 503 `memory_limit`；Bash 不执行并返回“内存不足”。释放或取消后自动归还额度，管理和停止接口无需等待额度。
+- 这是启动控制，不会杀掉已运行的任务，也不能阻止单个命令继续申请内存。需要硬限制时另用容器或 cgroup，给宿主系统留出余量。运行期间不要删除数据目录中的 `.teamharness-memory-*.lock`。
 
 默认不开放完全访问。仅在信任成员和工作区时，才用 `TEAMHARNESS_ENABLE_FULL_ACCESS=1 node scripts/serve-persistent.mjs "$release"` **替代**普通启动。该开关允许选择此档，不会把所有会话升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。
 

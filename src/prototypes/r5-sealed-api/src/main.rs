@@ -202,9 +202,24 @@ fn gate() -> policy::Gate {
     policy::Gate::from_environment(env::args().skip(1))
 }
 
+static MEMORY_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     args.retain(|argument| argument.to_str() != Some(policy::FULL_ACCESS_FLAG));
+    if matches!(args.first().and_then(|arg| arg.to_str()), Some("serve-runtime" | "serve-operations")) {
+        let value = if let Some(index) = args.iter().position(|arg| arg == "--memory_limit") {
+            args.remove(index);
+            Some(if index < args.len() { args.remove(index) } else { Default::default() })
+        } else { env::var_os("TEAMHARNESS_MEMORY_LIMIT") };
+        if let Some(value) = value {
+            let Some(limit) = value.to_str().and_then(|raw| raw.parse::<u64>().ok()).filter(|limit| (1..=65536).contains(limit)) else {
+                eprintln!("memory_limit 必须为 1–65536 MiB");
+                return ExitCode::FAILURE;
+            };
+            MEMORY_LIMIT.set(limit).expect("startup memory limit");
+        }
+    }
     let result = match args.as_slice() {
         [command, directory, method, endpoint] if command == "api" => sealed_directory(directory)
             .and_then(|directory| api_cli(&directory, method.to_str().unwrap_or(""), endpoint.to_str().unwrap_or(""))),
@@ -246,7 +261,7 @@ fn main() -> ExitCode {
                 Err(error) => Err(error),
             }
         }
-        _ => Err(storage("usage: teamharness-r5-sealed-api api SEAL GET PATH | serve SEAL | serve-operations --approve-write-root ROOT CONFIG WEB_OUT PORT HOST WORKER [--pi-node NODE]")),
+        _ => Err(storage("usage: teamharness-r5-sealed-api api SEAL GET PATH | serve SEAL | serve-operations --approve-write-root ROOT CONFIG WEB_OUT PORT HOST WORKER [--pi-node NODE] [--memory_limit MiB]")),
     };
     match result {
         Ok(body) => { println!("{body}"); ExitCode::SUCCESS }

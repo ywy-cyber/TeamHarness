@@ -280,6 +280,7 @@ fn api_response(stream: &mut TcpStream, reply: super::Reply) -> io::Result<()> {
         Err((code, message)) if code == "retired" => {
             response(stream, 410, "application/json; charset=utf-8", API_HEADERS, retired_body(&message, None).as_bytes())
         }
+        Err(("memory_limit", message)) => error(stream, 503, "memory_limit", &message, API_HEADERS),
         Err((code, message)) => error(stream, if code == "not_found" {404} else {400}, code, &message, API_HEADERS),
     }
 }

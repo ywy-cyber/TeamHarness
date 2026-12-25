@@ -23,6 +23,8 @@ docker run --rm --cpus=2 --memory=4g --read-only --tmpfs /tmp:rw,nosuid,nodev,mo
 
 每次启动使用独立临时库。10 人共同参与一个非阻塞 Goal，默认同时派发 2 人，其余排队；用 `-e TEAMHARNESS_SESSION_LIMIT=1` 可改为串行，允许 1–8。最多 4 轮，轮询上限 30 分钟，降低并发可能增加耗时。示例中的 `/tmp` 临时库按实际用量占用容器内存，达到 512 MiB 后写入会失败。
 
+镜像默认使用 3072 MiB 的跨会话启动预算，可在镜像名后加 `--memory_limit 2048` 或设置 `TEAMHARNESS_MEMORY_LIMIT`（整数 MiB）。这是启动前的内存检查，不替代 Docker 的 `--memory` 硬限制。
+
 标准输出为 JSON，含目标状态、样本摘要及最近 200 条消息中的公开报告。完成退出 0，受阻、超时或执行失败退出非零。`--check` 仅验证预处理、服务启动和团队配置，不调用模型。
 
 本镜像不接入比赛题目领取、目标交互或判分提交，不能替代 Cyber Arena 的在线参赛 Agent。

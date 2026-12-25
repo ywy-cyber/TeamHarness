@@ -68,7 +68,7 @@ impl RecoveryStore {
     }
 
     pub fn recover_with_limit(&self, generation: i64, now: i64, owner: i64,
-        is_alive: impl Fn(i64) -> bool, is_ready: impl Fn(i64) -> bool, concurrency: usize)
+        is_alive: impl Fn(i64) -> bool, mut is_ready: impl FnMut(i64) -> bool, concurrency: usize)
         -> Result<Recovery, String> {
         if owner <= 0 || !is_alive(owner) {
             return Err("claim owner must be alive".into());
@@ -125,14 +125,13 @@ impl RecoveryStore {
                     OR (prior.status='pending' AND prior.id<candidate.id))
                 ) ORDER BY candidate.id LIMIT 1",
                 &[Integer(generation), Integer(after), Text(&self.team), Text(&self.team)])? else { break; };
-                if is_ready(id) {
-                    self.db.run(c"UPDATE team_dispatch SET status='claimed', claimant_pid=? WHERE id=?",
-                        &[Integer(owner), Integer(id)])?;
-                    if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
-                        return Err("session_busy".into());
-                    }
-                    claimed.push(id);
+                if !is_ready(id) { break; }
+                self.db.run(c"UPDATE team_dispatch SET status='claimed', claimant_pid=? WHERE id=?",
+                    &[Integer(owner), Integer(id)])?;
+                if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
+                    return Err("session_busy".into());
                 }
+                claimed.push(id);
                 after = id;
             }
             Ok(Recovery { claimed, next_deadline })

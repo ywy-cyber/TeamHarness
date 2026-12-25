@@ -1,13 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {parseArgs} from 'node:util';
 import {loadAcceptanceRelease} from './cutover-runtime.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 if (process.env.TEAMHARNESS_SESSION_LIMIT !== undefined && !/^[1-8]$/.test(process.env.TEAMHARNESS_SESSION_LIMIT)) {
   throw new Error('TEAMHARNESS_SESSION_LIMIT 必须是 1–8 的整数');
 }
-const bundle = fs.realpathSync(process.argv[2]);
+const {values, positionals} = parseArgs({allowPositionals: true, options: {
+  memory_limit: {type: 'string'}, 'reset-work-history': {type: 'boolean'},
+}});
+if (positionals.length !== 1) throw new Error('用法：serve-persistent.mjs RELEASE [--memory_limit 3072]');
+const memory = values.memory_limit ?? process.env.TEAMHARNESS_MEMORY_LIMIT;
+const memoryArgs = [];
+if (memory !== undefined) {
+  const match = /^([1-9]\d*)(MiB|GiB)?$/i.exec(memory);
+  const mib = match && Number(match[1]) * (match[2]?.toLowerCase() === 'gib' ? 1024 : 1);
+  if (!mib || mib > 65536) throw new Error('memory_limit 必须为 1–65536 MiB，例如 3072 或 3GiB');
+  memoryArgs.push('--memory_limit', String(mib));
+}
+const bundle = fs.realpathSync(positionals[0]);
 const {bin, runtime} = loadAcceptanceRelease(path.join(bundle, 'package'));
 const database = path.join(root, 'var/data/harness.sqlite');
 const settings = path.join(root, 'configs/teamharness.json');
@@ -31,7 +44,7 @@ for (const file of [database, ...sessions]) {
     db.close();
   }
 }
-if (process.argv[3] === '--reset-work-history') {
+if (values['reset-work-history']) {
   const id = 'a6cd296f-da0c-44aa-a287-ee9de8156484';
   const file = path.join(directory, `${id}.sqlite`);
   if (!sessions.includes(file)) throw new Error('未找到指定的 work 分库');
@@ -69,5 +82,5 @@ process.chdir(path.join(root, 'var/workspaces/default'));
 delete process.env.TEAMHARNESS_ACCEPTANCE;
 const server = bin['r5-sealed-api'];
 process.execve(server, [server, 'serve-operations', '--approve-write-root', database, settings,
-  web, '8765', bin['team-runtime-host'], bin['sqlite-manual-dispatch'], '--pi-node', fs.realpathSync(process.execPath)],
+  web, '8765', bin['team-runtime-host'], bin['sqlite-manual-dispatch'], '--pi-node', fs.realpathSync(process.execPath), ...memoryArgs],
 {...process.env, TEAMHARNESS_FROZEN_RUNTIME: runtime, NODE_OPTIONS: '', NODE_PATH: ''});

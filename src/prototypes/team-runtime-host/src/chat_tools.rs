@@ -15,6 +15,7 @@ pub struct PendingExec {
     pub dispatch: i64,
     pub actor: String,
     child: Child,
+    _permit: crate::memory::Permit,
     pub deadline: Instant,
     #[cfg(unix)]
     output: [Vec<u8>; 2],
@@ -296,6 +297,7 @@ fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
         let mode = permission::effective(host)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let sandboxed = mode == policy::Mode::WorkspaceWrite;
+        let permit = host.memory.acquire()?;
         let mut child = crate::bash::command(mode, root, script)?.stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|_| if sandboxed { "sandbox_unavailable" } else { "exec_failed" }.to_owned())?;
@@ -311,10 +313,10 @@ fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
                 return Err("exec_failed".to_owned());
             }
         }
-        Ok((child, timeout, sandboxed))
+        Ok((child, timeout, sandboxed, permit))
     })();
     match started {
-        Ok((child, timeout, sandboxed)) => Ok(PendingExec {dispatch, actor: actor.to_owned(),
+        Ok((child, timeout, sandboxed, permit)) => Ok(PendingExec {dispatch, actor: actor.to_owned(), _permit: permit,
             child, deadline: Instant::now() + timeout, truncated: false, sandboxed,
             #[cfg(unix)] output: Default::default(), #[cfg(unix)] output_error: None}),
         Err(error) => audited(host, actor, "bash", "", Err(error)).map(|_| unreachable!()),
@@ -434,6 +436,7 @@ fn requested_target(tool: &str, args: &Value) -> String {
 /// 把宿主内部的字符串错误收敛到固定错误码集合（与 `main::tool_error_code` 同源语义）。
 fn static_code(error: &str) -> &'static str {
     match error {
+        "memory_limit" => "memory_limit",
         "arguments" => "arguments",
         "message" => "message",
         "targets" => "targets",

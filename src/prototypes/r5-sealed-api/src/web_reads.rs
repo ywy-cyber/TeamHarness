@@ -300,7 +300,7 @@ pub fn agent_transcript_monitor(db: &Database, agent: &str) -> Reply {
             name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)));
         let valid_code = matches!(row["code"].as_str(),
             Some("arguments" | "audit" | "control_stop" | "edit_mismatch" | "exec_denied" | "exec_failed" | "invalid_tool_arguments" |
-                "not_found" | "not_text" | "output_limit" | "path" | "prompt_target_missing" | "runtime_busy" |
+                "not_found" | "not_text" | "output_limit" | "path" | "prompt_target_missing" | "runtime_busy" | "memory_limit" |
                 "sandbox_unavailable" | "tool_failed" | "tool_permission" | "tool_timeout" | "unknown"));
         let entry = row.as_object_mut().expect("monitor entry object");
         if !valid_name { entry.remove("name"); }
