@@ -22,7 +22,7 @@
 
 广播串行提交。若有尚未读到的竞争广播，本次不发送。调用者获得挤占信道的广播和 `channel_conflict`，错误可唤醒调用者；先阅读新内容，再决定是否重发以及如何改写。Chat Completions 可把广播与错误放在同一工具回执中以保持调用配对。
 
-`send_message` 必填 `text`，`targets` 与 `reply_to` 二选一。目标是其他成员，回复引用自己收到的原消息 ID。点对点不会把正文装填给无关队友，但用户能在主对话展开，不能传递密钥。
+`send_message` 必填 `text`，`targets` 与 `reply_to` 二选一。`reply_to` 填自己收到的原消息 ID，仅回复原发送人；需通知多名成员时显式列出 `targets`。收件人收到正文，其他成员只收到标明双方的旁观通知。用户能在主对话展开全文，不能传递密钥。重要协作结论用 `broadcast(audience=user,type=update)` 主动汇报；用户没看到交流时，补报参与者、消息编号、结论、分歧和下一步。
 
 ```json
 {"targets":["Review"],"type":"request","subject":"请核对边界","text":"请独立验证空文件导出。","points":["结果文件可重新打开"]}

@@ -350,9 +350,13 @@ test(`${api} SSE delivers peer reply ${liveReply ? 'after the generated tool' : 
             assert(seen.includes('这是队友消息触发的轮次'));
           }
           assert.equal(seen.split(replyText).length - 1, 1);
+          assert.match(seen, /B -> A｜你是收件人，用户可展开全文\n这是对你发出的 M-\d+ 的回复/);
+          assert.doesNotMatch(seen, /direct_exchange #/);
           send(...stop);
         } else if (actor === 'B' && !toolResult) {
           assert(seen.includes(privateText) && seen.includes(privatePoint));
+          assert.match(seen, /A -> B｜你是收件人，用户可展开全文/);
+          assert.doesNotMatch(seen, /direct_exchange #/);
           assert(seen.includes('这是队友消息触发的轮次'));
           const id = seen.match(/\[点对点 (M-\d+)\] A -> B/)?.[1];
           assert(id);
@@ -458,6 +462,11 @@ test(`${api} SSE delivers peer reply ${liveReply ? 'after the generated tool' : 
       assert.deepEqual(ledger.inbox('B').map(message => message.body), [privateText]);
       assert.deepEqual(ledger.inbox('A').map(message => message.body), [replyText]);
       assert.deepEqual(ledger.inbox('C'), []);
+      const notices = ledger.preload('C').messages.filter(message => message.streamKind === 'direct_exchange');
+      assert.equal(notices.length, 2);
+      assert.match(notices[0].content[0].text, /旁观通知.*A → B/);
+      assert.match(notices[1].content[0].text, /旁观通知.*B → A/);
+      for (const secret of [privateText, privatePoint, replyText]) assert(!JSON.stringify(notices).includes(secret));
       const dispatches = store.database.prepare('SELECT agent,status,claimant_pid FROM team_dispatch ORDER BY id').all();
       assert.deepEqual(dispatches.map(row => [row.agent, row.status]),
         [['A', 'finished'], ['C', 'finished'], ['B', 'finished'], ['A', 'finished']]);

@@ -152,26 +152,27 @@ export class Ledger {
   }
 
   renderInbox(message) {
-    const lines = [`[点对点 ${message.id}] ${message.source} -> ${message.targets.join('、')}`];
-    if (message.reply_to) lines.push(`回复自 ${message.reply_to}`);
+    const lines = [`[点对点 ${message.id}] ${message.source} -> ${message.targets.join('、')}｜你是收件人，用户可展开全文`];
+    if (message.reply_to) lines.push(`这是对你发出的 ${message.reply_to} 的回复`);
     if (message.points.length) {
       lines.push('信息点:');
       for (const point of message.points) lines.push(`- ${point.id} ${point.text}`);
     }
-    lines.push(`自由信息: ${message.body}`);
+    lines.push(`正文: ${message.body}`);
     return lines.join('\n');
   }
 
   broadcastEntries(agent, cursor) {
-    const rows = this.db.prepare(`SELECT s.seq, s.at, s.kind, m.id, m.source, m.body FROM stream s
+    const rows = this.db.prepare(`SELECT s.seq, s.at, s.kind, m.id, m.source, m.body, m.external_id FROM stream s
       JOIN ledger_message m ON m.id = s.ref_id
       WHERE s.seq > ? AND s.kind IN ('team_broadcast', 'speech') AND m.team_id = ? AND m.source != ?
       AND EXISTS (SELECT 1 FROM json_each(m.targets) WHERE value = ?)
       ORDER BY s.seq`).all(cursor, this.teamId, agent, agent);
     return rows.map(row => {
       const isSpeech = row.kind === 'speech';
-      const label = isSpeech ? `Agent ${row.source} 向用户回复` : `team_broadcast #${row.seq} ${row.source}`;
-      const text = isSpeech ? `[speech #${row.seq}] ${label}\n${row.body}` : `[${label}] ${row.body}`;
+      const action = row.external_id?.startsWith('stop:') ? '结束本轮工作，公开停工理由' : '向用户回复';
+      const label = isSpeech ? `Agent ${row.source} ${action}｜延迟同步给你` : `${row.source} 向全队广播｜用户可见`;
+      const text = `[${row.kind} #${row.seq}｜${row.id}] ${label}\n${row.body}`;
       return {seq: row.seq, source: row.source, message: {role: 'user', timestamp: row.at,
         delivery: isSpeech ? 'deferred' : 'preload',
         teamBroadcastSeq: row.seq, teamMessageId: row.id, streamKind: row.kind, streamSource: row.source,
@@ -203,7 +204,10 @@ export class Ledger {
       WHERE team_id=? AND seq>? AND (source IS NULL OR source!=?)
       AND kind IN (${sharedKinds.map(() => '?').join(',')})
       AND NOT (kind='system' AND ref_id IS 'compact')
-      ORDER BY seq ASC LIMIT ?`).all(this.teamId, Number(chatCursor) || 0, agent, ...sharedKinds, chatLimit);
+      AND (kind!='direct_exchange' OR NOT EXISTS (
+        SELECT 1 FROM ledger_message original, json_each(original.targets) recipient
+        WHERE original.id=stream.ref_id AND original.team_id=stream.team_id AND recipient.value=?))
+      ORDER BY seq ASC LIMIT ?`).all(this.teamId, Number(chatCursor) || 0, agent, ...sharedKinds, agent, chatLimit);
     const entries = rows.map(row => {
       const payload = parse(row.payload, {});
       let body = row.summary;
@@ -211,6 +215,11 @@ export class Ledger {
       const named = addressed.includes(agent);
       const observer = addressed.length > 0 && !named;
       let label = `${row.kind} #${row.seq}`;
+      if (row.kind === 'direct_exchange') {
+        label += `｜${row.ref_id}｜旁观通知，你未参与此消息`;
+        body = `${row.source} → ${(payload.targets ?? []).join('、') || '其他成员'}（仅通知联络关系）`;
+      }
+      if (row.kind === 'chat') label += `｜群聊发言人：${row.source}`;
       if (row.kind === 'question' || row.kind === 'question_answer') {
         const question = this.store.get(`question:${row.ref_id}`);
         if (question) body += row.kind === 'question'

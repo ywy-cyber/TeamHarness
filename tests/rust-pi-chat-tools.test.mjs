@@ -113,6 +113,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         return sendReply(response, [], 'condensed marker');
       }
       assert.match(body.messages[0].content, /【Git 认证】.*GIT_ASKPASS.*GIT_TERMINAL_PROMPT=0 git -c credential\.helper= fetch/);
+      assert.match(body.messages[0].content, /点对点双方和摘要.*消息详情.*补报讨论双方/);
       if (compact && !raw.includes('Personal prompt: Agent B@')) {
         assert.match(body.messages[0].content, /new global rules/);
         assert.doesNotMatch(raw,/old global rules|future global rules/);
@@ -341,6 +342,9 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
       const ledger = new Ledger(check, {teamId: 'fixture'});
       const pauses = ledger.listMessages().filter(item => item.kind === 'speech' && item.body.includes('重新加入后已完成复核'));
       assert.equal(pauses.length, 1);
+      const pause = ledger.preload('B').messages.find(message => message.teamMessageId === pauses[0].id);
+      assert.match(pause.content[0].text, /Agent A 结束本轮工作，公开停工理由/);
+      assert.doesNotMatch(pause.content[0].text, /向用户回复/);
       assert.deepEqual(JSON.parse(pauses[0].body), {type:'update', subject:'A暂停当前工作', text:'重新加入后已完成复核'});
       const received = wake => ledger.preload('B', {wake}).messages.some(message =>
         message.content[0].text.includes('你是知悉成员，无需转达') && message.content[0].text.includes('重新加入后继续'));
@@ -469,6 +473,7 @@ test(`Pi pairs broadcast conflict with publication on ${scenario}`, {timeout: 30
         for (const result of [results[0], results[2]]) assert.doesNotThrow(() => JSON.parse(result.content));
         const publication = results.at(-1);
         assert(publication.content.includes(teamOnly ? 'team_broadcast' : `Agent ${speaker} 向用户回复`));
+        assert.match(publication.content, teamOnly ? /M-\d+.*向全队广播｜用户可见/ : /M-\d+.*向用户回复｜延迟同步给你/);
         assert(publication.content.split('channel_conflict')[0].includes(winner));
         assert.equal(messages.filter(message => message.role === 'user' && message.content.includes(winner)).length, 0);
         if (scenario === 'team preload') assert(messages.slice(batch + 5).some(message => message.role === 'user' && message.content.includes(peer)));

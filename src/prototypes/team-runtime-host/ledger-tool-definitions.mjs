@@ -15,7 +15,7 @@ export const ledgerToolDefinitions = [
   definition('ask_for_confirmation', '创建用户决策卡：说明背景、一个具体问题和至少两个选项。系统另加「自行判断」和自由回复。同步调用让出执行槽等待答复，异步调用可继续其他工作。问答延迟同步队友。',
     {background: {...string, minLength: 1}, question: {...string, minLength: 1},
       options: {...strings, minItems: 2, items: {...string, minLength: 1}}}, ['background', 'question', 'options']),
-  definition('send_message', '点对点联系队友。新消息用 targets 数组，回复只用 reply_to 指定原消息 ID。结构化协商需 type 和 subject，回复可省标题。空闲收件人会被唤醒；发送成功不代表对方已回复。',
+  definition('send_message', '点对点联系队友；用户可展开全文。新消息用 targets 数组，回复用 reply_to 填收到的 M-编号，仅发给原发送人。结构化协商需 type 和 subject，回复可省标题。向用户汇报结论用 broadcast。',
     {...message, targets: {...strings, minItems: 1}, reply_to: string, points: strings}, ['text']),
   definition('broadcast', '发布消息。audience=user 延迟同步队友，team 唤醒队友。信道冲突表示未发送，先读最新广播，再决定是否重发及内容。补交目标确认用 user + update，text 以 [GOAL_DONE] 实际目标编号 证据 开头。',
     {...message, type: {...string, enum: ['chat', 'update', 'private'],
