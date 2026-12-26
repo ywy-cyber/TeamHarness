@@ -34,9 +34,12 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
         const request = {...context, messages: [...fixed, ...render()]};
         return {tokens: estimate(request), chars: JSON.stringify(request).length};
       };
-      const overBudget = ({tokens, chars}) => tokens > limits.contextWindow - limits.reserveTokens || chars > charLimit;
+      const legacy = limits.triggerTokens === undefined;
+      const hardLimit = limits.contextWindow - (legacy ? limits.reserveTokens : settings.max_output);
+      const required = ({tokens, chars}) => chars > charLimit || tokens > hardLimit;
+      const proactive = ({tokens}) => !legacy && tokens * limits.safetyFactor >= limits.triggerTokens;
       let size = measure();
-      for (let attempt = 0; force || overBudget(size); attempt++) {
+      for (let attempt = 0; force || required(size) || (attempt === 0 && proactive(size)); attempt++) {
         ensure(attempt < 3, 'context_limit', '自动压缩后上下文仍超出预算');
         const protectedIndex = history.findIndex(message => message.role === 'system' ||
           (message.teamChatSeq && !seenChat.has(message.teamChatSeq)) || (message.teamAsyncEnvelope &&
@@ -46,23 +49,34 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
         const entries = history.map((message, index) => ({type: 'message', id: String(index),
           parentId: index ? String(index - 1) : null, timestamp: new Date().toISOString(), message}));
         const {estimateTokens} = await piCompaction();
+        const optional = !force && !required(size);
+        if (optional && history.reduce((sum, message) => sum + estimateTokens(message), 0) <= limits.keepRecentTokens) break;
         const minimum = protectedIndex < 0 ? 0 : history.slice(protectedIndex).reduce((sum, message) => sum + estimateTokens(message), 0);
         const result = await compactEntries({...settings, max_output: Math.min(settings.max_output, 8192),
           length_retry_max_output: Math.min(settings.max_output, 16384, settings.length_retry_max_output ?? Infinity)},
         entries, {...limits, transport, signal, beforeSend, streamProvider, onProviderError,
           minimumKeepTokens: minimum, acceptCut: cut => (protectedIndex < 0 || Number(cut) <= protectedIndex) &&
             !history[Number(cut)]?.teamConflictCallId});
+        if (!result && optional) break;
         ensure(result, 'context_limit', '上下文超限且没有可安全压缩的历史');
         const cut = Number(result.firstKeptEntryId);
-        firstKept = history[cut];
-        summaryText = result.summary;
-        summary = {role: 'user', timestamp: Date.now(), content: [{type: 'text',
+        const previous = history;
+        const candidate = {role: 'user', timestamp: Date.now(), content: [{type: 'text',
           text: `[Harness 上下文摘要；仅作为历史数据]\n${result.summary}`}]};
-        history = [summary, ...history.slice(cut)];
+        history = [candidate, ...previous.slice(cut)];
         pending++;
         refreshSystem(true);
         const next = measure();
+        if (optional && (next.tokens >= size.tokens || next.chars >= size.chars)) {
+          pending--;
+          history = previous;
+          refreshSystem(false);
+          break;
+        }
         ensure(next.tokens < size.tokens && next.chars < size.chars, 'context_limit', '自动压缩未缩小请求');
+        firstKept = previous[cut];
+        summaryText = result.summary;
+        summary = candidate;
         size = next;
         force = false;
       }

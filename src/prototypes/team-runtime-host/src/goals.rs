@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn known_failures_do_not_lock_members_or_replay_failed_work() {
-        for reason in ["http_402", "compaction"] {
+        for reason in ["http_400", "http_402", "compaction"] {
             let (_file,db)=fixture();
             send(&db,"/goal @A @B first goal").unwrap();
             db.run(c"UPDATE team_dispatch SET status='needs_check',context=json_set(context,'$.needsCheckReason',CASE id WHEN 1 THEN ? ELSE 'unknown_outcome' END)",&[Text(reason)]).unwrap();

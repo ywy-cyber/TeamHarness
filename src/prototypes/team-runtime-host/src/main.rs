@@ -150,10 +150,10 @@ fn settle_known_failures(db: &Database, team: &str) -> Result<(), String> {
         db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=? WHERE team_id=? AND state='error'
             AND agent IN (SELECT agent FROM team_dispatch WHERE status='needs_check')
             AND NOT EXISTS (SELECT 1 FROM team_dispatch d WHERE d.agent=ledger_agent_state.agent AND d.status='needs_check'
-                AND coalesce(json_extract(d.context,'$.needsCheckReason'),'') NOT IN ('http_402','compaction'))", &[Integer(now()), Text(team)])?;
+                AND coalesce(json_extract(d.context,'$.needsCheckReason'),'') NOT IN ('http_400','http_402','compaction'))", &[Integer(now()), Text(team)])?;
         db.run(c"UPDATE team_dispatch SET status='finished',context=json_set(json_remove(context,'$.needsCheckReason'),
                 '$.goalFailure',json_extract(context,'$.needsCheckReason'))
-            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason') IN ('http_402','compaction')", &[])
+            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason') IN ('http_400','http_402','compaction')", &[])
     })
 }
 
@@ -864,6 +864,7 @@ impl Host<'_> {
                 &[Text(self.team()), Text(&agent), Integer(at)])?;
             let detail = match reason {
                 "memory_wait_timeout" => "内存不足，模型请求排队超时，未发送。请减少并发后再继续。",
+                "http_400" => "供应商拒绝模型请求（HTTP 400），请检查请求格式和历史工具回执。",
                 "http_402" => "供应商拒绝请求（HTTP 402 Payment Required），请检查密钥余额或计费状态后重试。",
                 "compaction_length" => "上下文压缩失败：摘要达到输出上限，未保存截断的摘要。原历史已保留。",
                 "compaction_empty" => "上下文压缩失败：模型未返回摘要正文。原历史已保留。",
@@ -1006,7 +1007,7 @@ impl Host<'_> {
             };
             let run = self.runs.get(&id).cloned();
             let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
-                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "memory_wait_timeout" | "http_402"
+                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "memory_wait_timeout" | "http_400" | "http_402"
                     | "compaction" | "compaction_length" | "compaction_empty")));
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");

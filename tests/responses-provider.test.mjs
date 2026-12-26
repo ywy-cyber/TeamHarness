@@ -53,11 +53,35 @@ test('failed broadcast resumes with the winning speech before the tool error', a
   });
   assert.equal(result.status, 'ended', result.error);
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1].slice(-3), [
+  assert.deepEqual(requests[1].slice(-2), [
     {type: 'function_call', call_id: 'call_luna', name: 'broadcast', arguments: '{}'},
-    {role: 'user', content: 'Deepseek #8'},
-    {type: 'function_call_output', call_id: 'call_luna', output: 'channel_conflict'},
+    {type: 'function_call_output', call_id: 'call_luna', output: 'Deepseek #8\n\nchannel_conflict'},
   ]);
+});
+
+test('replaying a persisted conflict keeps the batch together and later reasoning aligned', async () => {
+  const reasoning = {type: 'reasoning', id: 'rs_after', encrypted_content: 'opaque', summary: []};
+  const messages = [
+    {role: 'assistant', content: ['broadcast', 'read'].map(name => ({type: 'toolCall', id: name, name, arguments: {}}))},
+    {role: 'toolResult', toolCallId: 'broadcast', content: 'channel_conflict'},
+    {role: 'toolResult', toolCallId: 'read', content: 'ok'},
+    {role: 'user', teamConflictCallId: 'broadcast', content: 'winner'},
+    {role: 'assistant', api: settings.api, provider: settings.provider_id, model: settings.model,
+      responsesReasoning: [reasoning], content: [{type: 'text', text: 'next'}]},
+  ];
+  const original = structuredClone(messages);
+  let input;
+  await runAgent(settings, 'continue', {messages, transport: async (_, request) => {
+    input = JSON.parse(request.body).input;
+    return Response.json(reply([text('done')]));
+  }});
+  const start = input.findIndex(item => item.call_id === 'broadcast');
+  assert.deepEqual(input.slice(start + 2, start + 6), [
+    {type: 'function_call_output', call_id: 'read', output: 'ok'},
+    {type: 'function_call_output', call_id: 'broadcast', output: 'winner\n\nchannel_conflict'},
+    reasoning, {role: 'assistant', content: 'next'},
+  ]);
+  assert.deepEqual(messages, original);
 });
 
 test('Responses round-trips call_id, encrypted reasoning and usage without remote state', async () => {

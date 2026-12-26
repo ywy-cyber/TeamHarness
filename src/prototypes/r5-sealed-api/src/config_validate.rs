@@ -101,7 +101,7 @@ fn normalize_budgets(fields: &mut serde_json::Map<String, Value>) -> Result<(), 
         None => &empty,
         Some(value) => value.as_object().ok_or_else(|| invalid("compaction 须为明确对象"))?,
     };
-    if tuning.keys().any(|key| !["enabled", "contextWindow", "reserveTokens", "keepRecentTokens"].contains(&key.as_str()))
+    if tuning.keys().any(|key| !["enabled", "contextWindow", "reserveTokens", "keepRecentTokens", "triggerTokens", "safetyFactor"].contains(&key.as_str()))
         || tuning.get("enabled").is_some_and(|enabled| !enabled.is_boolean())
     {
         return Err(invalid("非法压缩配置"));
@@ -115,19 +115,34 @@ fn normalize_budgets(fields: &mut serde_json::Map<String, Value>) -> Result<(), 
     if window <= output || (tuning.contains_key("contextWindow") && legacy_window != window) {
         return Err(invalid("context_window 必须大于 max_output，且与 compaction.contextWindow 一致"));
     }
-    let reserve = number("reserveTokens", output + 16_384.min((window - output) / 4))?;
-    if !(output..window).contains(&reserve) {
-        return Err(invalid("非法自动压缩预留量"));
+    let keep = number("keepRecentTokens", 1)?;
+    if tuning.contains_key("reserveTokens") && !tuning.contains_key("triggerTokens") {
+        let reserve = number("reserveTokens", 0)?;
+        if tuning.contains_key("safetyFactor") || !(output..window).contains(&reserve) || !(1..window - reserve).contains(&keep) {
+            return Err(invalid("非法旧压缩预算；使用 safetyFactor 请改用 triggerTokens"));
+        }
+    } else {
+        static POLICY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        let policy = POLICY.get_or_init(|| serde_json::from_str(include_str!("../../../domain/compaction-policy.json")).unwrap());
+        let ceiling = (window - output).min(window * policy["windowPercent"].as_i64().unwrap() / 100);
+        let factor = tuning.get("safetyFactor").unwrap_or(&policy["safetyFactor"]).as_f64()
+            .filter(|value| (1.0..=2.0).contains(value)).ok_or_else(|| invalid("非法 compaction.safetyFactor"))?;
+        let trigger = number("triggerTokens", ceiling)?;
+        if !(1..=ceiling).contains(&trigger) || number("reserveTokens", window - trigger)? != window - trigger {
+            return Err(invalid("triggerTokens 不得超过窗口的 80% 或挤占输出预算，且须与 reserveTokens 一致"));
+        }
+        let gap = policy["minimumGap"].as_i64().unwrap().min(ceiling / 2);
+        let fits = |limit: i64| keep > 0 && keep <= limit - gap && (keep as f64) * factor < limit as f64;
+        if !fits(trigger) || (!tuning.contains_key("triggerTokens") && !fits(policy["target"].as_i64().unwrap())) {
+            return Err(invalid("triggerTokens 与 keepRecentTokens 之间须留出压缩空间"));
+        }
     }
-    let keep = number("keepRecentTokens", 20_000.min(window - reserve - 1))?;
-    if !(1..window - reserve).contains(&keep) {
-        return Err(invalid("压缩保留量与预留量之和必须小于上下文窗口"));
-    }
+    let mut compaction = tuning.clone();
+    compaction.insert("enabled".into(), json!(true));
+    compaction.insert("contextWindow".into(), json!(window));
     fields.insert("context_window".into(), json!(window));
     fields.insert("max_output".into(), json!(output));
-    fields.insert("compaction".into(), json!({
-        "enabled": true, "contextWindow": window, "reserveTokens": reserve, "keepRecentTokens": keep,
-    }));
+    fields.insert("compaction".into(), Value::Object(compaction));
     Ok(())
 }
 
@@ -322,6 +337,22 @@ mod tests {
             validate_profile(name,&resolved).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_policy_bounds_and_legacy_reserve() {
+        let validate = |options: Value| {
+            let mut profile = json!({"context_window": 1_000_000, "max_output": 100_000, "compaction": options});
+            normalize_budgets(profile.as_object_mut().unwrap()).map(|_| profile)
+        };
+        let default = validate(json!({})).unwrap();
+        assert!(default["compaction"].get("reserveTokens").is_none());
+        assert!(validate(json!({"reserveTokens":100000})).is_ok());
+        assert!(validate(json!({"triggerTokens":52000,"keepRecentTokens":20000,"safetyFactor":1.6})).is_ok());
+        for invalid in [json!({"triggerTokens":51999,"keepRecentTokens":20000}), json!({"triggerTokens":800001}),
+            json!({"safetyFactor":0.9}), json!({"keepRecentTokens":100000}), json!({"triggerTokens":128000,"reserveTokens":100000})] {
+            assert!(validate(invalid).is_err());
+        }
     }
 
     #[test]

@@ -1,0 +1,6 @@
+{
+  "target": 128000,
+  "safetyFactor": 1.4,
+  "minimumGap": 32000,
+  "windowPercent": 80
+}

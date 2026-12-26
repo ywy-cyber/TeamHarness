@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import policy from '../domain/compaction-policy.json' with {type: 'json'};
 
 export class HarnessError extends Error {
   constructor(code, message, options) {
@@ -90,7 +91,7 @@ export function config(input, project = {}, explicit = {}) {
     '凭据须引用 env:变量名，或使用百智云官方端点专用的 auth_tokens 引用');
   const compactionInput = result.compaction === undefined ? {} : result.compaction;
   ensure(compactionInput && typeof compactionInput === 'object' && !Array.isArray(compactionInput) &&
-    Object.keys(compactionInput).every(key => ['enabled', 'contextWindow', 'reserveTokens', 'keepRecentTokens'].includes(key)),
+    Object.keys(compactionInput).every(key => ['enabled', 'contextWindow', 'reserveTokens', 'keepRecentTokens', 'triggerTokens', 'safetyFactor'].includes(key)),
   'config', 'compaction 须为明确的压缩配置对象');
   ensure(compactionInput.enabled === undefined || typeof compactionInput.enabled === 'boolean',
     'config', 'compaction.enabled 须为布尔值');
@@ -112,14 +113,28 @@ export function config(input, project = {}, explicit = {}) {
       result.length_retry_max_output <= 262144, 'config', '非法 length_retry_max_output');
   }
   const {context_window: contextWindow, max_output: output} = result;
-  const reserveTokens = compactionInput.reserveTokens === undefined
-    ? output + Math.min(16384, Math.floor((contextWindow - output) / 4)) : compactionInput.reserveTokens;
-  const keepRecentTokens = compactionInput.keepRecentTokens === undefined
-    ? Math.min(20000, contextWindow - reserveTokens - 1) : compactionInput.keepRecentTokens;
-  ensure(Number.isInteger(reserveTokens) && reserveTokens >= output && Number.isInteger(keepRecentTokens) &&
-    keepRecentTokens > 0 && reserveTokens + keepRecentTokens < contextWindow,
-  'config', '自动压缩预留量须不少于输出上限，且与近期保留量之和小于上下文窗口');
-  result.compaction = {enabled: true, contextWindow, reserveTokens, keepRecentTokens};
+  const {reserveTokens, triggerTokens, safetyFactor, keepRecentTokens} = compactionInput;
+  if (reserveTokens !== undefined && triggerTokens === undefined) {
+    const keep = keepRecentTokens === undefined ? Math.min(20000, contextWindow - reserveTokens - 1) : keepRecentTokens;
+    ensure(safetyFactor === undefined && Number.isInteger(reserveTokens) && reserveTokens >= output &&
+      Number.isInteger(keep) && keep > 0 && keep + reserveTokens < contextWindow,
+    'config', '旧 reserveTokens 须覆盖输出并留出近期历史；使用 safetyFactor 请改用 triggerTokens');
+    result.compaction = {enabled: true, contextWindow, reserveTokens, keepRecentTokens: keep};
+  } else {
+    const ceiling = Math.min(contextWindow - output, Math.floor(contextWindow * policy.windowPercent / 100));
+    const trigger = triggerTokens === undefined ? Math.min(policy.target, ceiling) : triggerTokens;
+    const factor = safetyFactor === undefined ? policy.safetyFactor : safetyFactor;
+    ensure(Number.isInteger(trigger) && trigger > 0 && trigger <= ceiling &&
+      (reserveTokens === undefined || reserveTokens === contextWindow - trigger),
+    'config', 'triggerTokens 不得超过窗口的 80% 或挤占输出预算，且须与 reserveTokens 一致');
+    ensure(Number.isFinite(factor) && factor >= 1 && factor <= 2, 'config', 'safetyFactor 须在 1–2 之间');
+    const gap = Math.min(policy.minimumGap, Math.floor(ceiling / 2));
+    const keep = keepRecentTokens === undefined ? Math.min(20000, trigger - gap, Math.max(1, Math.floor(trigger / (2 * factor)))) : keepRecentTokens;
+    ensure(Number.isInteger(keep) && keep > 0 && keep + gap <= trigger && keep * factor < trigger,
+      'config', 'triggerTokens 与 keepRecentTokens 之间须留出压缩空间');
+    result.compaction = {enabled: true, contextWindow, triggerTokens: trigger, safetyFactor: factor,
+      reserveTokens: contextWindow - trigger, keepRecentTokens: keep};
+  }
   result.retries ??= 5;
   ensure(Number.isInteger(result.retries) && result.retries >= 0 && result.retries <= 5, 'config', 'retries 须为 0–5 的整数');
   result.network ??= false;

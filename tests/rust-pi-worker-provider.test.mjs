@@ -54,13 +54,13 @@ async function handle(request, response) {
   assert.equal(body.stream, true);
   assert.equal(body.model, 'selected-model');
   assert.deepEqual(body.tools.map(tool => tool.function.name), ['fixture_probe', 'fixture_stop']);
-  const prompt = ['stream a tool', 'cancel open SSE', 'provider HTTP error', 'unfinished SSE', 'broken provider transport', 'provider SSE error']
+  const prompt = ['stream a tool', 'cancel open SSE', 'provider HTTP error', 'invalid request', 'unfinished SSE', 'broken provider transport', 'provider SSE error']
     .find(text => body.messages.some(message => message.role === 'user' &&
       typeof message.content === 'string' && message.content.trimEnd().endsWith(text)));
   assert(prompt, 'fixture prompt missing from provider request');
   providerCalls.push({prompt, body});
-  if (prompt === 'provider HTTP error') {
-    response.writeHead(403).end(proof);
+  if (prompt === 'provider HTTP error' || prompt === 'invalid request') {
+    response.writeHead(prompt === 'invalid request' ? 400 : 403).end(proof);
     return;
   }
   response.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8'});
@@ -190,6 +190,16 @@ test('hard stop closes active SSE and does not execute a partial tool', async t 
   for (let attempt = 0; attempt < 100 && !cancelledStream; attempt++) await sleep(15);
   assert(cancelledStream);
   assert(!run.frames.some(frame => frame.event === 'pi_tool'));
+  await run.quit();
+});
+
+test('HTTP 400 closes the rejected dispatch without retrying or locking the agent', async t => {
+  const run = start(t, 'invalid request');
+  const finished = await run.event('finished');
+  assert.equal(finished.status, 'error');
+  assert.equal(finished.error, 'http_400');
+  assert.equal(providerCalls.filter(call => call.prompt === 'invalid request').length, 1);
+  assert(!run.frames.some(frame => ['needs_check', 'pi_tool'].includes(frame.event)));
   await run.quit();
 });
 

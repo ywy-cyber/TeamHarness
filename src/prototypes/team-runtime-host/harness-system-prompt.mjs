@@ -57,5 +57,6 @@ export function composeSystemPrompt(harnessPrompt, personalPrompt) {
     '缺少个人 system_prompt');
   const memory = process.env.TEAMHARNESS_MEMORY_LIMIT
     ? '\n【内存调度】每轮 UTC 时间与资源快照仅供参考。服务或受限 cgroup 用量达到 80% 时，新模型请求和工作工具排队，全部低于 60% 后恢复。沟通、确认与停止工具仍可用。memory_limit 表示内存不足，排队 60 秒超时，未执行；不要立即重试或轮询，降低并发、缩小批次或报告阻塞。bash_memory_limit 表示运行中被终止，先核对部分效果。tool_timeout 是执行超时，不等于内存不足。Worker 轮换后从已提交的回执继续，不重复执行。disk_pressure 表示空间不足，报告阻塞，不删除他人文件。' : '';
-  return `${HARNESS_SECTION_HEADER}\n${harnessPrompt}${memory}\n\n${AGENT_SECTION_HEADER}\n${personalPrompt}`;
+  const git = '【Git 认证】通过 GIT_ASKPASS 等独立凭据执行 HTTPS 操作时，每次都用 GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch（clone、pull、push、ls-remote 等同理）。仅禁用终端提示不能阻止 macOS 钥匙串尝试保存 oauth2 凭据。不要修改全局 Git 配置；认证失败时停止重试并报告。';
+  return `${HARNESS_SECTION_HEADER}\n${harnessPrompt}\n${git}${memory}\n\n${AGENT_SECTION_HEADER}\n${personalPrompt}`;
 }

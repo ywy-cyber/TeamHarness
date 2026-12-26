@@ -109,6 +109,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         writeFileSync(config, JSON.stringify({...JSON.parse(readFileSync(config)), harness_system_prompt: {prompt:'new global rules',version:2}}));
         return sendReply(response, [], 'condensed marker');
       }
+      assert.match(body.messages[0].content, /【Git 认证】.*GIT_ASKPASS.*GIT_TERMINAL_PROMPT=0 git -c credential\.helper= fetch/);
       if (compact && !raw.includes('Personal prompt: Agent B@')) {
         assert.match(body.messages[0].content, /new global rules/);
         assert.doesNotMatch(raw,/old global rules|future global rules/);

@@ -46,7 +46,7 @@ export function stageCutoverRuntime(project, target, sourceEntries, credentialRu
     return output;
   };
   for (const {path: name, sha256} of sourceEntries) {
-    if (!/^src\/(?:application|domain|infrastructure|prototypes)\/.*\.mjs$/.test(name)) continue;
+    if (name !== 'src/domain/compaction-policy.json' && !/^src\/(?:application|domain|infrastructure|prototypes)\/.*\.mjs$/.test(name)) continue;
     const file = copy(path.join(project, name), name);
     if (digest(fs.readFileSync(file)) !== sha256) throw new Error(`打包时运行时源码已变更：${name}`);
   }

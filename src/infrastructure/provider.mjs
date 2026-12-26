@@ -48,7 +48,15 @@ function requestContext(settings, context, backgroundTools = new Set()) {
     }
     return {type: 'function', function: {name: encode(tool.name), description: tool.description, parameters}};
   });
-  const messages = context.messages.map(message => {
+  const history = context.messages.slice();
+  for (let index = history.length - 2; index >= 0; index--) {
+    const publication = history[index];
+    const result = history[index + 1];
+    if (!publication.teamConflictCallId || result.role !== 'toolResult' ||
+        result.toolCallId !== publication.teamConflictCallId) continue;
+    history.splice(index, 2, {...result, content: `${text(publication.content)}\n\n${text(result.content)}`});
+  }
+  const messages = history.map(message => {
     if (message.role === 'system') return {role: 'system', content: text(message.content)};
     if (message.role === 'toolResult') return {role: 'tool', tool_call_id: message.toolCallId, content: text(message.content)};
     if (message.role === 'assistant') {
@@ -68,24 +76,16 @@ function requestContext(settings, context, backgroundTools = new Set()) {
     }
     return {role: 'user', content: text(message.content)};
   });
-  if (!usesResponses(settings)) {
-    for (let index = messages.length - 2; index >= 0; index--) {
-      const call = context.messages[index].teamConflictCallId;
-      const result = messages[index + 1];
-      if (!call || result.role !== 'tool' || result.tool_call_id !== call) continue;
-      result.content = `${messages[index].content}\n\n${result.content}`;
-      messages.splice(index, 1);
-    }
-  }
+  const reasoningItems = usesResponses(settings) ? responseReasoning(settings, history) : undefined;
   const names = new Map([...toolMap.keys()].map(name => [encode(name), name]));
-  return {names, asyncFields, request: {model: settings.model, messages, max_tokens: settings.max_output, stream: false,
+  return {names, asyncFields, reasoningItems, request: {model: settings.model, messages, max_tokens: settings.max_output, stream: false,
     ...reasoningRequest(settings),
     ...(tools.length ? {tools} : {})}};
 }
 
 export function wireRequest(settings, context, backgroundTools) {
-  const {request} = requestContext(settings, context, backgroundTools);
-  return usesResponses(settings) ? responsesRequest(settings, request, responseReasoning(settings, context)) : request;
+  const {request, reasoningItems} = requestContext(settings, context, backgroundTools);
+  return usesResponses(settings) ? responsesRequest(settings, request, reasoningItems) : request;
 }
 
 const inputTokens = wire => Math.ceil(Buffer.byteLength(JSON.stringify([wire.input ?? wire.messages, wire.tools])) / 4);
@@ -95,8 +95,8 @@ export const estimateRequestInput = (settings, context, backgroundTools) =>
 
 const usesResponses = settings => (settings.api ?? DEFAULT_PROVIDER_API) === 'openai-responses';
 
-function responseReasoning(settings, context) {
-  return new Map(context.messages.flatMap((message, index) =>
+function responseReasoning(settings, messages) {
+  return new Map(messages.flatMap((message, index) =>
     message.role === 'assistant' && message.api === 'openai-responses' &&
     message.provider === settings.provider_id && message.model === settings.model && message.responsesReasoning?.length
       ? [[index, message.responsesReasoning]] : []));
@@ -275,9 +275,8 @@ export async function complete(settings, context, signal, transport, {stream = f
   ensure(transport || settings.network, 'network_denied', '默认禁止真实网络；需授权后显式配置 network');
   const key = transport ? 'injected-test-key' : resolveCredential(settings);
   ensure(key, 'missing_key', '服务端缺少所引用的模型凭据');
-  const {request, names, asyncFields} = requestContext(settings, context, backgroundTools);
+  const {request, names, asyncFields, reasoningItems} = requestContext(settings, context, backgroundTools);
   const responses = usesResponses(settings);
-  const reasoningItems = responses ? responseReasoning(settings, context) : undefined;
   request.stream = stream;
   const wire = responses ? responsesRequest(settings, request, reasoningItems) : request;
   const available = settings.context_window === undefined ? Infinity : settings.context_window - inputTokens(wire);

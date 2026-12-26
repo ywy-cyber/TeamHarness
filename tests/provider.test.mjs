@@ -249,7 +249,31 @@ async function providerTests(test, settings) {
     assert.equal(defaults.context_window, 1_048_576);
     assert.equal(defaults.max_output, 131_072);
     assert.equal(defaults.compaction.enabled, true);
+    assert.equal(defaults.compaction.triggerTokens, 128000);
+    assert.equal(defaults.compaction.reserveTokens, 1048576 - 128000);
+    assert.equal(defaults.compaction.safetyFactor, 1.4);
+    assert.deepEqual(config(defaults).compaction, defaults.compaction);
+    for (const compaction of [{triggerTokens: 840000}, {triggerTokens: 51999, keepRecentTokens: 20000},
+      {safetyFactor: 0.9}, {keepRecentTokens: 100000}, {triggerTokens: 128000, reserveTokens: 131072}]) {
+      assert.throws(() => config({...defaults, compaction}), {code: 'config'});
+    }
+    assert.equal(config({...defaults, context_window: 144000, max_output: 32000, compaction: {}}).compaction.triggerTokens, 112000);
     assert.throws(() => config({...defaults, context_window: 100}), {code: 'config'});
+  });
+  await test('百万窗口的约 100k 输入按安全系数提前摘要，旧预留量不改变触发点', async () => {
+    for (const [compaction, expected] of [[{}, 1], [{safetyFactor: 1}, 0], [{reserveTokens: 920576}, 0],
+      [{triggerTokens: 96000, safetyFactor: 1}, 1]]) {
+      const configured = config({...settings, context_window: 1048576, compaction});
+      let checkpoints = 0;
+      const result = await runAgent(configured, 'latest task', {
+        messages: [{role: 'user', content: [{type: 'text', text: 'old '.repeat(100000)}], timestamp: 1},
+          assistant(settings, {content: 'old reply'})],
+        onCompacted: count => { checkpoints += count; },
+        tools: [tool('probe')], transport: reply('done'),
+      });
+      assert.equal(result.status, 'ended', result.error);
+      assert.equal(checkpoints, expected);
+    }
   });
   await test('实际 Pi 循环自动摘要，后续工具请求保留投影且不重跑工具', async () => {
     const configured = config({...settings, context_window: 12000, compaction: {
