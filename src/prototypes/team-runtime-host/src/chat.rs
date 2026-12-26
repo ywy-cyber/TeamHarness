@@ -93,7 +93,11 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
                 (&interrupted, crate::delivery::Delivery::Interrupt)
             };
             for agent in recipients {
-                crate::delivery::enqueue(db, generation, agent, delivery, json!({"chatSeq":seq,"replyMode":"user_chat"}))?;
+                let mut context = json!({"chatSeq":seq,"replyMode":"user_chat"});
+                if interrupted.len() == 1 && let Some(id) = body.split_whitespace().find(|word| word.starts_with("G-")) {
+                    context["wakeGoal"] = json!(id);
+                }
+                crate::delivery::enqueue(db, generation, agent, delivery, context)?;
             }
         }
         Ok(json!({"event":"chat_accepted","generation":generation,"chatSeq":seq,

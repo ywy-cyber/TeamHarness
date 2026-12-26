@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useMemo, useRef, useState, type ComponentType } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
   ArrowRight,
   CircleHelp,
@@ -81,6 +81,16 @@ function EmptyHint({
 type GoalActions = { onGoal: (command: string) => Promise<boolean> };
 type Goal = NonNullable<HarnessState["goals"]>[number];
 
+function GoalDeadline({ end }: { end: number }) {
+  const [now, setNow] = useState<number>();
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = now === undefined ? null : Math.max(0, Math.ceil((end - now) / 1000));
+  return <span> · 截止 {new Date(end).toLocaleString()}{seconds !== null && ` · 剩余 ${Math.floor(seconds / 60)}分${seconds % 60}秒`}</span>;
+}
+
 
 function GoalRow({ goal, onGoal }: { goal: Goal } & GoalActions) {
   const [pending, setPending] = useState(false);
@@ -94,6 +104,7 @@ function GoalRow({ goal, onGoal }: { goal: Goal } & GoalActions) {
   }
   const running = goal.status === "running";
   const memberLabels = {pending: "等待执行槽", running: "执行中", waiting: "等待答复",
+    wait: "待命", external: "等待外部条件", continue: "申请续跑",
     reported: "本轮已报告", done: "已确认完成", exhausted: "已确认无可推进工作", blocked: "受阻"};
   async function control(action: "pause" | "resume" | "cancel" | "blocking" | "nonblocking") {
     if (pending) return;
@@ -108,27 +119,32 @@ function GoalRow({ goal, onGoal }: { goal: Goal } & GoalActions) {
     <div className="space-y-2 rounded-lg border border-border bg-background/40 p-3 text-[13px] leading-relaxed wrap-anywhere">
       <p title="全员确认完成才达成目标。非阻塞目标全员确认无可推进工作时转为受阻。确认跨轮保留，可由本人撤回；意见不同则共同复核。"
         className={cn("text-[11px] font-medium tabular-nums", running && "text-primary")}>{goal.id} · {goalLabels[goal.status]} · {goalRoundLabel(goal)}</p>
+      {(goal.continuous || goal.deadline_at) && <p className="text-xs text-muted-foreground">
+        {goal.continuous ? "持续推进" : "限时目标"}{goal.hold_until_deadline && " · 保持至截止"}
+        {goal.deadline_at && !["completed", "cancelled", "limit"].includes(goal.status) && <GoalDeadline end={goal.deadline_at} />}
+        {goal.next_review_at && ` · 下次复核 ${new Date(goal.next_review_at).toLocaleString()}`}
+      </p>}
       {draft === null ? <div className="flex items-start gap-2">
         <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm font-medium">{goal.objective}</p>
-        {goal.status !== 'cancelled' && <Button size="sm" variant="outline" disabled={pending}
+        {goal.status !== 'cancelled' && goal.status !== 'limit' && <Button size="sm" variant="outline" disabled={pending}
           onClick={() => setDraft(goal.objective)}>编辑</Button>}
       </div> : <div className="space-y-2">
         <textarea aria-label={`编辑目标 ${goal.id}`} rows={5} value={draft} disabled={pending}
           onChange={event => setDraft(event.target.value)} className="w-full resize-y rounded-md border bg-background p-2 text-sm focus:border-primary" />
-        <p className="text-xs text-muted-foreground">保留成员和设置，替换原目标并从第 1 轮重新确认。旧目标的待答问题将失效。</p>
+        <p className="text-xs text-muted-foreground">保留轮次、配额与截止时间，旧问题失效。待命、受阻或暂停时保存后须手动恢复。</p>
         <div className="flex gap-2">
-          <Button size="sm" disabled={pending || !draft.trim() || draft.trim() === goal.objective} onClick={revise}>保存并继续</Button>
+          <Button size="sm" disabled={pending || !draft.trim() || draft.trim() === goal.objective} onClick={revise}>保存修改</Button>
           <Button size="sm" variant="ghost" disabled={pending} onClick={() => setDraft(null)}>放弃修改</Button>
         </div>
       </div>}
       <p className="text-muted-foreground">{goal.agents.map(agent => {
         const status = goal.member_status?.[agent];
-        const label = status && (running || goal.status === "blocked" || status === "done" || status === "exhausted" || status === "reported")
+        const label = status && (running || goal.status === "idle" || goal.status === "blocked" || status === "done" || status === "exhausted" || status === "reported")
           ? memberLabels[status] : "";
         return label ? `${agent}（${label}）` : agent;
       }).join("、")}</p>
       {goal.reason && <p className="text-sm">{goal.reason}</p>}
-      {draft === null && (running || goal.status === "paused" || goal.status === "blocked") && (
+      {draft === null && (running || goal.status === "idle" || goal.status === "paused" || goal.status === "blocked") && (
         <div className="flex flex-wrap items-center gap-2">
           <label className="mr-auto flex items-center gap-1.5">
             <input type="checkbox" checked={!!goal.non_blocking} disabled={pending}
@@ -136,6 +152,7 @@ function GoalRow({ goal, onGoal }: { goal: Goal } & GoalActions) {
           </label>
           <Button type="button" size="sm" variant="outline" disabled={pending}
             onClick={() => control(running ? "pause" : "resume")}>{running ? "暂停" : "恢复"}</Button>
+          {goal.status === "idle" && <Button size="sm" variant="outline" disabled={pending} onClick={() => control("pause")}>暂停复核</Button>}
           <Button type="button" size="sm" variant="ghost" disabled={pending}
             onClick={() => control("cancel")}>取消目标</Button>
         </div>

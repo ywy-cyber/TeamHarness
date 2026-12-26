@@ -259,7 +259,7 @@ export function Composer({
           </div>
         </div>
         <p className="mt-2 text-[10.5px] text-muted-foreground">
-          {/^\/goal(?:\s|$)/i.test(prefix) ? "/goal @成员 目标文本 [--max-rounds=5] [--non-blocking] · 每行一个目标" : "输入 /help 查看所有命令"}
+          {/^\/goal(?:\s|$)/i.test(prefix) ? "/goal @成员 目标文本 [--continuous] [--duration=4h] [--hold-until-deadline] · /help 查看更多" : "输入 /help 查看所有命令"}
         </p>
       </div>
     </form>

@@ -670,7 +670,8 @@ fn broadcast(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &
 
 fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value, background: bool) -> Result<Value, String> {
     let fields = args.as_object().ok_or("arguments")?;
-    if fields.keys().any(|key| key != "reason") ||
+    if fields.keys().any(|key| key != "reason" && key != "status") ||
+        fields.get("status").is_some_and(|value| !matches!(value.as_str(),Some("continue"|"wait"|"done"|"blocked"))) ||
         args["reason"].as_str().is_none_or(|reason| reason.trim().is_empty() || reason.contains('\0') || reason.len() > 20_000) {
         return Err("arguments".into());
     }
@@ -678,7 +679,12 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
     if background {
         return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
     }
-    crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
+    if let Some(intent) = args["status"].as_str() && db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND json_extract(context,'$.goalSlice')=1", &[Integer(dispatch)])? == Some(1) {
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent',?,'$.goalReason',?) WHERE id=?",
+            &[Text(intent),Text(args["reason"].as_str().ok_or("arguments")?),Integer(dispatch)])?;
+    } else {
+        crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
+    }
     let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
     let publication = broadcast(host, dispatch, actor, call_id,
         &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;

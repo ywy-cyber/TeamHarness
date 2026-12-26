@@ -297,8 +297,12 @@ test('goal controls work without tasks', () => {
   assert.match(panel('running'), /G-0001 · 执行中 · 第 2 轮/);
   assert.match(running, /A、B/);
   assert.match(running, /暂停/);
-  for (const status of ['running','paused','blocked','completed','limit']) assert.match(panel(status), /编辑/);
-  assert.doesNotMatch(panel('cancelled'), /编辑/);
+  for (const status of ['running','idle','paused','blocked','completed']) assert.match(panel(status), /编辑/);
+  for (const status of ['cancelled','limit']) assert.doesNotMatch(panel(status), /编辑/);
+  goal.deadline_at = 1800000000000;
+  goal.next_review_at = goal.deadline_at - 600000;
+  goal.member_status = {A: 'wait', B: 'external'};
+  assert.match(panel('idle'), /待命.*截止.*下次复核.*A（待命）、B（等待外部条件）.*恢复.*暂停复核/s);
   assert.match(running, /G-0002/);
   for (const status of ['paused', 'blocked']) assert.match(panel(status), /恢复/);
   for (const status of ['completed', 'cancelled', 'limit', undefined]) assert.doesNotMatch(panel(status), /取消目标|恢复/);

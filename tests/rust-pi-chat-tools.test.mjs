@@ -38,15 +38,17 @@ test('empty optional-tool allowlist preserves required tools, explicit speech an
 test('automatic compaction persists the retained suffix across removal and rejoin', {timeout: 30_000}, context =>
   chat(context, true, undefined, true));
 
-for (const mode of ['interactive', 'acceptance', 'async', 'exhausted']) {
+for (const mode of ['interactive', 'acceptance', 'async', 'exhausted', 'idle', 'slice']) {
   test(`goal confirmation through HTTP and Pi: ${mode}`, {timeout: 30000}, context => chat(context, true, mode));
 }
 
 async function chat(context, allowView, mode, compact = false, changeCatalog) {
   const exhausted = mode === 'exhausted';
-  const acceptance = mode === 'acceptance' || exhausted;
+  const idle = mode === 'idle';
+  const slice = mode === 'slice';
+  const acceptance = mode === 'acceptance' || exhausted || idle || slice;
   const background = mode === 'async';
-  const text = `${mode ? '/goal @A ' : ''}当前团队在做什么？`;
+  const text = `${idle ? '/goal --duration=4h --hold-until-deadline @A ' : mode ? '/goal @A ' : ''}当前团队在做什么？`;
   const report = exhausted ? '[GOAL_EXHAUSTED] 已完成规则测试，缺少浏览器，无法实玩' : `${mode ? '[GOAL_DONE] ' : ''}当前有一项团队任务`;
   const work = mkdtempSync(join(root, 'tmp/g86-chat-'));
   const runtime = join(work, 'chat.r5-runtime');
@@ -94,8 +96,9 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
     ...(!mode ? [['broadcast', {type: 'private', subject: '私密说明', text: '仅用户可见标记', audience: 'user'}]] : []),
     ...(mode === 'interactive' ? [['stop_working', {reason: '[GOAL_DONE] 仅写在停工理由中'}]] : []),
     ['broadcast', {text: report, type: 'update', subject: '团队任务', audience: 'user'}],
-    ['stop_working', {reason: '已回复'}],
+    ['stop_working', {reason: '已回复', ...(idle ? {status: 'wait'} : {})}],
   ];
+  if (slice) steps.splice(3, 1, ...Array.from({length: 27}, () => ['trace', {query: '当前团队'}]));
   const server = createServer({cert: readFileSync(cert), key: readFileSync(key)}, async (request, response) => {
     try {
       assert.equal(request.method, 'POST');
@@ -138,6 +141,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
       }
       assert.equal(body.model, 'g86-local');
       assert.equal(body.stream, true);
+      if (idle) assert.match(body.messages.at(-1).content, /目标截止 .*Z，剩余 \d+ 秒/);
       if (!mode && allowView && index >= steps.length) {
         if (body.messages.some(message => message.content?.includes('Personal prompt: Agent B@'))) {
           assert(!raw.includes('仅用户可见标记'));
@@ -185,7 +189,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         assert(result?.content.includes('当前团队在做什么'));
         assert(!result.content.includes('private fixture body'));
       }
-      if (index === steps.length - 1) {
+      if (!slice && index === steps.length - 1) {
         const result = body.messages.find(message => message.tool_call_id === `call-${index - 1}`);
         assert.equal(JSON.parse(result.content).source, 'A');
       }
@@ -267,6 +271,14 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
   if (compact && process.platform !== 'win32') assert.match(diagnostics, /worker_resumed dispatch=1 pid=\d+/);
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.queued, []);
+  if (slice) {
+    assert.equal(calls.length, 30);
+    assert.equal(state.goals[0].status, 'idle');
+    assert.equal(state.goals[0].member_status.A, 'wait');
+    assert.equal(state.dispatch_needs_check?.length ?? 0, 0);
+    candidate.stdin.end();
+    return;
+  }
   if (!mode) {
     assert.equal(state.messages[1].kind, 'private_user');
     assert.deepEqual(state.messages[1].targets, []);
@@ -280,7 +292,11 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
   if (mode) {
     assert.deepEqual(state.messages[0].goal_ids, ['G-0001']);
     assert.deepEqual(state.messages.at(-1).goal_ids, ['G-0001']);
-    assert.equal(state.goals[0].status, exhausted ? 'blocked' : 'completed');
+    assert.equal(state.goals[0].status, exhausted ? 'blocked' : idle ? 'idle' : 'completed');
+    if (idle) {
+      assert.equal(state.goals[0].member_status.A, 'wait');
+      assert(state.goals[0].next_review_at < state.goals[0].deadline_at);
+    }
     if (exhausted) {
       assert.equal(state.goals[0].member_status.A, 'exhausted');
       assert.match(state.goals[0].reason, /缺少浏览器/);

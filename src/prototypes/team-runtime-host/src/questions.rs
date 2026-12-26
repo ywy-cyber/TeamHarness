@@ -86,6 +86,10 @@ pub fn resolve_pending(db: &Database, generation: i64, goal: Option<&str>) -> Re
     resolve(db,generation,goal,if goal.is_some() { NON_BLOCKING } else { DISABLED })
 }
 
+pub fn expire_goal(db: &Database, generation: i64, goal: &str) -> Result<(),String> {
+    resolve(db,generation,Some(goal),"目标已截止，此问题已失效。")
+}
+
 pub fn supersede(db: &Database, generation: i64, goal: &str) -> Result<(),String> {
     resolve(db,generation,Some(goal),"目标已修改，此问题已失效。请按最新目标继续。")
 }

@@ -404,7 +404,7 @@ impl Host<'_> {
                         tool_started = true;
                         if !enqueue(frame) { return None; }
                     } else if matches!(frame["event"].as_str(), Some("prompt_request" | "pi_usage" | "pi_history" | "pi_local_tool" |
-                        "memory_wait" | "pi_recycle" | "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
+                        "memory_wait" | "goal_admit" | "pi_recycle" | "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
                         if receipt.is_some() { return None; }
                         recycling = frame["event"] == "pi_recycle";
                         if matches!(frame["event"].as_str(), Some("async_tool_begin" | "pi_local_tool")) { tool_started = true; }
@@ -677,6 +677,7 @@ impl Host<'_> {
     fn recover(&mut self) -> Result<(), String> {
         async_tools::tick(&self.db, self.team(), self.generation, now())?;
         let mut assistance = goals::tick(&self.db, self.team(), self.generation)?;
+        self.cancel_stale(self.generation)?;
         let concurrency = permission::concurrency(&self.db)?;
         let mut permits = Vec::new();
         let mut blocked = false;
@@ -915,6 +916,11 @@ impl Host<'_> {
     fn refresh(&mut self) -> Result<(), String> {
         if self.approved_config.is_some() && self.operations_pi.is_none() { return Ok(()); }
         let generation = self.db.integer(GENERATION, &[])?.unwrap_or(0);
+        self.cancel_stale(generation)?;
+        self.recover()
+    }
+
+    fn cancel_stale(&mut self, generation: i64) -> Result<(), String> {
         let mut stale = vec![];
         for &id in self.children.keys() {
             if generation != self.generation || self.db.integer(c"SELECT 1 FROM team_dispatch
@@ -929,7 +935,7 @@ impl Host<'_> {
         if !stale.is_empty() {
             emit(json!({"event":"interrupted","generation":generation,"cancelled":stale,"piConfirmed":confirmed}));
         }
-        self.recover()
+        Ok(())
     }
 
     fn reap(&mut self) -> Result<bool, String> {
@@ -1256,6 +1262,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
     settle_known_failures(&host.db, host.team())?;
     if host.operations_pi.is_some() {
         host.db.immediate(|| goals::reconcile_reports(&host.db, host.team(), host.generation, None))?;
+        host.deadline = goals::saved_deadline(&host.db)?;
     }
     if approval.is_none() { host.recover()?; }
     emit(json!({"event":"ready","generation":host.generation,"nextDeadline":host.deadline}));
@@ -1372,6 +1379,11 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                 })?;
             } else if frame["event"] == "prompt_request" {
                 host.worker_prompt(id, generation, &frame)?;
+            } else if frame["event"] == "goal_admit" {
+                if host.generation == generation && host.children.contains_key(&id) {
+                    let admitted = goals::admit_model(&host.db,id,now())?;
+                    host.reply_tool(id,json!({"event":"tool_result","call_id":frame["call_id"],"ok":admitted}));
+                }
             } else if frame["event"] == "memory_wait" {
                 if host.generation == generation && host.children.contains_key(&id)
                     && let Some(call_id) = frame["call_id"].as_str().filter(|value| value.len() <= 128) {

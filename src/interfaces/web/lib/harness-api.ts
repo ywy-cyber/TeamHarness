@@ -213,10 +213,14 @@ export interface Goal {
   id: string;
   objective: string;
   agents: string[];
-  status: "running" | "paused" | "blocked" | "completed" | "cancelled" | "limit";
+  status: "running" | "idle" | "paused" | "blocked" | "completed" | "cancelled" | "limit";
+  continuous?: boolean;
+  deadline_at?: number | null;
+  next_review_at?: number | null;
+  hold_until_deadline?: boolean;
   round: number;
   max_rounds: number | null;
-  member_status?: Record<string, "pending" | "running" | "waiting" | "reported" | "done" | "exhausted" | "blocked">;
+  member_status?: Record<string, "pending" | "running" | "waiting" | "reported" | "done" | "exhausted" | "blocked" | "continue" | "wait" | "external">;
   reason?: string | null;
 }
 
@@ -225,7 +229,7 @@ export function goalRoundLabel(goal: Goal) {
 }
 
 export const goalLabels: Record<Goal["status"], string> = {
-  running: "执行中", paused: "暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消", limit: "达到轮次上限",
+  running: "执行中", idle: "待命", paused: "暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消", limit: "已达上限",
 };
 
 export interface HarnessState {

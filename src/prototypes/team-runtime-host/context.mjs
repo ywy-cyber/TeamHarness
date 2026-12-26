@@ -200,6 +200,7 @@ export function openContextReader(file, {id, generation, owner, operation}) {
         broadcastCursor: get(`team-broadcast-seen:${agent}`) ?? 0};
       for (const field of Object.keys(cursors)) cursors[field] = Math.max(cursors[field], history.cursors?.[field] ?? 0);
       return {prompt: dispatch.prompt || defaultPrompt(agent, dispatch.replyMode), cursors, history,
+        goalSlice: dispatch.goalSlice, goalDeadline: dispatch.goalDeadline,
         toolScope: toolScope(agent), replyMode: dispatch.replyMode,
         asyncOrigin: history.messages.length ? undefined : asyncWakeOrigin(agent, dispatch, cursors.chatCursor)};
     }),

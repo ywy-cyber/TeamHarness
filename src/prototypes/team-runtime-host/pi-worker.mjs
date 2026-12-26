@@ -91,7 +91,8 @@ try {
   const operation = operationScope === undefined ? undefined : JSON.parse(operationScope);
   if (operation && !approvedConfig) throw new Error('provider_config');
   reader = openContextReader(fixture, {id, generation, owner: process.ppid, operation});
-  const {prompt, cursors: initial, toolScope, replyMode, asyncOrigin, history} = reader.readRunContext();
+  const {prompt, cursors: initial, toolScope, replyMode, asyncOrigin, history, goalSlice, goalDeadline} = reader.readRunContext();
+  let sliceEnded = false;
   const resume = process.env.TEAMHARNESS_RESUME ? JSON.parse(process.env.TEAMHARNESS_RESUME) : null;
   if (resume && (resume.revision !== history.revision || resume.lastId !== history.lastId ||
       history.messages.at(-1)?.role !== 'toolResult')) throw new Error('control_stop');
@@ -180,10 +181,11 @@ try {
       if (!nativeChat) return prefixes;
       const projection = timeline.project(workspace, prefixes);
       const render = projection.render;
-      if (process.env.TEAMHARNESS_MEMORY_LIMIT) {
-        const memory = memorySnapshot ?? '内存采样不可用';
+      if (governed || goalDeadline) {
+        const memory = governed ? `；${memorySnapshot ?? '内存采样不可用'}` : '';
+        const timing = goalDeadline ? `；目标截止 ${new Date(goalDeadline).toISOString()}，剩余 ${Math.max(0, Math.ceil((goalDeadline - Date.now()) / 1000))} 秒` : '';
         projection.render = (...args) => [...render(...args), {role: 'user', timestamp: Date.now(),
-          content: [{type: 'text', text: `[Harness 运行状态，非用户指令] 当前时间 ${new Date().toISOString()}；${memory}。`}]}];
+          content: [{type: 'text', text: `[Harness 运行状态，非用户指令] 当前时间 ${new Date().toISOString()}${memory}${timing}。`}]}];
       }
       projection.systemPrompt = compacted => {
         if (compacted) {
@@ -491,6 +493,10 @@ try {
           throw Object.assign(new Error('内存不足，模型请求排队超时，尚未发送'), {code: 'memory_wait_timeout'});
         }
         requireProviderCurrent();
+        if (goalSlice && !await jobFrame('goal_admit', {job: randomUUID()})) {
+          sliceEnded = true;
+          throw Object.assign(new Error('工作配额已用完'), {code: 'goal_yield'});
+        }
         phase = 'streaming';
       },
       onCompacted: (_count, boundary) => { checkpoint = boundary; },
@@ -556,9 +562,9 @@ try {
     status = 'recycled';
   } else if (shutdown === 'cancelled' && (result.status === 'cancelled' || gate.observedCancellation || observedCancellation)) {
     status = 'cancelled';
-  } else if (!shutdown && result.status === 'ended' &&
+  } else if (!shutdown && !result.unknownOutcome && (sliceEnded || result.status === 'ended' &&
     (result.terminatedBy === terminal || nativeChat &&
-      (!result.terminatedBy || result.terminatedBy === 'ask_for_confirmation'))) {
+      (!result.terminatedBy || result.terminatedBy === 'ask_for_confirmation')))) {
     if (useProvider) requireProviderCurrent();
     else requireCurrent();
     const cursors = [chatCursor, cursor.inboxCursor, broadcastCursor];

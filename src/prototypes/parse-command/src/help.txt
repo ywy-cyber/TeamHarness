@@ -9,9 +9,11 @@
 
 目标模式
   /goal @成员1 @成员2 目标文本 [--max-rounds=10] [--non-blocking]  并行推进目标，多条命令换行分隔。
+  /goal --continuous @成员 长期改进  无下一步时待命；@成员 G-0001 新信息 可定向唤醒。
+  /goal --duration=4h --hold-until-deadline @成员 限时验收  支持 s/m/h/d；保持至截止不代表自动交付。
   /goal nonblocking G-0001 开启非阻塞；/goal blocking G-0001 关闭；/goal questions off|on 禁止或允许会话提问。
   /goal list  查看目标；/goal pause G-0001 暂停；/goal resume G-0001 继续；/goal cancel G-0001 取消。
-  /goal edit G-0001 新目标文本  保留成员和设置，从第 1 轮重新确认；已取消的目标不可编辑。
+  /goal edit G-0001 新目标文本  保留轮次、配额和截止时间；待命、暂停或受阻时须再手动恢复，已达上限或取消不可编辑。
   /goal answer Q-0001 "答复内容"  定向回答问题，答复须为 JSON 字符串。也可在「问题」页签操作。
   全员确认完成才算达成。非阻塞目标全员确认缺少必要能力且已尽力时受阻，不算完成。
   默认不限轮，可显式限制为 1–100 轮。完成确认跨轮保留，未完成成员连续三轮均无新增报告时暂停。/stop 暂停全部运行中目标。

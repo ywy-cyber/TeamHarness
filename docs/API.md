@@ -53,6 +53,8 @@ Harness 配置可分别提交 `system_prompt`、`profiles`、`skills_root` 或 `
 
 创建前确保两人都已加入。目标回执含 `kind: "goal"` 和 `goals`。HTTP 接收成功不意味着 Agent 已完成。查看 `goals[].status`、`round`、`max_rounds`、`non_blocking`、`reason` 与 `member_status`，按返回编号操作。编辑、答复和控制命令单独发送，不与创建混合。
 
+`schedule_version: 2` 的目标用 `continuous`、`deadline_at`、`hold_until_deadline` 表示调度策略。`idle` 是正常待命，不表示失败或已完成；`next_review_at` 为空时不会自动发起定时复核。时间均为 Unix 毫秒。外部控制器不得根据 `status !== 'running'` 自动编辑或恢复目标。`limit` 包括轮次用尽和截止时间到达，具体见 `reason`。
+
 ```json
 {"text":"/goal answer Q-0001 \"保留 CSV\"","run":true}
 ```

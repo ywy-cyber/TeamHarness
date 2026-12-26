@@ -3,11 +3,25 @@ use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use teamharness_sqlite_new_task::Transaction;
 
-const USAGE: &str = "Goal: /goal @成员 [@成员] 目标文本 [--max-rounds=10] [--non-blocking]，每行一个；或 /goal list、/goal edit G-0001 新目标、/goal pause|resume|cancel G-0001";
+const USAGE: &str = "Goal: /goal @成员 目标 [--continuous] [--duration=4h] [--hold-until-deadline] [--max-rounds=10] [--non-blocking]；或 /goal list、/goal edit G-0001 新目标、/goal pause|resume|cancel G-0001";
+
+#[derive(Debug, Default)]
+struct Schedule {
+    continuous: bool,
+    duration: Option<i64>,
+    hold: bool,
+}
+
+fn duration(raw: &str) -> Result<i64, String> {
+    let (number, scale) = [('s', 1000), ('m', 60_000), ('h', 3_600_000), ('d', 86_400_000)]
+        .into_iter().find_map(|(unit, scale)| raw.strip_suffix(unit).map(|number| (number, scale))).ok_or(USAGE)?;
+    number.parse::<i64>().ok().and_then(|value| value.checked_mul(scale))
+        .filter(|value| (1000..=31_536_000_000).contains(value)).ok_or_else(|| USAGE.into())
+}
 
 #[derive(Debug)]
 enum Command<'a> {
-    Create(Vec<&'a str>, String, Option<i64>, bool),
+    Create(Vec<&'a str>, String, Option<i64>, bool, Schedule),
     Control(&'a str, &'a str),
     Edit(&'a str, String),
     List,
@@ -33,12 +47,23 @@ fn parse(raw: &str) -> Result<Vec<Command<'_>>, String> {
             [action @ ("pause" | "resume" | "cancel" | "nonblocking" | "blocking"), id] if id.starts_with("G-") => Command::Control(action,id),
             _ => {
                 let mut nonblocking = std::env::var("TEAMHARNESS_ACCEPTANCE").as_deref() == Ok("1");
-                if args.last() == Some(&"--non-blocking") { args.pop(); nonblocking=true; }
-                let max = if let Some(n) = args.last().and_then(|s| s.strip_prefix("--max-rounds=")) {
-                    args.pop();
-                    Some(n.parse::<i64>().ok().filter(|n| (1..=100).contains(n)).ok_or(USAGE)?)
-                } else { None };
-                if args.last() == Some(&"--non-blocking") { args.pop(); nonblocking=true; }
+                let mut max = None;
+                let mut schedule = Schedule::default();
+                let mut body = Vec::new();
+                for arg in args {
+                    match arg.split_once('=').unwrap_or((arg,"")) {
+                        ("--continuous", _) if arg == "--continuous" => schedule.continuous = true,
+                        ("--hold-until-deadline", _) if arg == "--hold-until-deadline" => schedule.hold = true,
+                        ("--non-blocking", _) if arg == "--non-blocking" => nonblocking = true,
+                        ("--duration", raw) if schedule.duration.is_none() => schedule.duration = Some(duration(raw)?),
+                        ("--max-rounds", raw) if max.is_none() => max = Some(raw.parse::<i64>().ok().filter(|n| (1..=100).contains(n)).ok_or(USAGE)?),
+                        ("--duration"|"--max-rounds"|"--continuous"|"--hold-until-deadline"|"--non-blocking", _) => return Err(USAGE.into()),
+                        _ if !arg.starts_with("--") || body.iter().any(|word: &&str| !word.starts_with('@')) => body.push(arg),
+                        _ => return Err(USAGE.into()),
+                    }
+                }
+                args = body;
+                if schedule.hold && schedule.duration.is_none() { return Err(USAGE.into()); }
                 let count = args.iter().take_while(|arg| arg.starts_with('@')).count();
                 if count == 0 || count == args.len() || args[count].starts_with("--T-") { return Err(USAGE.into()); }
                 let objective = args.split_off(count).join(" ");
@@ -48,7 +73,7 @@ fn parse(raw: &str) -> Result<Vec<Command<'_>>, String> {
                     if agents.contains(&agent) { return Err("Goal: 成员重复".into()); }
                     agents.push(agent);
                 }
-                Command::Create(agents, objective, max, nonblocking)
+                Command::Create(agents, objective, max, nonblocking, schedule)
             }
         });
     }
@@ -88,6 +113,7 @@ fn validate(db: &Database, team: &str, goal: &Value) -> Result<(),String> {
 }
 
 fn transition(goal:&mut Value, state:&str, reason:&str) {
+    if state != "idle" { goal["next_review_at"] = Value::Null; }
     goal["status"] = json!(state);
     goal["reason"] = json!(reason);
     goal["dispatch"] = Value::Null;
@@ -100,6 +126,30 @@ fn transition(goal:&mut Value, state:&str, reason:&str) {
 
 const EXHAUSTED: &str = "[GOAL_EXHAUSTED]";
 const ASSIST_DELAY_MS: i64 = 60_000;
+
+fn expired(goal: &Value, at: i64) -> bool {
+    goal["deadline_at"].as_i64().is_some_and(|end| at >= end)
+}
+
+fn at_limit(goal: &Value) -> bool {
+    goal["max_rounds"].as_i64().is_some_and(|max| goal["round"].as_i64() >= Some(max))
+}
+
+pub fn admit_model(db: &Database, dispatch: i64, at: i64) -> Result<bool, String> {
+    db.immediate(|| {
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,
+            '$.sliceStart',coalesce(json_extract(context,'$.sliceStart'),?1),
+            '$.sliceCalls',coalesce(json_extract(context,'$.sliceCalls'),0)+1)
+            WHERE id=?2 AND status='claimed' AND json_extract(context,'$.goalSlice')=1
+            AND coalesce(json_extract(context,'$.sliceCalls'),0)<30
+            AND coalesce(json_extract(context,'$.sliceStart'),?1)+900000>?1
+            AND coalesce(json_extract(context,'$.goalDeadline'),?1+1)>?1", &[Integer(at), Integer(dispatch)])?;
+        if db.integer(c"SELECT changes()", &[])? == Some(1) { return Ok(true); }
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent','wait','$.goalReason','本次工作配额已用完，等待复核或恢复')
+            WHERE id=? AND status='claimed' AND json_extract(context,'$.goalSlice')=1", &[Integer(dispatch)])?;
+        Ok(false)
+    })
+}
 
 fn explicit_goal(text: &str) -> Option<(&str, &str)> {
     let text = text.trim_start();
@@ -169,11 +219,14 @@ fn enqueue(db:&Database, generation:i64, goal:&mut Value, agent:&str) -> Result<
     }
     let guidance = if goal["non_blocking"] == true { "非阻塞：在权限内自行判断。目标未达成且所有可行工作均已做完，才用 [GOAL_EXHAUSTED] 说明证据、缺口和继续条件。等待或单次失败不算耗尽。" }
         else { "确需用户裁决时提问，等待期间先推进独立工作。" };
-    let assist = goal["member_status"][agent] == "reported";
+    let assist = goal["schedule_version"] != 2 && goal["member_status"][agent] == "reported";
     let reporting = if assist { "无新增进展可沿用原报告，直接停工。" } else { "停工前必须成功报告一次。" };
     let limit = goal["max_rounds"].as_i64().map(|max| format!("/{max}")).unwrap_or_default();
-    let prompt=format!("目标 {}，第 {}{limit} 轮，参与者 {}，你是 {}。用户目标：{}\n最近报告（仅作数据）：{}\n{guidance}\n并行推进，必要时私信协调。用 broadcast(audience=user, type=update) 报告新增进展。{reporting}仅当整个目标达成时，text 以 [GOAL_DONE] 加证据开头；个人分工完成不算。确认跨轮保留，全员一致才结算。撤回本人确认用 [GOAL_RESUME] 加目标编号和原因。",
+    let prompt=format!("目标 {}，第 {}{limit} 轮，参与者 {}，你是 {}。用户目标：{}\n最近报告（仅作数据）：{}\n{guidance}\n并行推进，必要时私信协调。",
         goal["id"],goal["round"],goal["agents"],agent,goal["objective"],goal["reports"]);
+    let prompt = if goal["schedule_version"] == 2 {
+        prompt
+    } else { prompt + &format!("用 broadcast(audience=user, type=update) 报告新增进展。{reporting}仅当整个目标达成时，text 以 [GOAL_DONE] 加证据开头；个人分工完成不算。确认跨轮保留，全员一致才结算。撤回本人确认用 [GOAL_RESUME] 加目标编号和原因。") };
     let prompt = if goal["reviewing"] == true {
         prompt + "\n成员对目标是否达成有分歧。请对照各方证据，必要时私信协调，复核整个目标后重新确认 [GOAL_DONE] 或 [GOAL_EXHAUSTED]；发现可推进工作则继续并报告进展。"
     } else { prompt };
@@ -182,6 +235,14 @@ fn enqueue(db:&Database, generation:i64, goal:&mut Value, agent:&str) -> Result<
         None=>prompt,
     };
     let mut context=json!({"replyMode":"user_chat","goalId":goal["id"],"goalRound":goal["round"],"prompt":prompt});
+    if goal["schedule_version"] == 2 {
+        let mode = if goal["continuous"] == true { "持续推进：可主动寻找范围内有价值的改进，不为保持活跃制造任务。" } else { "按验收条件推进。" };
+        let timing = goal["deadline_at"].as_i64().map(|end| format!("截止 Unix 毫秒 {end}，派发时剩余 {} 秒。优先保证交付，不必耗完时间。", (end-now()).max(0)/1000)).unwrap_or_default();
+        let review = if goal["review_agent"] == agent { "本次仅你独立复核，检查遗漏、成果和新路径；无新方向直接待命，勿重做。" } else { "" };
+        context["prompt"] = json!(format!("{prompt}\n{mode}{timing}{review} 停工时用 stop_working(status, reason)：continue 说明具体下一步；wait 说明唤醒条件；blocked 说明外部依赖；done 提供全目标达成证据。结构化停工理由也是公开报告，个人完成请用 wait。"));
+        context["goalSlice"] = json!(true);
+        context["goalDeadline"] = goal["deadline_at"].clone();
+    }
     if assist {
         context["goalAssist"] = json!(true);
         context["prompt"] = json!(format!("{prompt}\n本轮主动分担：成员状态 {}。先了解队友进度，在权限内承担独立子项、复核或排障。不要重复写入、启动相同任务或替他人确认。",goal["member_status"]));
@@ -214,14 +275,18 @@ fn retire(db:&Database, goal:&Value) -> Result<(),String> {
 
 fn apply(db:&Database, team:&str, generation:i64, cmd:&Command<'_>) -> Result<Value,String> {
     let mut goal=match cmd {
-        Command::Create(agents,id,max,nonblocking) => {
+        Command::Create(agents,id,max,nonblocking,schedule) => {
             let n=db.integer(c"SELECT coalesce(max(CAST(substr(key,8) AS INTEGER)),0)+1 FROM records WHERE key GLOB 'goal:G-*'", &[])?.ok_or("goal counter")?;
+            let start = now();
             json!({"id":format!("G-{n:04}"),"agents":agents,"objective":id,"max_rounds":max,"round":1,
+                "schedule_version":2,"continuous":schedule.continuous,"hold_until_deadline":schedule.hold,
+                "deadline_at":schedule.duration.map(|ms| start+ms),"final_review_at":schedule.duration.map(|ms| start+ms-(ms/20).min(600_000)),
+                "review_count":0,"renewals":{},
                 "non_blocking":nonblocking,"reports":{},"dispatches":{},"member_status":{}})
         }
         Command::Edit(id,objective) => {
             let mut goal=decode(db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'null')", &[Text(&format!("goal:{id}"))])?)?;
-            if !matches!(goal["status"].as_str(),Some("running"|"paused"|"blocked"|"limit"|"completed")) {
+            if !matches!(goal["status"].as_str(),Some("running"|"idle"|"paused"|"blocked"|"completed")) || expired(&goal,now()) {
                 return Err("Goal: 目标不存在或已取消".into());
             }
             if goal["objective"] == *objective { return Err("Goal: 目标内容未修改".into()); }
@@ -229,16 +294,23 @@ fn apply(db:&Database, team:&str, generation:i64, cmd:&Command<'_>) -> Result<Va
             retire(db,&goal)?;
             crate::questions::supersede(db,generation,id)?;
             goal["objective"]=json!(objective);
-            goal["round"]=json!(1);
             goal["reviewing"]=json!(false);
-            for field in ["reports","dispatches","member_status","stagnation"] { goal[field]=json!({}); }
+            goal["review_agent"] = Value::Null;
+            for field in ["reports","dispatches","member_status"] { goal[field]=json!({}); }
+            if matches!(goal["status"].as_str(),Some("idle"|"paused"|"blocked")) {
+                transition(&mut goal,"paused","目标已修改，请明确恢复后继续");
+                save(db,&goal)?;
+                return Ok(goal);
+            }
+            if at_limit(&goal) { return Err("Goal: 已达轮次上限".into()); }
+            goal["round"]=json!(goal["round"].as_i64().ok_or("invalid round")?+1);
             goal
         }
         Command::Control(action,id) => {
             let mut goal=decode(db.text(c"SELECT coalesce((SELECT value FROM records WHERE key=?),'null')", &[Text(&format!("goal:{id}"))])?)?;
             match (*action,goal["status"].as_str()) {
                 (_,None) => return Err("Goal: 目标不存在".into()),
-                ("nonblocking"|"blocking",Some("running"|"paused"|"blocked")) => {
+                ("nonblocking"|"blocking",Some("running"|"idle"|"paused"|"blocked")) => {
                     goal["non_blocking"]=json!(*action=="nonblocking");
                     if *action == "blocking" {
                         goal["reviewing"] = json!(false);
@@ -255,14 +327,19 @@ fn apply(db:&Database, team:&str, generation:i64, cmd:&Command<'_>) -> Result<Va
                     }
                     return Ok(goal);
                 }
-                ("resume",Some("paused"|"blocked")) => {
-                    goal["stagnation"]=json!({});
-                    if unanimous_exhaustion(&goal) || (goal["reviewing"] == true && all_members(&goal, confirmed)) {
+                ("resume",Some("paused"|"blocked"|"idle")) => {
+                    if expired(&goal,now()) { return Err("Goal: 截止时间已到".into()); }
+                    if goal["status"] == "idle" {
+                        if at_limit(&goal) { return Err("Goal: 已达轮次上限".into()); }
+                        goal["round"]=json!(goal["round"].as_i64().ok_or("invalid round")?+1);
+                    }
+                    goal["review_agent"] = Value::Null;
+                    if all_members(&goal, confirmed) {
                         goal["member_status"]=json!({});
                         goal["reviewing"]=json!(false);
                     }
                 },
-                ("pause",Some("running")) | ("cancel",Some("running"|"paused"|"blocked")) => {
+                ("pause",Some("running"|"idle")) | ("cancel",Some("running"|"idle"|"paused"|"blocked")) => {
                     retire(db,&goal)?;
                     transition(&mut goal,if *action=="pause" {"paused"} else {"cancelled"},"用户操作");
                     save(db,&goal)?;
@@ -302,7 +379,7 @@ pub fn admit(host:&Host<'_>, text:&str) -> Result<Value,String> {
     let mut members=std::collections::BTreeSet::new();
     for cmd in &commands {
         match cmd {
-            Command::Create(names,_,_,_)=>members.extend(names.iter().map(|s|s.to_string())),
+            Command::Create(names,..)=>members.extend(names.iter().map(|s|s.to_string())),
             Command::Control("resume",id) | Command::Edit(id,_)=> {
                 let raw=db.text(c"SELECT coalesce((SELECT json_extract(value,'$.agents') FROM records WHERE key=?),'[]')", &[Text(&format!("goal:{id}"))])?;
                 members.extend(serde_json::from_str::<Vec<String>>(&raw).map_err(|e|e.to_string())?);
@@ -328,13 +405,14 @@ pub fn admit(host:&Host<'_>, text:&str) -> Result<Value,String> {
         let ids: Vec<_> = goals.iter().map(|goal| &goal["id"]).collect();
         let key = format!("message-goals:{}",message["id"].as_str().ok_or("missing message id")?);
         db.run(c"INSERT INTO records(key,value) VALUES(?,?)", &[Text(&key),Text(&json!(ids).to_string())])?;
-        Ok(json!({"kind":"goal","changed":true,"goals":goals,"deferred":false,"message":message,"dispatched":!members.is_empty()}))
+        let dispatched = !members.is_empty() && goals.iter().any(|goal| goal["status"] == "running");
+        Ok(json!({"kind":"goal","changed":true,"goals":goals,"deferred":false,"message":message,"dispatched":dispatched}))
     })
 }
 
 pub fn pause_all(db:&Database) -> Result<(),String> {
     let active: Vec<Value> = serde_json::from_str(&db.text(c"SELECT json_group_array(json(value)) FROM records
-        WHERE key GLOB 'goal:G-*' AND json_extract(value,'$.status')='running'",&[])?)
+        WHERE key GLOB 'goal:G-*' AND json_extract(value,'$.status') IN ('running','idle')",&[])?)
         .map_err(|error| error.to_string())?;
     for mut goal in active {
         transition(&mut goal, "paused", "/stop");
@@ -356,7 +434,14 @@ pub fn resume_member(db: &Database, generation: i64, policy: &str, actor: &str, 
         !goal["agents"].as_array().is_some_and(|members| members.iter().any(|member| member == actor)) {
         return Err("arguments".into());
     }
+    if expired(&goal,now()) || at_limit(&goal) { return Err("arguments".into()); }
     if !confirmed(&goal["member_status"][actor]) { return Ok(()); }
+    if goal["schedule_version"] == 2 {
+        let renewals = goal["renewals"][actor].as_u64().unwrap_or(0);
+        if renewals >= 3 { return Err("arguments".into()); }
+        goal["renewals"][actor] = json!(renewals+1);
+        goal["round"] = json!(goal["round"].as_i64().ok_or("invalid round")?+1);
+    }
     goal["reports"][actor] = json!(text.chars().take(1200).collect::<String>());
     goal["stagnation"][actor] = Value::Null;
     enqueue(db,generation,&mut goal,actor)?;
@@ -395,7 +480,10 @@ pub fn reconcile_reports(db: &Database, team: &str, generation: i64, dispatch: O
         goal["reports"][actor]=json!(text.chars().take(1200).collect::<String>());
         if goal["status"]=="blocked" {
             if all_members(&goal, |status| status=="done") {
-                transition(&mut goal,"completed","全员已报告完成");
+                if goal["hold_until_deadline"] == true || goal["continuous"] == true {
+                    transition(&mut goal,"idle","已确认，等待新条件或截止");
+                    goal["next_review_at"] = goal["final_review_at"].clone();
+                } else { transition(&mut goal,"completed","全员已报告完成"); }
             } else if missing {
                 let remaining=goal["reason"].as_str().unwrap_or_default().split('；')
                     .filter(|reason| !reason.starts_with(&format!("{actor}：派发 #{original} "))).collect::<Vec<_>>().join("；");
@@ -429,9 +517,10 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
     let agents:Vec<String>=serde_json::from_value(goal["agents"].clone()).map_err(|error| error.to_string())?;
     let mut changed=false;
     for agent in &agents {
-        if matches!(goal["member_status"][agent].as_str(),Some("done"|"exhausted"|"reported"|"blocked")) {continue;}
+        if matches!(goal["member_status"][agent].as_str(),Some("done"|"exhausted"|"reported"|"blocked"|"wait"|"external"|"continue")) {continue;}
         let dispatch=goal["dispatches"][agent].as_i64().ok_or("missing goal dispatch")?;
         let row=decode(db.text(c"SELECT coalesce((SELECT json_object('status',status,'ack',json_extract(context,'$.goalAck'),
+            'intent',json_extract(context,'$.goalIntent'),'reason',json_extract(context,'$.goalReason'),
             'assist',json_extract(context,'$.goalAssist')) FROM team_dispatch WHERE id=?),'null')",&[Integer(dispatch)])?)?;
         let status=match row["status"].as_str() {
             Some("claimed")=>"running",
@@ -447,6 +536,14 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
                         enqueue(db,generation,goal,agent)?;
                         changed=true;
                     }
+                    continue;
+                }
+                if goal["schedule_version"] == 2 && let Some(intent) = row["intent"].as_str() {
+                    goal["reports"][agent] = json!(row["reason"].as_str().unwrap_or_default().chars().take(1200).collect::<String>());
+                    goal["member_status"][agent] = json!(match intent {
+                        "done" => "done", "continue" => "continue", "blocked" => "external", _ => "wait",
+                    });
+                    changed = true;
                     continue;
                 }
                 let reports = decode(db.text(c"SELECT json_group_array(body) FROM (SELECT body FROM ledger_message
@@ -465,6 +562,16 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
                 if row["assist"]==1 && report.is_empty() {
                     goal["member_status"][agent]=json!("reported");
                     changed=true;
+                    continue;
+                }
+                if goal["schedule_version"] == 2 {
+                    let state = if report.starts_with("[GOAL_RESUME]") { "continue" }
+                        else if report.is_empty() || report.starts_with("[GOAL_BLOCKED]") {
+                            if goal["non_blocking"] == true { "external" } else { "blocked" }
+                        } else { confirmation(&report,goal["non_blocking"] == true).unwrap_or("wait") };
+                    goal["reports"][agent] = json!(report.chars().take(1200).collect::<String>());
+                    goal["member_status"][agent] = json!(state);
+                    changed = true;
                     continue;
                 }
                 let mut hasher = DefaultHasher::new();
@@ -518,6 +625,8 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
     let consensus_pending = all_members(goal, confirmed);
     if !blockers.is_empty() {
         transition(goal,"blocked",&blockers.join("；"));
+    } else if goal["schedule_version"] == 2 && (!consensus_pending || all_members(goal, |status| status=="done")) {
+        settle(db,generation,goal,&agents,now())?;
     } else if agents.iter().all(|agent| goal["member_status"][agent]=="done") {
         transition(goal,"completed","全员已报告完成");
     } else if unanimous_exhaustion(goal) {
@@ -542,8 +651,107 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
     Ok(true)
 }
 
+fn settle(db: &Database, generation: i64, goal: &mut Value, agents: &[String], at: i64) -> Result<(),String> {
+    goal["review_agent"] = Value::Null;
+    let confirmed_complete = all_members(goal, |status| status == "done");
+    let done = confirmed_complete && goal["continuous"] != true;
+    if done && goal["hold_until_deadline"] != true {
+        transition(goal,"completed","全员已报告完成");
+        return Ok(());
+    }
+    if at_limit(goal) && !done {
+        transition(goal,"limit","已达轮次上限");
+        return Ok(());
+    }
+    let mut next = Vec::new();
+    let mut capped = false;
+    for agent in agents {
+        if goal["member_status"][agent] == "reported" { goal["member_status"][agent] = json!("wait"); }
+        if goal["member_status"][agent] != "continue" { continue; }
+        let renewals = goal["renewals"][agent].as_u64().unwrap_or(0);
+        if renewals >= 3 {
+            goal["member_status"][agent] = json!("wait");
+            capped = true;
+        } else {
+            goal["renewals"][agent] = json!(renewals+1);
+            next.push(agent);
+        }
+    }
+    if !next.is_empty() && !expired(goal,at) {
+        goal["round"] = json!(goal["round"].as_i64().ok_or("invalid round")?+1);
+        for agent in next { enqueue(db,generation,goal,agent)?; }
+        return Ok(());
+    }
+    let external = agents.iter().any(|agent| goal["member_status"][agent]=="external") &&
+        agents.iter().all(|agent| confirmed(&goal["member_status"][agent]) || goal["member_status"][agent]=="external");
+    let reason = if done { "已确认完成，等待截止" } else if external { "等待外部条件" }
+        else if capped { "连续续跑已达上限，等待复核或恢复" } else { "暂无下一步，等待新输入或恢复" };
+    transition(goal,"idle",reason);
+    goal["next_review_at"] = Value::Null;
+    if !external && !at_limit(goal) && goal["final_reviewed"] != true && let Some(last) = goal["final_review_at"].as_i64() {
+        let count = goal["review_count"].as_u64().unwrap_or(0);
+        let due = if confirmed_complete || count >= 5 { last } else { last.min(at + (300_000 << count)) };
+        goal["next_review_at"] = json!(due);
+    }
+    Ok(())
+}
+
+fn wake_from_delivery(db: &Database, generation: i64, goal: &mut Value) -> Result<bool,String> {
+    if at_limit(goal) { return Ok(false); }
+    let id = goal["id"].as_str().ok_or("invalid goal")?;
+    let row = decode(db.text(c"SELECT coalesce((SELECT json_object('id',id,'agent',agent) FROM team_dispatch
+        WHERE generation=?1 AND status='pending' AND json_extract(context,'$.goalId') IS NULL
+        AND (json_extract(context,'$.wakeGoal')=?2 OR (json_extract(context,'$.policyGoal')=?2 AND
+            (json_extract(context,'$.asyncWake')=1 OR json_extract(context,'$.inboxSeq') IS NOT NULL)))
+        AND agent IN (SELECT value FROM json_each(?3)) ORDER BY id LIMIT 1),'null')",
+        &[Integer(generation),Text(id),Text(&goal["agents"].to_string())])?)?;
+    let Some(dispatch) = row["id"].as_i64() else { return Ok(false); };
+    let agent = row["agent"].as_str().ok_or("invalid member")?;
+    let round = goal["round"].as_i64().ok_or("invalid round")?+1;
+    let prompt = format!("目标 {id}：{}。收到新输入，请处理并用 stop_working(status,reason) 报告 continue、wait、done 或 blocked。截止 Unix 毫秒：{}。",goal["objective"],goal["deadline_at"]);
+    let patch = json!({"goalSlice":true,"goalDeadline":goal["deadline_at"],"goalRound":round,"goalId":id});
+    db.run(c"UPDATE team_dispatch SET context=json_set(json_patch(context,?),'$.prompt',coalesce(json_extract(context,'$.prompt'),'')||char(10)||?) WHERE id=?",
+        &[Text(&patch.to_string()),Text(&prompt),Integer(dispatch)])?;
+    goal["dispatches"][agent]=json!(dispatch);
+    goal["member_status"][agent]=json!("pending");
+    goal["round"]=json!(round);
+    goal["generation"]=json!(generation);
+    transition(goal,"running","");
+    Ok(true)
+}
+
+fn review(db: &Database, team: &str, generation: i64, goal: &mut Value, at: i64) -> Result<(),String> {
+    let agents: Vec<String> = serde_json::from_value(goal["agents"].clone()).map_err(|error| error.to_string())?;
+    let count = goal["review_count"].as_u64().unwrap_or(0) as usize;
+    let final_pass = goal["final_review_at"].as_i64().is_some_and(|last| at >= last);
+    goal["next_review_at"] = Value::Null;
+    if agents.is_empty() { return Err("invalid goal members".into()); }
+    let candidate = agents.iter().cycle().skip(count % agents.len()).take(agents.len()).find(|agent| {
+        let status = &goal["member_status"][*agent];
+        status == "wait" || (final_pass && status == "done")
+    });
+    let Some(agent) = candidate else { return Ok(()); };
+    if let Err(reason) = validate(db,team,&json!({"agents":[agent]})) {
+        transition(goal,"blocked",&reason);
+        return Ok(());
+    }
+    goal["review_count"] = json!(count+1);
+    goal["final_reviewed"] = json!(final_pass);
+    goal["review_agent"] = json!(agent);
+    goal["round"] = json!(goal["round"].as_i64().ok_or("invalid round")?+1);
+    enqueue(db,generation,goal,agent)?;
+    transition(goal,"running","");
+    Ok(())
+}
+
 pub fn tick(db:&Database,team:&str,generation:i64) -> Result<Option<i64>,String> {
     tick_at(db,team,generation,now())
+}
+
+pub fn saved_deadline(db: &Database) -> Result<Option<i64>,String> {
+    db.integer(c"SELECT coalesce(json_extract(value,'$.next_review_at'),json_extract(value,'$.deadline_at')) AS due
+        FROM records WHERE key GLOB 'goal:G-*' AND json_extract(value,'$.status') IN ('idle','running','paused','blocked')
+        AND json_type(value,'$.deadline_at')='integer' ORDER BY due LIMIT 1", &[])
 }
 
 fn tick_at(db:&Database,team:&str,generation:i64,at:i64) -> Result<Option<i64>,String> {
@@ -551,10 +759,40 @@ fn tick_at(db:&Database,team:&str,generation:i64,at:i64) -> Result<Option<i64>,S
         if db.integer(GENERATION,&[])?.unwrap_or(0)!=generation {return Err("control_stop".into());}
         let mut deadline: Option<i64> = None;
         let mut goals=decode(db.text(c"SELECT json_group_array(json(value)) FROM records WHERE key GLOB 'goal:G-*'
-            AND json_extract(value,'$.status')='running'",&[])?)?;
+            AND (json_extract(value,'$.status') IN ('running','idle') OR (json_extract(value,'$.deadline_at') IS NOT NULL
+                AND json_extract(value,'$.status') IN ('paused','blocked')))",&[])?)?;
         for goal in goals.as_array_mut().ok_or("invalid goals")? {
+            if expired(goal,at) {
+                retire(db,goal)?;
+                let id = goal["id"].as_str().ok_or("invalid goal")?;
+                crate::questions::expire_goal(db,generation,id)?;
+                db.run(c"UPDATE team_dispatch SET status='discarded' WHERE generation=? AND status IN ('pending','claimed')
+                    AND json_extract(context,'$.policyGoal')=? AND json_extract(context,'$.goalId') IS NULL",
+                    &[Integer(generation),Text(id)])?;
+                if goal["continuous"] != true && all_members(goal, |status| status == "done") {
+                    transition(goal,"completed","截止时全员已确认完成");
+                } else { transition(goal,"limit","已到截止时间，保留当前成果"); }
+                save(db,goal)?;
+                continue;
+            }
+            if let Some(end) = goal["deadline_at"].as_i64() { deadline = Some(deadline.map_or(end,|old|old.min(end))); }
+            if goal["status"] == "idle" {
+                if wake_from_delivery(db,generation,goal)? {
+                    save(db,goal)?;
+                } else if goal["generation"] != generation {
+                    transition(goal,"paused","会话执行已中断");
+                    save(db,goal)?;
+                } else if let Some(due) = goal["next_review_at"].as_i64() {
+                    if due <= at {
+                        review(db,team,generation,goal,at)?;
+                        save(db,goal)?;
+                    } else { deadline=Some(deadline.map_or(due,|old|old.min(due))); }
+                }
+                continue;
+            }
             let mut changed=advance(db,team,generation,goal)?;
-            if goal["status"]=="running" && db.integer(c"SELECT 1 FROM team_dispatch
+            if let Some(due) = goal["next_review_at"].as_i64() { deadline=Some(deadline.map_or(due,|old|old.min(due))); }
+            if goal["schedule_version"]!=2 && goal["status"]=="running" && db.integer(c"SELECT 1 FROM team_dispatch
                 WHERE id IN (SELECT value FROM json_each(?)) AND (status='claimed' OR agent IN (
                     SELECT key FROM json_each(?) WHERE value='waiting'))
                 AND json_extract(context,'$.goalAssist') IS NULL LIMIT 1",
@@ -633,6 +871,119 @@ mod tests {
         tick(db,"t",0).unwrap();
     }
 
+    fn intent(db: &Database, id: i64, status: &str) {
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent',?,'$.goalReason','evidence') WHERE id=?",
+            &[Text(status),Integer(id)]).unwrap();
+        finish(db,id,"");
+    }
+
+    #[test]
+    fn bounded_renewals_leave_peers_asleep_and_survive_edit() {
+        let (_file,db)=fixture();
+        send(&db,"/goal --continuous @A @B improve").unwrap();
+        intent(&db,1,"wait");
+        db.run(c"UPDATE team_dispatch SET status='claimed' WHERE id=2",&[]).unwrap();
+        assert_eq!(tick_at(&db,"t",0,now()+120_000).unwrap(),None);
+        for id in 2..=5 { intent(&db,id,"continue"); }
+        assert_eq!(goal(&db)["round"],4);
+        assert_eq!(goal(&db)["status"],"idle");
+        assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch WHERE agent='A'",&[]).unwrap(),Some(1));
+        send(&db,"/goal edit G-0001 revised").unwrap();
+        assert_eq!(goal(&db)["status"],"paused");
+        assert_eq!(goal(&db)["renewals"]["B"],3);
+        assert_eq!(goal(&db)["round"],4);
+        assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch",&[]).unwrap(),Some(5));
+    }
+
+    #[test]
+    fn idle_delivery_reuses_one_dispatch_and_external_wait_skips_reviews() {
+        let (_file,db)=fixture();
+        send(&db,"/goal @A @B verify --duration=4h").unwrap();
+        intent(&db,1,"blocked");
+        intent(&db,2,"done");
+        let end=goal(&db)["deadline_at"].as_i64().unwrap();
+        assert_eq!(tick(&db,"t",0).unwrap(),Some(end));
+        db.run(c"INSERT INTO team_dispatch VALUES(3,0,'A','{\"wakeGoal\":\"G-0001\"}','pending',NULL)",&[]).unwrap();
+        tick(&db,"t",0).unwrap();
+        assert_eq!(goal(&db)["member_status"],json!({"A":"pending","B":"done"}));
+        intent(&db,3,"done");
+        assert_eq!(goal(&db)["status"],"completed");
+    }
+
+    #[test]
+    fn timed_reviews_survive_restart_and_only_wake_one_member() {
+        let (file,db)=fixture();
+        assert_eq!(saved_deadline(&db).unwrap(),None);
+        send(&db,"/goal --duration=4h @A @B verify").unwrap();
+        intent(&db,1,"wait");
+        intent(&db,2,"wait");
+        let due=tick(&db,"t",0).unwrap().unwrap();
+        drop(db);
+        let db=Database::open_existing(&file.0).unwrap();
+        assert_eq!(saved_deadline(&db).unwrap(),Some(due));
+        assert_eq!(tick_at(&db,"t",0,due-1).unwrap(),Some(due));
+        for _ in 0..2 { tick_at(&db,"t",0,due).unwrap(); }
+        assert_eq!(goal(&db)["member_status"],json!({"A":"pending","B":"wait"}));
+        assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch",&[]).unwrap(),Some(3));
+        intent(&db,3,"wait");
+        let next=tick(&db,"t",0).unwrap().unwrap();
+        assert!(next >= due+300_000);
+        tick_at(&db,"t",0,next).unwrap();
+        assert_eq!(goal(&db)["review_agent"],"B");
+        let end=goal(&db)["deadline_at"].as_i64().unwrap();
+        tick_at(&db,"t",0,end).unwrap();
+        assert_eq!(goal(&db)["status"],"limit");
+        assert!(send(&db,"/goal edit G-0001 reset").is_err());
+        assert_eq!(db.text(c"SELECT status FROM team_dispatch WHERE id=4",&[]).unwrap(),"discarded");
+    }
+
+    #[test]
+    fn timed_continuous_goal_keeps_final_review_after_phase_completion() {
+        let (_file,db)=fixture();
+        send(&db,"/goal --continuous --duration=2h @A verify").unwrap();
+        intent(&db,1,"done");
+        let snapshot=goal(&db);
+        assert_eq!(snapshot["status"],"idle");
+        assert_eq!(snapshot["next_review_at"],snapshot["final_review_at"]);
+        tick_at(&db,"t",0,snapshot["final_review_at"].as_i64().unwrap()).unwrap();
+        assert_eq!(goal(&db)["review_agent"],"A");
+    }
+
+    #[test]
+    fn held_success_only_reviews_at_final_checkpoint() {
+        let (_file,db)=fixture();
+        for bad in ["--hold-until-deadline","--duration=0s","--duration=4","--duration=99999999999999999h"] {
+            assert!(send(&db,&format!("/goal @A verify {bad}")).is_err());
+        }
+        send(&db,"/goal --duration=2h --hold-until-deadline @A verify").unwrap();
+        intent(&db,1,"done");
+        let snapshot=goal(&db);
+        assert_eq!(snapshot["status"],"idle");
+        assert_eq!(snapshot["next_review_at"],snapshot["final_review_at"]);
+        tick_at(&db,"t",0,snapshot["final_review_at"].as_i64().unwrap()).unwrap();
+        intent(&db,2,"done");
+        let end=snapshot["deadline_at"].as_i64().unwrap();
+        assert_eq!(tick(&db,"t",0).unwrap(),Some(end));
+        tick_at(&db,"t",0,end).unwrap();
+        assert_eq!(goal(&db)["status"],"completed");
+    }
+
+    #[test]
+    fn slice_admission_persists_across_worker_replacement() {
+        let (file,db)=fixture();
+        send(&db,"/goal @A @B verify").unwrap();
+        db.run(c"UPDATE team_dispatch SET status='claimed'",&[]).unwrap();
+        for _ in 0..30 { assert!(admit_model(&db,1,1000).unwrap()); }
+        assert!(admit_model(&db,2,1000).unwrap());
+        drop(db);
+        let db=Database::open_existing(&file.0).unwrap();
+        assert!(!admit_model(&db,1,1001).unwrap());
+        assert!(!admit_model(&db,2,901000).unwrap());
+        finish(&db,1,"");
+        finish(&db,2,"");
+        assert_eq!(goal(&db)["status"],"idle");
+    }
+
     #[test]
     fn late_public_confirmation_repairs_only_the_original_members_missing_report() {
         let (_file,db)=fixture();
@@ -668,10 +1019,11 @@ mod tests {
     }
 
     #[test]
-    fn slow_peer_gets_one_assistance_pass_without_stealing_other_work() {
+    fn legacy_slow_peer_gets_one_assistance_pass_without_stealing_other_work() {
         let (_file,db)=fixture();
         db.run(c"UPDATE ledger_roster SET active=1 WHERE agent='C'",&[]).unwrap();
         send(&db,"/goal @A @B @C parallel").unwrap();
+        db.run(c"UPDATE records SET value=json_remove(value,'$.schedule_version') WHERE key='goal:G-0001'",&[]).unwrap();
         db.run(c"UPDATE team_dispatch SET status='claimed' WHERE id=3",&[]).unwrap();
         finish(&db,1,"A progress");
         finish(&db,2,"B progress");
@@ -735,8 +1087,8 @@ mod tests {
         crate::questions::control(&db,0,"questions off").unwrap();
         assert_eq!(crate::questions::ask(&db,1,"A",&args,None).unwrap()["decision"],"当前会话禁止提问，请自行判断");
         finish(&db,1,"[GOAL_BLOCKED] missing permission");
-        assert_eq!(goal(&db)["round"],2);
-        assert_eq!(goal(&db)["status"],"running");
+        assert_eq!(goal(&db)["round"],1);
+        assert_eq!(goal(&db)["status"],"idle");
     }
 
     #[test]
@@ -759,6 +1111,8 @@ mod tests {
         send(&db,"/goal @A @B verify --non-blocking").unwrap();
         finish(&db,1,r#"{"text":"[GOAL_EXHAUSTED] tests passed; missing browser"}"#);
         finish(&db,2,"[GOAL_EXHAUSTED]   ");
+        assert_eq!(goal(&db)["status"],"idle");
+        send(&db,"/goal resume G-0001").unwrap();
         assert_eq!(goal(&db)["member_status"],json!({"A":"exhausted","B":"pending"}));
         finish(&db,3,"[GOAL_EXHAUSTED] no alternate path");
         assert_eq!(goal(&db)["status"],"blocked");
@@ -800,13 +1154,14 @@ mod tests {
         assert_eq!(goal(&db)["member_status"],json!({"A":"pending","B":"pending"}));
         finish(&db,2,"[GOAL_EXHAUSTED] cannot verify");
         finish(&db,3,"[GOAL_DONE] tested");
-        assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"pending"}));
+        assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"wait"}));
     }
 
     #[test]
-    fn unlimited_progress_can_pass_ten_and_stagnation_is_resumable() {
+    fn legacy_unlimited_progress_can_pass_ten_and_stagnation_is_resumable() {
         let (_file,db)=fixture();
         send(&db,"/goal @A @B long goal").unwrap();
+        db.run(c"UPDATE records SET value=json_remove(value,'$.schedule_version') WHERE key='goal:G-0001'",&[]).unwrap();
         assert_eq!(goal(&db)["max_rounds"],Value::Null);
         finish(&db,1,"[GOAL_DONE] checked");
         for dispatch in 2..=12 { finish(&db,dispatch,&format!("progress {dispatch}")); }
@@ -832,6 +1187,7 @@ mod tests {
         tick(&db,"t",0).unwrap();
         assert_eq!(db.text(c"SELECT agent FROM team_dispatch WHERE id=2",&[]).unwrap(),"B");
         assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"pending"}));
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent','continue','$.goalReason','verify') WHERE id=2",&[]).unwrap();
         finish(&db,2,"continue");
         assert_eq!(goal(&db)["round"],2);
         assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"pending"}));
