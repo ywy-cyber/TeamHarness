@@ -272,6 +272,7 @@ fn write_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resu
         authorize_tool(host, dispatch, actor, "write")?;
         check_file_target(host,relative)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
+        crate::storage::check(root.path())?;
         let bytes = if permission::effective(host)? == policy::Mode::FullAccess {
             full_access::write(root.path(), relative, content.as_bytes())?
         } else {
@@ -296,6 +297,7 @@ fn edit_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
         authorize_tool(host, dispatch, actor, "edit")?;
         check_file_target(host,relative)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
+        crate::storage::check(root.path())?;
         let full = permission::effective(host)? == policy::Mode::FullAccess;
         let original = if full {
             full_access::read(root.path(), relative)?
@@ -321,10 +323,11 @@ fn exec_tool(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value) -> Resul
         result => result?,
     };
     let mut sample = Instant::now();
+    let mut monitor = crate::memory::Monitor::default();
     loop {
         let exceeded = if Instant::now() >= sample {
             sample = Instant::now() + crate::memory::SAMPLE_INTERVAL;
-            !host.memory.watch(std::iter::once(pending.pid())).is_empty()
+            !host.memory.watch(&mut monitor, std::iter::once(pending.pid()), std::iter::empty()).bash.is_empty()
         } else { false };
         if pending.ready(exceeded) { break; }
         std::thread::sleep(Duration::from_millis(10));
@@ -364,9 +367,12 @@ fn exec_begin(host: &Host<'_>, dispatch: i64, actor: &str, args: &Value, job: Op
         let mode = permission::effective(host)?;
         let root = host.workspace_read.as_ref().ok_or("tool_permission")?;
         let sandboxed = mode == policy::Mode::WorkspaceWrite;
+        crate::storage::check(root.path())?;
         if queued { return Err("memory_limit".into()); }
         let permit = host.memory.bash()?;
-        let mut child = crate::bash::command(mode, root, script)?.stdin(Stdio::null())
+        let mut command = crate::bash::command(mode, root, script)?;
+        host.memory.isolate(&mut command).map_err(|_| "sandbox_unavailable".to_owned())?;
+        let mut child = command.stdin(Stdio::null())
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|_| if sandboxed { "sandbox_unavailable" } else { "exec_failed" }.to_owned())?;
         #[cfg(unix)]
@@ -509,6 +515,7 @@ fn requested_target(tool: &str, args: &Value) -> String {
 /// 把宿主内部的字符串错误收敛到固定错误码集合（与 `main::tool_error_code` 同源语义）。
 fn static_code(error: &str) -> &'static str {
     match error {
+        "disk_pressure" => "disk_pressure",
         "memory_limit" => "memory_limit",
         "arguments" => "arguments",
         "message" => "message",

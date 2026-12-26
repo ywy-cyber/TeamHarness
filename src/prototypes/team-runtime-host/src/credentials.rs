@@ -25,6 +25,10 @@ pub fn apply(command: &mut Command, config: Option<&Path>) {
     if std::env::var_os("TEAMHARNESS_FROZEN_RUNTIME").is_some() {
         command.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
     }
+    command.env_remove("TEAMHARNESS_RESUME");
+    if std::env::var_os("TEAMHARNESS_MEMORY_LIMIT").is_some() {
+        command.env("NODE_OPTIONS", "--max-old-space-size=512 --max-semi-space-size=16");
+    }
 }
 
 #[cfg(test)]

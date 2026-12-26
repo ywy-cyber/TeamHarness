@@ -1199,6 +1199,7 @@ fn serve(file: &Path, binary: &Path, worker: &Path, node: Option<&Path>, approva
                     if let Some(limit) = crate::MEMORY_LIMIT.get() {
                         state["memory_limit_mib"] = json!(limit);
                         state["memory_blocked"] = usage["memory_blocked"].take();
+                        state["worker_resources"] = usage["workers"].take();
                         usage = usage["usage"].take();
                     }
                     state["context_usage"] = usage;

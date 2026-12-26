@@ -29,6 +29,7 @@ const editTool = {
     replacement: {type: 'string'}}, required: ['path', 'old', 'replacement'], additionalProperties: false},
 };
 export function bashError(code) {
+  if (code === 'disk_pressure') return '工作区文件系统空间不足，未执行。请报告阻塞，不要反复重试或删除其他成员的数据。';
   if (code === 'bash_memory_limit') return '命令运行时内存超限，已终止该 Bash 进程组。可能已产生部分效果，请先核对结果，缩小批次或降低并行度后再试。';
   if (code === 'memory_limit') return '内存不足，排队 60 秒超时，命令未启动。请减少并行任务或报告阻塞，不要立即重试。';
   if (code === 'sleep_disabled') return '禁止调用 sleep，整条命令未执行。请直接检查状态，或用 async:true 启动有实际工作的命令，等待完成回执。不要用其他方式空等或反复轮询。';
@@ -108,7 +109,7 @@ export function chatTools({grantedTools, view, request, observed,
           const toolError = code === 'goal_report_required' ? '尚未停止。先用 broadcast（audience=user，type=update，subject 写标题，text 写进展）成功报告当前目标。全目标已达成才在 text 开头写 [GOAL_DONE] 加证据；停工理由和私信不计确认。再同步调用 stop_working。' :
             tool.name === 'stop_working' && code === 'arguments' ? '只传非空 reason，暂停理由会公开。' :
             tool.name === 'update_workspace_prompt' && code === 'tool_permission' ? '只能修改自己的工作规范；仅当前会话指挥官可指定其他在场成员。' :
-            tool.name === 'bash' ? bashError(code) :
+            tool.name === 'bash' || code === 'disk_pressure' ? bashError(code) :
               code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? workspacePath.description :
               tool.name === 'read' && code === 'not_found' ? '工作区路径不存在，请核对相对路径。' :
               tool.name === 'edit' && code === 'edit_mismatch' ? '旧文本未在当前文件中精确匹配一次。请重新读取文件，再选择包含足够上下文的唯一片段。' :

@@ -15,6 +15,7 @@ export function modelFailure(code, duringProvider, toolName) {
     case 'turn_limit':
     case 'context_limit':
     case 'control_stop':
+    case 'memory_wait_timeout':
     case 'network_denied':
     case 'provider_timeout':
     case 'provider_transport_error':
@@ -32,7 +33,7 @@ export function toolFailure(event) {
   const code = details?.code ?? details?.error?.code;
   if (details?.unknown) return 'unknown_outcome';
   if (code === 'arguments' || event.invalidArguments) return 'invalid_tool_arguments';
-  return ['tool_timeout', 'memory_limit', 'bash_memory_limit', 'exec_failed', 'edit_mismatch'].includes(code) ? code : 'tool_error';
+  return ['tool_timeout', 'memory_limit', 'bash_memory_limit', 'disk_pressure', 'exec_failed', 'edit_mismatch'].includes(code) ? code : 'tool_error';
 }
 
 function terminal(status, pending, failure) {

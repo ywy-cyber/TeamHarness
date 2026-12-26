@@ -21,6 +21,32 @@ pub struct Budget {
     bash_limit: u64,
     root: u32,
     directory: PathBuf,
+    pool: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct Actions {
+    pub bash: HashSet<u32>,
+    pub retire: HashSet<u32>,
+    pub kill: Option<u32>,
+    pub fast: bool,
+    pub free: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    previous: Option<(Instant, u64)>,
+}
+
+impl Monitor {
+    fn urgent(&mut self, free: u64) -> bool {
+        let now = Instant::now();
+        self.previous.replace((now, free)).is_some_and(|(at, previous)| {
+            let elapsed = now.duration_since(at);
+            elapsed <= Duration::from_secs(2) && elapsed >= Duration::from_millis(50) &&
+                previous.saturating_sub(free) as f64 > free as f64 * elapsed.as_secs_f64() / 2.0
+        })
+    }
 }
 
 impl Budget {
@@ -44,7 +70,51 @@ impl Budget {
         if (limit != 0 || bash_limit != 0) && !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err("memory_limit requires Linux or macOS".into());
         }
-        Ok(Self { limit, bash_limit: if limit == 0 { bash_limit } else { bash_limit.min(limit) }, root, directory: directory.into() })
+        let pool = std::env::var_os("TEAMHARNESS_JOB_CGROUP").map(PathBuf::from);
+        if let Some(path) = &pool {
+            if !cfg!(target_os = "linux") || limit == 0 || !path.starts_with("/sys/fs/cgroup")
+                || path == Path::new("/sys/fs/cgroup") || path.canonicalize().ok().as_ref() != Some(path)
+                || !std::fs::read_to_string(path.join("memory.max")).ok()
+                    .is_some_and(|max| max.trim().parse::<u64>().is_ok_and(|value| value > 0)) {
+                return Err("TEAMHARNESS_JOB_CGROUP requires a delegated Linux cgroup v2 leaf with finite memory.max and memory_limit".into());
+            }
+            let members = std::fs::read_to_string(path.join("cgroup.procs"))
+                .map_err(|error| format!("cannot inspect job cgroup: {error}"))?;
+            if members.lines().filter_map(|line| line.parse::<u32>().ok())
+                .any(|pid| pid == root || pid == std::process::id()) {
+                return Err("job cgroup must not contain the API or runtime host".into());
+            }
+            std::fs::OpenOptions::new().write(true).open(path.join("cgroup.procs"))
+                .map_err(|error| format!("job cgroup is not writable: {error}"))?;
+        }
+        Ok(Self { limit, bash_limit: if limit == 0 { bash_limit } else { bash_limit.min(limit) }, root, directory: directory.into(), pool })
+    }
+
+    pub fn isolate(&self, command: &mut std::process::Command) -> Result<(), String> {
+        let Some(pool) = &self.pool else { return Ok(()) };
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::process::CommandExt};
+            let procs = std::fs::OpenOptions::new().write(true).open(pool.join("cgroup.procs"))
+                .map_err(|error| format!("job cgroup unavailable: {error}"))?;
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&self, rows: &[Process]) -> Option<Sample> {
+        let mut sample = headroom(self.root, self.limit, rows)?;
+        if let Some(pool) = &self.pool {
+            sample.include(group_sample(pool)?);
+        }
+        Some(sample)
     }
 
     pub fn acquire(&self) -> Result<Permit, String> {
@@ -58,7 +128,7 @@ impl Budget {
     fn admit(&self, cost: u64) -> Result<Permit, String> {
         if self.limit == 0 { return Ok(Permit(None)); }
         self.reserve(cost, || {
-            let sample = headroom(self.root, self.limit, &processes()?)?;
+            let sample = self.sample(&processes()?)?;
             (!self.update_gate(sample)?).then_some(sample.free)
         })
             .map(|file| Permit(Some((file, Instant::now() + SAMPLE_INTERVAL))))
@@ -93,7 +163,7 @@ impl Budget {
     }
 
     pub fn blocked(&self) -> bool {
-        self.limit != 0 && processes().and_then(|rows| headroom(self.root, self.limit, &rows))
+        self.limit != 0 && processes().and_then(|rows| self.sample(&rows))
             .and_then(|sample| self.update_gate(sample)).unwrap_or(true)
     }
 
@@ -101,7 +171,7 @@ impl Budget {
         if self.limit == 0 { return None; }
         let rows = processes()?;
         let rss = tree_bytes(self.root, rows.iter().map(|row| (row.pid, row.parent, row.kib)))?;
-        let state = match headroom(self.root, self.limit, &rows).and_then(|sample| self.update_gate(sample)) {
+        let state = match self.sample(&rows).and_then(|sample| self.update_gate(sample)) {
             Some(false) => "开放",
             Some(true) => "暂停",
             None => "未知",
@@ -110,49 +180,80 @@ impl Budget {
             rss / MIB, self.limit / MIB, 100.0 * rss as f64 / self.limit as f64))
     }
 
-    fn claim_pressure_action(&self) -> bool {
+    fn claim_pressure_action(&self, interval: Duration) -> bool {
         use std::io::Write;
         let path = self.directory.join(".teamharness-memory-pressure.lock");
         let Ok(mut lock) = crate::operations::lease(&path) else { return false };
         let Ok(metadata) = lock.metadata() else { return false };
         if metadata.len() != 0 && metadata.modified().ok().and_then(|time| time.elapsed().ok())
-            .is_some_and(|elapsed| elapsed < SAMPLE_INTERVAL) {
+            .is_some_and(|elapsed| elapsed < interval) {
             return false;
         }
         lock.write_all(b"1").is_ok()
     }
 
-    pub fn watch(&self, pids: impl Iterator<Item = u32>) -> HashSet<u32> {
-        if self.limit == 0 && self.bash_limit == 0 { return HashSet::new(); }
+    pub fn watch(&self, monitor: &mut Monitor, pids: impl Iterator<Item = u32>,
+        workers: impl Iterator<Item = (u32, bool)>) -> Actions {
+        let actions = Actions::default();
+        if self.limit == 0 && self.bash_limit == 0 { return actions; }
         let mut pids = pids.peekable();
-        if self.limit == 0 && pids.peek().is_none() { return HashSet::new(); }
+        if self.limit == 0 && pids.peek().is_none() { return actions; }
         let Some(rows) = processes() else {
             eprintln!("memory watchdog: process sample unavailable");
-            return HashSet::new();
+            return actions;
         };
-        let pressure = self.limit != 0 && headroom(self.root, self.limit, &rows)
-            .is_some_and(|sample| {
-                self.update_gate(sample);
-                sample.free < 64 * MIB
-            });
-        if !pressure && self.bash_limit == 0 { return HashSet::new(); }
-        let mut exceeded = HashSet::new();
+        let sample = (self.limit != 0).then(|| self.sample(&rows)).flatten();
+        if let Some(sample) = sample { self.update_gate(sample); }
+        self.decide(monitor, sample, &rows, pids, workers)
+    }
+
+    fn decide(&self, monitor: &mut Monitor, sample: Option<Sample>, rows: &[Process],
+        pids: impl Iterator<Item = u32>, workers: impl Iterator<Item = (u32, bool)>) -> Actions {
+        let mut actions = Actions::default();
+        let mut reclaim = false;
+        let mut emergency = false;
+        let mut candidate = None;
+        if let Some(sample) = sample {
+            actions.free = Some(sample.free);
+            let urgent = monitor.urgent(sample.free);
+            actions.fast = sample.percent >= 75 || urgent || sample.free < MARGIN;
+            reclaim = sample.percent >= 90 || sample.free < 64 * MIB;
+            emergency = sample.percent >= 95 || sample.free < 64 * MIB || (urgent && reclaim);
+            let sizes: HashMap<_, _> = rows.iter().map(|row| (row.pid, row.kib * 1024)).collect();
+            for (pid, protected) in workers {
+                let Some(&size) = sizes.get(&pid) else { continue };
+                if size >= 512 * MIB || (actions.fast && size >= 192 * MIB) {
+                    actions.retire.insert(pid);
+                }
+                if size >= 128 * MIB && (emergency || (reclaim && size >= 768 * MIB && !protected)) {
+                    candidate = candidate.max(Some((!protected, size, pid)));
+                }
+            }
+        }
+        if !reclaim && self.bash_limit == 0 { return actions; }
         let mut largest = None;
         for pid in pids {
-            let bytes = group_bytes(pid, &rows);
-            if self.bash_limit != 0 && bytes > self.bash_limit { exceeded.insert(pid); }
+            let bytes = group_bytes(pid, rows);
+            if self.bash_limit != 0 && bytes > self.bash_limit { actions.bash.insert(pid); }
             if bytes >= BASH && largest.is_none_or(|(_, size)| bytes > size) {
                 largest = Some((pid, bytes));
             }
         }
-        if exceeded.is_empty() && pressure && let Some((pid, _)) = largest && self.claim_pressure_action() {
-            exceeded.insert(pid);
+        if actions.bash.is_empty() && reclaim && (candidate.is_some() || largest.is_some())
+            && self.claim_pressure_action(if emergency { FAST_INTERVAL } else { SAMPLE_INTERVAL }) {
+            match (candidate, largest) {
+                (Some((true, size, pid)), Some((_, bash))) if size > bash => actions.kill = Some(pid),
+                (_, Some((pid, _))) => { actions.bash.insert(pid); }
+                (Some((_, _, pid)), None) => actions.kill = Some(pid),
+                _ => (),
+            }
         }
-        exceeded
+        actions
     }
 }
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+pub const FAST_INTERVAL: Duration = Duration::from_millis(150);
 pub const QUEUE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
@@ -229,7 +330,6 @@ fn processes() -> Option<Vec<Process>> {
     Some(rows.collect())
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn cgroup_free(max: u64, current: u64, stat: &str) -> u64 {
     let inactive = stat.lines().find_map(|line| line.strip_prefix("inactive_file ")?.trim().parse().ok()).unwrap_or(0);
     max.saturating_sub(current.saturating_sub(inactive))
@@ -238,15 +338,31 @@ fn cgroup_free(max: u64, current: u64, stat: &str) -> u64 {
 #[derive(Clone, Copy)]
 struct Sample {
     free: u64,
+    percent: u64,
     high: bool,
     low: bool,
 }
 
 impl Sample {
+    fn include(&mut self, group: Self) {
+        self.free = self.free.min(group.free);
+        self.percent = self.percent.max(group.percent);
+        self.high |= group.high;
+        self.low &= group.low;
+    }
+
     fn new(limit: u64, free: u64) -> Self {
         let remaining = u128::from(free) * 5;
-        Self { free, high: remaining <= u128::from(limit), low: remaining > 2 * u128::from(limit) }
+        let percent = (u128::from(limit.saturating_sub(free)) * 100 / u128::from(limit.max(1))) as u64;
+        Self { free, percent, high: remaining <= u128::from(limit), low: remaining > 2 * u128::from(limit) }
     }
+}
+
+fn group_sample(path: &Path) -> Option<Sample> {
+    let read = |file: &str| std::fs::read_to_string(path.join(file)).ok();
+    let max = read("memory.max")?.trim().parse().ok()?;
+    let current = read("memory.current")?.trim().parse().ok()?;
+    Some(Sample::new(max, cgroup_free(max, current, &read("memory.stat").unwrap_or_default())))
 }
 
 fn headroom(root: u32, limit: u64, rows: &[Process]) -> Option<Sample> {
@@ -274,13 +390,7 @@ fn linux_free(mut sample: Sample) -> Option<Sample> {
     for group in current_group.ancestors().take_while(|path| path.starts_with(base)) {
         let Ok(max) = fs::read_to_string(group.join("memory.max")) else { continue };
         if max.trim() == "max" { continue; }
-        let current = fs::read_to_string(group.join("memory.current")).ok()?;
-        let stat = fs::read_to_string(group.join("memory.stat")).unwrap_or_default();
-        let max = max.trim().parse().ok()?;
-        let group = Sample::new(max, cgroup_free(max, current.trim().parse().ok()?, &stat));
-        sample.free = sample.free.min(group.free);
-        sample.high |= group.high;
-        sample.low &= group.low;
+        sample.include(group_sample(group)?);
     }
     Some(sample)
 }
@@ -291,6 +401,42 @@ fn processes() -> Option<Vec<Process>> { None }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_only_targets_tracked_jobs_and_prefers_safe_recycling() {
+        let directory = std::env::temp_dir().join(format!("memory-watch-{}-{}", std::process::id(), crate::now()));
+        std::fs::create_dir(&directory).unwrap();
+        let budget = Budget { directory: directory.clone(), limit: 4096 * MIB, bash_limit: 0, root: 7, pool: None };
+        let rows = [
+            Process {pid: 7, parent: 1, group: 7, kib: 2048 * 1024},
+            Process {pid: 8, parent: 7, group: 7, kib: 900 * 1024},
+            Process {pid: 9, parent: 7, group: 7, kib: 600 * 1024},
+            Process {pid: 10, parent: 7, group: 10, kib: 40 * 1024},
+        ];
+        let decide = |free: u64| budget.decide(&mut Monitor::default(), Some(Sample::new(budget.limit, free * MIB)),
+            &rows, [10].into_iter(), [(8, true), (9, false)].into_iter());
+        let soft = decide(700);
+        assert!(soft.fast);
+        assert_eq!(soft.retire, HashSet::from([8, 9]));
+        assert_eq!(soft.kill, None);
+        assert_eq!(decide(350).kill, None);
+        let critical = decide(100);
+        assert_eq!(critical.kill, Some(9));
+        assert!(critical.bash.is_empty());
+        assert_eq!(decide(100).kill, None);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cgroup_pressure_and_growth_can_override_tree_headroom() {
+        let mut sample = Sample::new(4096 * MIB, 3000 * MIB);
+        sample.include(Sample::new(1024 * MIB, 100 * MIB));
+        assert!(sample.high && !sample.low);
+        assert_eq!(sample.percent, 90);
+        let mut monitor = Monitor { previous: Some((Instant::now() - Duration::from_millis(500), 300 * MIB)) };
+        assert!(monitor.urgent(sample.free));
+        assert!(!monitor.urgent(sample.free));
+    }
 
     #[test]
     fn counts_nested_commands_but_not_unrelated_processes() {
@@ -329,7 +475,7 @@ mod tests {
     fn pressure_is_shared_and_resumes_only_below_sixty_percent() {
         let directory = std::env::temp_dir().join(format!("memory-gate-{}-{}", std::process::id(), crate::now()));
         std::fs::create_dir(&directory).unwrap();
-        let host = || Budget { directory: directory.clone(), limit: 100, bash_limit: 0, root: 1 };
+        let host = || Budget { directory: directory.clone(), limit: 100, bash_limit: 0, root: 1, pool: None };
         for (used, blocked) in [(79, false), (80, true), (70, true), (60, true), (59, false), (75, false)] {
             assert_eq!(host().update_gate(Sample::new(100, 100 - used)), Some(blocked));
         }
@@ -340,9 +486,9 @@ mod tests {
     fn shared_reservations_release_even_when_sampling_fails() {
         let directory = std::env::temp_dir().join(format!("memory-test-{}-{}", std::process::id(), crate::now()));
         std::fs::create_dir(&directory).unwrap();
-        let budget = Budget { directory: directory.clone(), limit: 4096 * MIB, bash_limit: 0, root: 1 };
-        assert!(budget.claim_pressure_action());
-        assert!(!budget.claim_pressure_action());
+        let budget = Budget { directory: directory.clone(), limit: 4096 * MIB, bash_limit: 0, root: 1, pool: None };
+        assert!(budget.claim_pressure_action(SAMPLE_INTERVAL));
+        assert!(!budget.claim_pressure_action(SAMPLE_INTERVAL));
         let first = budget.reserve(WORKER, || Some(MARGIN + WORKER)).unwrap();
         let second = budget.reserve(BASH, || Some(MARGIN + WORKER + BASH)).unwrap();
         drop(first);

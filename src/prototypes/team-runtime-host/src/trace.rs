@@ -165,6 +165,7 @@ pub fn tool_failure_code(error: &str) -> &'static str {
         "arguments" => "invalid_tool_arguments",
         "tool_timeout" => "tool_timeout",
         "memory_limit" => "memory_limit",
+        "disk_pressure" => "disk_pressure",
         "bash_memory_limit" => "bash_memory_limit",
         "exec_failed" => "exec_failed",
         "edit_mismatch" => "edit_mismatch",
@@ -176,10 +177,12 @@ pub fn tool_failure_code(error: &str) -> &'static str {
 /// 供应商侧 `http_*` → `provider_error`；其余未列出的码 → `runtime_error`。
 pub fn failure_code(reason: &str) -> &'static str {
     match reason {
+        "memory_wait_timeout" => "memory_wait_timeout",
+        "worker_memory_limit" => "worker_memory_limit",
         "malformed_tool_arguments" => "malformed_tool_arguments",
         "truncated_tool_call" | "output_limit" | "compaction_length" => "output_limit",
         "compaction_empty" => "provider_protocol_error",
-        "missing_key" => "missing_credential",
+        "missing_key" | "missing_credential" => "missing_credential",
         "turn_limit" => "turn_limit",
         "context_limit" => "context_limit",
         "control_stop" => "control_stop",

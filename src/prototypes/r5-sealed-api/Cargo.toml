@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+libc = "=0.2.191"
 teamharness-agent-library = { path = "../agent-library-schema" }
 teamharness-permission-policy = { path = "../permission-policy" }
 regex = "=1.13.1"

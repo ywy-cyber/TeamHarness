@@ -219,7 +219,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
 
   const candidate = spawn(binary(crates[0]), ['serve-runtime', file, ...crates.slice(1).map(binary), '--pi-node',
     process.execPath], {cwd: root, env: {...process.env, NODE_EXTRA_CA_CERTS: cert,
-    ...(compact && process.platform !== 'win32' ? {TEAMHARNESS_MEMORY_LIMIT: '4096'} : {}),
+    ...(compact && process.platform !== 'win32' ? {TEAMHARNESS_MEMORY_LIMIT: '4096', TEAMHARNESS_WORKER_TURNS: '2'} : {}),
     [providerConfigEnv]: config, G86_PROVIDER_KEY: 'g86-synthetic-key', TEAMHARNESS_FIXTURE_EXIT_ON_STDIN_EOF: '1',
     TEAMHARNESS_ACCEPTANCE: acceptance ? '1' : '0'},
   stdio: ['pipe', 'pipe', 'pipe']});
@@ -263,6 +263,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
     return;
   }
   assert.equal(calls.length, steps.length, diagnostics);
+  if (compact && process.platform !== 'win32') assert.match(diagnostics, /worker_resumed dispatch=1 pid=\d+/);
   assert.deepEqual(state.running, []);
   assert.deepEqual(state.queued, []);
   if (!mode) {

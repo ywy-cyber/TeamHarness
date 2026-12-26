@@ -65,9 +65,11 @@ TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release" --memor
 - `--memory_limit` 设置所有会话共享的内存预算（Linux、macOS）。整数单位 MiB，范围 1–65536；启动脚本也接受 `3GiB`。参数优先于 `TEAMHARNESS_MEMORY_LIMIT`，常驻服务两者均未设置时不启用。需重新构建发布包。
 - 启动前按服务进程树 RSS 计算余量，保留 128 MiB 缓冲。Linux 同时检查系统可用内存及可见的 cgroup v2 各级限额，扣除 `inactive_file` 缓存。跨会话启动时 Worker 和 Bash 分别暂留 192 和 64 MiB，各最多同时起步 4 个，约 500 ms 后按实际占用计量。预检和上下文助手运行期间沿用 Worker 预留。
 - 服务 RSS 达到预算的 80%，或 Linux 可见的任一级受限 cgroup 工作集达到该级上限的 80%，跨会话暂停新工作，直到所有指标都低于 60%。启用预算后，每轮模型请求附带临时 UTC 时间、服务 RSS、占比和准入状态，不写入历史。cgroup 还可能包含其他服务，因此 RSS 占比不高时也可能暂停。
-- 自动派发保留在队列中，约每秒重试；手动运行不足时返回 HTTP 503 `memory_limit`。Agent 工作工具排队最长 60 秒，超时返回 `memory_limit`（未执行）；沟通、确认和停止不排队。Bash 执行超时从启动时算起。`state` 的 `memory_limit_mib` 和 `memory_blocked` 显示预算及当前会话是否在等内存，停止操作可取消等待。
-- Bash 运行中约每 500 ms 检查内存。余量低于 64 MiB 时，宿主尝试终止本会话中最大的 Bash 进程组（RSS 至少 64 MiB），跨宿主每个采样间隔至多一次。默认不平分预算；可用 `TEAMHARNESS_PER_BASH_MB=1792` 单独限制每条命令的 RSS（MiB）。被终止的调用返回 `bash_memory_limit`，可能已有副作用，不会自动重跑。
-- 采样可能漏掉瞬时峰值，不能代替容器或 cgroup 的硬限制。运行期间不要删除数据目录中的 `.teamharness-memory-*.lock`。
+- 自动派发保留在队列中，约每秒重试；手动运行不足时返回 HTTP 503 `memory_limit`。新模型请求和工作工具最多排队 60 秒，超时分别报告 `memory_wait_timeout`（未发送）和 `memory_limit`（未执行）。等待不消耗请求或 Bash 执行时限。沟通、确认和停止工具不排队；停止可取消等待。`state` 提供 `memory_limit_mib`、`memory_blocked` 和 `worker_resources`，采样值以字节为单位。
+- 启用预算后 Node 老生代上限为 512 MiB，新生代半空间上限为 16 MiB（均不是 RSS 上限）。聊天 Worker 在堆或 RSS 偏高、收到回收请求或达到 `TEAMHARNESS_WORKER_TURNS`（默认 64）时，等工具轮结束、历史提交后退出。宿主确认代次、派发归属和最后一条工具回执，再从同一派发继续。每派发 5 分钟内最多重启 3 次，超出则等待。异常死亡没有安全检查点时进入 `needs_check`，不能假定工具没有执行。
+- 看门狗通常每 500 ms 采样，压力升高时缩至 150 ms。达到 90% 时优先回收大 Bash 或无待处理副作用的大 Worker；达到 95%、高压且增长过快或余量不足 64 MiB 时扩大候选。宿主只终止自己管理的 Bash 进程组或单个 Worker，不杀宿主进程组。紧急终止分别记为 `bash_memory_limit` 和 `worker_memory_limit`，须核对部分效果。`TEAMHARNESS_PER_BASH_MB=1792` 可另设单命令 RSS 阈值。
+- 采样可能漏掉瞬时峰值。Linux 若有 cgroup v2 委派权限，可将 `TEAMHARNESS_JOB_CGROUP` 指向 `/sys/fs/cgroup/` 下预先配置有限 `memory.max` 的可写专用叶组，例如 4 GiB 容器里给作业组 3072 MiB，API 和 Rust 宿主留在组外。Worker、辅助进程与 Bash 在执行前移入该组。未委派时不要设置；不自动修改系统配额。运行期间不要删除数据目录中的 `.teamharness-memory-*.lock`。
+- Unix 服务及其子进程将 `RLIMIT_CORE` 软硬限设为零，避免普通崩溃转储占满磁盘。工作区文件系统可用空间低于 256 MiB 时拒绝新 Bash、写入和编辑，返回 `disk_pressure`。不扫描删除用户文件；文件系统可用量不代表 Pod 临时盘配额，也不能限制已启动命令的写入量。
 
 默认不开放完全访问。仅在信任成员和工作区时，才用 `TEAMHARNESS_ENABLE_FULL_ACCESS=1 node scripts/serve-persistent.mjs "$release"` **替代**普通启动。该开关允许选择此档，不会把所有会话升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。
 

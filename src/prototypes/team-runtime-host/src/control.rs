@@ -195,7 +195,11 @@ pub fn handle(host: &mut Host<'_>, frame: &str) -> Result<(), String> {
             Some("compact_agent") => crate::context_ops::compact(host, &parsed),
             Some("context_usage") => crate::context_ops::usage(host, &parsed).map(|usage| {
                 if parsed["include_memory"] == true {
-                    json!({"usage":usage, "memory_blocked":host.memory_blocked || !host.memory_waiters.is_empty() ||
+                    let workers: Vec<_> = host.children.iter().chain(host.detached.iter()).map(|(id,worker)|
+                        json!({"dispatch":id,"sample":worker.resources,"retiring":worker.retiring,
+                            "checkpointed":worker.checkpoint.is_some(),"recent_recycles":worker.recycled.len()})).collect();
+                    json!({"usage":usage, "workers":workers, "memory_blocked":host.memory_blocked || !host.memory_waiters.is_empty() ||
+                        host.children.values().any(|worker| worker.checkpoint.is_some()) ||
                         (!host.children.is_empty() && host.memory.blocked()) ||
                         host.pending.values().any(|tool| tool.exec.waiting().is_some())})
                 } else { usage }

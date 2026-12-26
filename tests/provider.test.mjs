@@ -495,6 +495,13 @@ async function providerTests(test, settings) {
   await test('P1 provider截断重试共享截止时间与取消信号', async () => {
     const context = {messages: [system([])]};
     const retrySettings = {...settings, timeout_ms: 60, length_retry_max_output: 200, retries: 0};
+    let admissions = 0;
+    const resumed = await complete(retrySettings, context, undefined, async () =>
+      admissions === 1 ? choice('length', {content: 'partial'}) : reply('resumed')(), {
+      async beforeSend() { if (++admissions === 2) await delay(100); },
+    });
+    assert.equal(admissions, 2);
+    assert.equal(resumed.content[0].text, 'resumed');
     const signals = [];
     await assert.rejects(complete(retrySettings, context, undefined, async (url, options) => {
       signals.push(options.signal);

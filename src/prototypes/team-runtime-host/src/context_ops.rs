@@ -21,6 +21,7 @@ fn run(host: &Host<'_>, agent: &str, command: &str, instructions: Value) -> Resu
         .arg(scope.identity.to_string())
         .arg(&scope.config);
     crate::credentials::apply(&mut process, Some(&scope.config));
+    host.memory.isolate(&mut process)?;
     let output = process
         .stdin(Stdio::null()).stderr(Stdio::null())
         .output().map_err(|error| format!("context_worker: {error}"))?;

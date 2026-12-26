@@ -15,6 +15,7 @@ mod operations;
 mod manual_fixture;
 mod manual_run;
 mod memory;
+mod storage;
 mod members;
 mod commands;
 mod goals;
@@ -33,6 +34,7 @@ mod worker_transcript;
 enum PiReceipt {
     Ended([i64; 3]),
     Unauthorized,
+    Recycled,
     /// Worker 自述的已知失败（`pi_outcome` status/reason）。是否收尾取决于该派发是否
     /// 已经产生宿主可见的副作用；有副作用的已知失败必须落错误并结束派发，不能留
     /// `needs_check` 卡死同一 Agent 的后续消息。
@@ -129,7 +131,7 @@ pub fn store_failure(error: String) -> (&'static str, String) {
 
 /// 工具错误码白名单；未知错误一律 `tool_failed`，不把内部错误文本暴露给模型。
 fn tool_error_code(error: &str) -> &'static str {
-    const KNOWN: [&str; 28] = ["memory_limit", "bash_memory_limit", "arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
+    const KNOWN: [&str; 29] = ["memory_limit", "bash_memory_limit", "disk_pressure", "arguments", "message", "targets", "tool_permission", "goal_report_required", "sleep_disabled",
         "prompt_target_missing", "audit", "control_stop", "permission",
         "evidence", "self_review", "runtime_busy",
         "review_pending", "review", "event", "not_found", "path", "output_limit", "not_text",
@@ -202,6 +204,13 @@ impl WorkerReader {
 struct Worker {
     child: Child,
     permit: memory::Permit,
+    checkpoint: Option<Value>,
+    committed_revision: Option<i64>,
+    restart_at: Instant,
+    recycled: Vec<Instant>,
+    retiring: bool,
+    killed: bool,
+    resources: Option<Value>,
 }
 
 impl std::ops::Deref for Worker {
@@ -231,6 +240,7 @@ struct Host<'fixture> {
     memory: memory::Budget,
     memory_blocked: bool,
     next_memory_sample: Instant,
+    monitor: memory::Monitor,
     memory_waiters: std::collections::VecDeque<(i64, String, Instant)>,
     children: BTreeMap<i64, Worker>,
     detached: BTreeMap<i64, Worker>,
@@ -302,7 +312,7 @@ impl Host<'_> {
         } else {
             match workspace_prompt::snapshot(self, &agent) {
                 Ok(workspace) => json!({"event":"prompt_prefix","call_id":call_id,"ok":true,"workspace":workspace,
-                    "memory":self.memory.snapshot()}),
+                    "memory":self.memory.snapshot(),"disk":self.workspace_read.as_ref().and_then(|root| storage::available(root.path()))}),
                 Err(error) => {
                     let (code, message) = error.split_once(':').unwrap_or(("instructions", error.as_str()));
                     emit(json!({"event":"session_config_error","id":id,"code":code,
@@ -327,6 +337,8 @@ impl Host<'_> {
     }
 
     fn start_worker(&mut self, id: i64, permit: memory::Permit) -> Result<(), String> {
+        let resume = self.children.get(&id).and_then(|worker| worker.checkpoint.as_ref());
+        let continuing = resume.is_some();
         let agent = self.db.text(c"SELECT coalesce((SELECT agent FROM team_dispatch WHERE id=?),'')", &[Integer(id)])?;
         let granted = serde_json::to_string(&permission::grants(self, &agent)?)
             .map_err(|error| error.to_string())?;
@@ -346,6 +358,10 @@ impl Host<'_> {
         command.env("TEAMHARNESS_WORKSPACE_READ", if self.workspace_read.is_some() { "1" } else { "0" });
         command.env("TEAMHARNESS_GRANTED_TOOLS", &granted);
         credentials::apply(&mut command, self.operations_pi.as_ref().map(|scope| scope.config.as_path()));
+        if let Some(checkpoint) = resume {
+            command.env("TEAMHARNESS_RESUME", checkpoint.to_string());
+        }
+        self.memory.isolate(&mut command)?;
         let mut child = command.stdin(Stdio::piped()).spawn()
             .map_err(|error| error.to_string())?;
         if let Some(stdout) = child.stdout.take() {
@@ -364,10 +380,18 @@ impl Host<'_> {
                 };
                 let mut receipt = None;
                 let mut tool_started = false;
+                let mut recycling = false;
                 for line in BufReader::new(stdout).lines() {
                     let line = line.ok()?;
                     let frame: Value = serde_json::from_str(&line).ok()?;
                     if frame["id"] != id || frame["generation"] != generation { return None; }
+                    if frame["event"] == "pi_resources" {
+                        if receipt.is_none() && reader_pending.load(Ordering::Acquire) == 0 {
+                            let _ = enqueue(frame);
+                        }
+                        continue;
+                    }
+                    if recycling && frame["event"] != "pi_outcome" { return None; }
                     if frame["event"] == "pi_cursors" {
                         let cursors: [i64; 3] = serde_json::from_value(frame["cursors"].clone()).ok()?;
                         if receipt.is_some() || cursors.iter().any(|cursor| *cursor < 0) { return None; }
@@ -380,8 +404,9 @@ impl Host<'_> {
                         tool_started = true;
                         if !enqueue(frame) { return None; }
                     } else if matches!(frame["event"].as_str(), Some("prompt_request" | "pi_usage" | "pi_history" | "pi_local_tool" |
-                        "memory_wait" | "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
+                        "memory_wait" | "pi_recycle" | "async_tool_begin" | "async_tool_local" | "async_tool_ack" | "pi_detach")) {
                         if receipt.is_some() { return None; }
+                        recycling = frame["event"] == "pi_recycle";
                         if matches!(frame["event"].as_str(), Some("async_tool_begin" | "pi_local_tool")) { tool_started = true; }
                         if !enqueue(frame) { return None; }
                     } else if frame["event"] == "pi_transcript" {
@@ -389,14 +414,16 @@ impl Host<'_> {
                     } else if frame["event"] == "pi_outcome" {
                         if receipt.is_none() {
                             let status = frame["status"].as_str().unwrap_or("error");
-                            if status != "ended" {
+                            if status == "recycled" && recycling {
+                                receipt = Some(PiReceipt::Recycled);
+                            } else if status != "ended" {
                                 receipt = Some(PiReceipt::Failed {
                                     status: status.to_owned(),
                                     reason: frame["reason"].as_str().unwrap_or("pi_failed").to_owned(),
                                 });
                             }
                         }
-                        emit(frame);
+                        if frame["status"] != "recycled" { emit(frame); }
                     } else {
                         emit(frame);
                     }
@@ -407,12 +434,43 @@ impl Host<'_> {
         }
         let pid = child.id();
         // 先登记子进程再写轨迹：轨迹失败时 `drop` 仍能杀掉已启动的 worker。
-        self.children.insert(id, Worker { child, permit });
+        let mut recycled = self.children.remove(&id).map(|worker| worker.recycled).unwrap_or_default();
+        if continuing { recycled.push(Instant::now()); }
+        self.children.insert(id, Worker { child, permit, checkpoint: None, committed_revision: None,
+            restart_at: Instant::now(), recycled, retiring: false, killed: false, resources: None });
+        if continuing {
+            eprintln!("worker_resumed dispatch={id} pid={pid}");
+            return Ok(());
+        }
         let run = trace::begin(&self.db, id, &agent, now())?;
         // worker 已启动、尚未读回执：先把生命周期落到 state，避免整段运行期间前端显示 idle。
         self.set_agent_state(&agent, "running")?;
         self.runs.insert(id, run);
         emit(json!({"event":"started","id":id,"pid":pid,"generation":self.generation,"at":now()}));
+        Ok(())
+    }
+
+    fn recycle(&mut self, id: i64, frame: &Value) -> Result<(), String> {
+        let Some(worker) = self.children.get_mut(&id) else { return Ok(()) };
+        let checkpoint = &frame["checkpoint"];
+        let revision = checkpoint["revision"].as_i64();
+        let last = checkpoint["lastId"].as_str().unwrap_or_default();
+        let valid = !worker.killed && worker.checkpoint.is_none() && revision.is_some()
+            && revision == worker.committed_revision && !last.is_empty() && last.len() <= 128
+            && ["sequence","callRef","jobs"].iter().all(|key| checkpoint[key].as_u64().is_some_and(|value| value <= 1_000_000))
+            && !self.pending.iter().any(|((dispatch, _), tool)| *dispatch == id && tool.job.is_none())
+            && self.db.integer(c"SELECT 1 FROM team_dispatch d JOIN context_log_meta m
+                ON m.history_key='context-history:agent:'||d.agent JOIN context_log_entry e
+                ON e.history_key=m.history_key AND e.seq=m.last_seq
+                WHERE d.id=? AND d.generation=? AND d.claimant_pid=? AND d.status='claimed'
+                AND m.revision=? AND m.last_id=? AND json_extract(e.payload,'$.message.role')='toolResult'
+                AND d.generation=(SELECT CAST(value AS INTEGER) FROM records WHERE key='control:run-generation')",
+                &[Integer(id),Integer(self.generation),Integer(self.owner),Integer(revision.unwrap_or_default()),Text(last)])? == Some(1);
+        if valid {
+            worker.checkpoint = Some(json!({"revision":revision,"lastId":last,"sequence":checkpoint["sequence"],
+                "callRef":checkpoint["callRef"],"jobs":checkpoint["jobs"]}));
+        }
+        self.reply_tool(id, json!({"event":"tool_result","call_id":frame["call_id"],"ok":valid}));
         Ok(())
     }
 
@@ -518,14 +576,31 @@ impl Host<'_> {
         for worker in self.children.values_mut().chain(self.detached.values_mut()) {
             worker.permit.expire();
         }
-        if self.pending.is_empty() && self.children.is_empty() { return Ok(()); }
+        if self.pending.is_empty() && self.children.is_empty() && self.detached.is_empty() { return Ok(()); }
         let sample = Instant::now() >= self.next_memory_sample;
         let exceeded = if sample {
-            self.next_memory_sample = Instant::now() + memory::SAMPLE_INTERVAL;
-            self.memory.watch(self.pending.values().filter_map(|tool| match &tool.exec {
+            let workers = self.children.iter().chain(self.detached.iter()).filter_map(|(id, worker)| {
+                if worker.killed || worker.checkpoint.is_some() { return None; }
+                let protected = self.side_effects.contains(id) || self.pending.keys().any(|(dispatch, _)| dispatch == id);
+                Some((worker.id(), protected))
+            });
+            let actions = self.memory.watch(&mut self.monitor, self.pending.values().filter_map(|tool| match &tool.exec {
                 Running(exec) => Some(exec.pid()),
                 Waiting { .. } => None,
-            }))
+            }), workers);
+            self.next_memory_sample = Instant::now() + if actions.fast { memory::FAST_INTERVAL } else { memory::SAMPLE_INTERVAL };
+            for (id, worker) in self.children.iter_mut().chain(self.detached.iter_mut()) {
+                let pid = worker.id();
+                if actions.kill == Some(pid) && matches!(worker.try_wait(), Ok(None)) && worker.kill().is_ok() {
+                    worker.killed = true;
+                    eprintln!("worker_memory_limit dispatch={id} pid={pid} free={:?} resources={:?}", actions.free, worker.resources);
+                } else if !worker.retiring && actions.retire.contains(&pid) {
+                    if let Some(input) = worker.stdin.as_mut() {
+                        worker.retiring = writeln!(input, "recycle").is_ok();
+                    }
+                }
+            }
+            actions.bash
         } else { Default::default() };
         if sample && !self.memory_waiters.is_empty() {
             let blocked = self.memory.blocked();
@@ -536,6 +611,7 @@ impl Host<'_> {
                 let reply = json!({"event":"tool_result","call_id":call_id,"ok":!expired});
                 self.memory_waiters.pop_front();
                 self.reply_tool(id, reply);
+                if !expired { break; }
             }
         }
         let mut ready: Vec<_> = self.pending.iter_mut().filter_map(|(key, tool)| {
@@ -659,6 +735,7 @@ impl Host<'_> {
             command.arg(scope.identity.to_string()).arg(&scope.config);
         }
         credentials::apply(&mut command, self.operations_pi.as_ref().map(|scope| scope.config.as_path()));
+        self.memory.isolate(&mut command)?;
         let result = command.output().map_err(|_| "manual run preflight unavailable")?;
         if !result.status.success() { return Err("manual run preflight unavailable".into()); }
         serde_json::from_slice(&result.stdout).map_err(|_| "invalid manual run preflight".into())
@@ -786,6 +863,7 @@ impl Host<'_> {
                 state='idle', updated_at=excluded.updated_at",
                 &[Text(self.team()), Text(&agent), Integer(at)])?;
             let detail = match reason {
+                "memory_wait_timeout" => "内存不足，模型请求排队超时，未发送。请减少并发后再继续。",
                 "http_402" => "供应商拒绝请求（HTTP 402 Payment Required），请检查密钥余额或计费状态后重试。",
                 "compaction_length" => "上下文压缩失败：摘要达到输出上限，未保存截断的摘要。原历史已保留。",
                 "compaction_empty" => "上下文压缩失败：模型未返回摘要正文。原历史已保留。",
@@ -865,14 +943,48 @@ impl Host<'_> {
             async_tools::worker_exited(&self.db, *id)?;
         }
         let mut exited = vec![];
+        let mut resume = vec![];
         for (id, child) in &mut self.children {
+            if child.restart_at > Instant::now() { continue; }
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                if self.receipts.get(id).is_none_or(WorkerReader::drained) { exited.push((*id, status.success())); }
+                if !self.receipts.get(id).is_none_or(WorkerReader::drained) { continue; }
+                if status.code() == Some(43) && child.checkpoint.is_some() && !child.killed {
+                    child.recycled.retain(|at| at.elapsed() < Duration::from_secs(300));
+                    if child.recycled.len() >= 3 {
+                        child.restart_at = child.recycled[0] + Duration::from_secs(300);
+                        eprintln!("worker_recycle_backoff dispatch={id}");
+                        continue;
+                    }
+                    if let Ok(permit) = self.memory.acquire() {
+                        resume.push((*id, permit));
+                    } else {
+                        child.restart_at = Instant::now() + memory::SAMPLE_INTERVAL;
+                    }
+                    continue;
+                }
+                exited.push((*id, status.success()));
+            }
+        }
+        for (id, permit) in resume {
+            self.flush_transcript(id)?;
+            if !matches!(self.receipts.remove(&id).and_then(WorkerReader::join), Some(PiReceipt::Recycled)) {
+                exited.push((id, false));
+                continue;
+            }
+            if self.db.integer(GENERATION, &[])?.unwrap_or(0) != self.generation ||
+                self.db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND generation=? AND claimant_pid=? AND status='claimed'",
+                    &[Integer(id),Integer(self.generation),Integer(self.owner)])? != Some(1) {
+                self.refresh()?;
+                return Ok(true);
+            }
+            if let Err(error) = self.start_worker(id, permit) {
+                eprintln!("worker_resume_failed dispatch={id} error={error}");
+                exited.push((id, false));
             }
         }
         for &(id, success) in &exited {
             self.flush_transcript(id)?;
-            self.children.remove(&id);
+            let killed = self.children.remove(&id).is_some_and(|worker| worker.killed);
             self.memory_waiters.retain(|(owner, _, _)| *owner != id);
             async_tools::worker_exited(&self.db, id)?;
             let foreground: Vec<_> = self.pending.iter().filter(|((dispatch, _), tool)|
@@ -887,14 +999,14 @@ impl Host<'_> {
             }
             let reader = self.receipts.remove(&id);
             let projected = reader.map(WorkerReader::join);
-            let success = success && !matches!(projected, Some(None));
+            let success = success && !matches!(projected, Some(None | Some(PiReceipt::Recycled)));
             let failed = match &projected {
                 Some(Some(PiReceipt::Failed {status, reason})) => Some((status.clone(), reason.clone())),
                 _ => None,
             };
             let run = self.runs.get(&id).cloned();
             let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
-                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "http_402"
+                && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "memory_wait_timeout" | "http_402"
                     | "compaction" | "compaction_length" | "compaction_empty")));
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");
@@ -910,7 +1022,9 @@ impl Host<'_> {
                 }
             } else {
                 // Keep the recovery gate, but distinguish a missing receipt from a reported error.
-                let reason = needs_check_reason(failed.as_ref().map(|(_, reason)| reason.as_str()));
+                let reason = if killed { "worker_memory_limit" } else {
+                    needs_check_reason(failed.as_ref().map(|(_, reason)| reason.as_str()))
+                };
                 eprintln!("dispatch_needs_check id={id} reason={reason}");
                 let agent = self.db.text(c"SELECT coalesce((SELECT agent FROM team_dispatch WHERE id=?),'')",
                     &[Integer(id)])?;
@@ -931,7 +1045,7 @@ impl Host<'_> {
                         &[Text(self.team()), Text(&agent), Integer(now())])?;
                     if let Some(run) = run.as_ref() {
                         let code = trace::failure_code(reason);
-                        if code.starts_with("provider_") {
+                        if code.starts_with("provider_") || code == "worker_memory_limit" {
                             trace::failed(&self.db, run, code, now())?;
                         } else {
                             trace::cancelled(&self.db, run, "unknown_outcome", now())?;
@@ -1108,6 +1222,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
         dispatch_worker: &worker,
         node: node.as_deref(), recovery, db, memory: memory::Budget::new(&fixture)?, memory_blocked: false,
         next_memory_sample: Instant::now(),
+        monitor: memory::Monitor::default(),
         memory_waiters: Default::default(),
         owner: i64::from(process::id()), generation, deadline: None, children: BTreeMap::new(), detached: BTreeMap::new(),
         side_effects: BTreeSet::new(), runs: BTreeMap::new(),
@@ -1224,7 +1339,20 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                         &[Text(&tokens.to_string()), Integer(id), Integer(generation), Integer(host.owner)])?;
                 }
             } else if frame["event"] == "pi_history" {
-                if generation == host.generation { context_history::append(&host, id, &frame)?; }
+                if generation == host.generation && host.children.contains_key(&id) {
+                    context_history::append(&host, id, &frame)?;
+                    host.children.get_mut(&id).unwrap().committed_revision = frame["revision"].as_i64()
+                        .and_then(|revision| revision.checked_add(1));
+                }
+            } else if frame["event"] == "pi_recycle" {
+                if generation == host.generation { host.recycle(id, &frame)?; }
+            } else if frame["event"] == "pi_resources" {
+                if generation == host.generation && let Some(worker) = host.children.get_mut(&id) {
+                    worker.resources = Some(json!({"rss":frame["rss"].as_u64(),"heapUsed":frame["heapUsed"].as_u64(),
+                        "heapLimit":frame["heapLimit"].as_u64(),"external":frame["external"].as_u64(),
+                        "arrayBuffers":frame["arrayBuffers"].as_u64(),"phase":frame["phase"].as_str().filter(|value|
+                            matches!(*value,"startup"|"admission"|"streaming"|"tool"|"checkpoint"))}));
+                }
             } else if frame["event"] == "pi_local_tool" {
                 if generation != host.generation || !host.children.contains_key(&id) { continue; }
                 let Some(run) = host.runs.get(&id) else { continue; };
@@ -1233,7 +1361,7 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
                     Some(Value::Null) => None,
                     Some(Value::String(code)) if matches!(code.as_str(),
                         "invalid_tool_arguments" | "unknown_outcome" | "tool_timeout" | "memory_limit" | "exec_failed" |
-                        "edit_mismatch" | "tool_error") => Some(code.as_str()),
+                        "bash_memory_limit" | "disk_pressure" | "edit_mismatch" | "tool_error") => Some(code.as_str()),
                     _ => continue,
                 };
                 let at = now();
@@ -1281,6 +1409,11 @@ fn serve(fixture: PathBuf, worker: PathBuf, node: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 }) } != 0 {
+        eprintln!("cannot disable core dumps: {}", std::io::Error::last_os_error());
+        return ExitCode::FAILURE;
+    }
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     // P7：full-access 操作员闸门。参数优先，环境变量兜底；解析后从参数里摘掉，
     // 既有位置参数形态不受影响。

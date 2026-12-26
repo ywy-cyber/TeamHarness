@@ -7,6 +7,55 @@ import {modelFailure, toolFailure} from '../src/infrastructure/trace.mjs';
 import {boundedText} from '../src/infrastructure/bounded-text.mjs';
 import {settingsFor} from './fixtures/chat-completions.mjs';
 
+test('long streamed reasoning reaches observers without retaining cumulative snapshots', async () => {
+  const frame = (delta, finish_reason = null) =>
+    `data: ${JSON.stringify({choices: [{index: 0, delta, finish_reason}]})}\n\n`;
+  const stream = frame({reasoning_content: '分析证据'}).repeat(4000) +
+    frame({content: '完成'}, 'stop') + 'data: [DONE]\n\n';
+  let updates = 0;
+  const result = await runAgent({...settingsFor(process.cwd()), timeout_ms: 10000}, 'probe', {
+    streamProvider: true,
+    transport: async () => new Response(stream, {headers: {'content-type': 'text/event-stream'}}),
+    onEvent(event) { if (event.type === 'message_update') updates++; },
+  });
+  assert.equal(result.status, 'ended');
+  assert(updates >= 4000);
+  assert.equal(result.messages.at(-1).content[0].thinking.length, 16000);
+  assert(!result.events.some(event => event.type === 'message_update'));
+  assert(result.events.length < 20);
+});
+
+test('memory admission failure sends no model request or provider retry', async () => {
+  let sent = 0;
+  let failure;
+  const result = await runAgent(settingsFor(process.cwd()), 'probe', {
+    streamProvider: true, retainEvents: false,
+    onFailure(value) { failure = value; },
+    beforeModel() { throw Object.assign(new Error('内存不足'), {code: 'memory_wait_timeout'}); },
+    transport: async () => { sent++; },
+  });
+  assert.equal(sent, 0);
+  assert.equal(failure.code, 'memory_wait_timeout');
+  assert.match(result.error, /^memory_wait_timeout/);
+  assert.deepEqual(result.events, []);
+});
+
+test('provider error previews stop reading large bodies and cancel the stream', async () => {
+  let chunks = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(8192).fill(65));
+      if (++chunks === 100) controller.close();
+    },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(complete({...settingsFor(process.cwd()), retries: 0}, {messages: []}, undefined,
+    async () => new Response(body, {status: 400}), {stream: true}), {code: 'http_400'});
+  assert(cancelled);
+  assert(chunks <= 4);
+});
+
 test('transcript display limits never split a Unicode code point', () => {
   assert.equal(boundedText('a😀b', 2), 'a');
   assert.equal(boundedText('a😀b', 3), 'a😀');

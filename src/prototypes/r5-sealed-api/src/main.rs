@@ -208,6 +208,11 @@ fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     args.retain(|argument| argument.to_str() != Some(policy::FULL_ACCESS_FLAG));
     if matches!(args.first().and_then(|arg| arg.to_str()), Some("serve-runtime" | "serve-operations")) {
+        #[cfg(unix)]
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 }) } != 0 {
+            eprintln!("cannot disable core dumps: {}", std::io::Error::last_os_error());
+            return ExitCode::FAILURE;
+        }
         let value = if let Some(index) = args.iter().position(|arg| arg == "--memory_limit") {
             args.remove(index);
             Some(if index < args.len() { args.remove(index) } else { Default::default() })

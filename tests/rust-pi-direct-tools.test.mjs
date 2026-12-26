@@ -906,6 +906,28 @@ process.stdout.write(JSON.stringify({event:'pi_cursors', id, generation, cursors
   });
 });
 
+test('emergency pressure kills only the tracked worker and records an uncertain outcome',
+  {skip: !['darwin', 'linux'].includes(process.platform), timeout: 15000}, async context => {
+    const {work, file, inspect} = fixture();
+    inspect(store => new SqliteDispatch(store).enqueue(7, 'A', {replyMode: 'user_chat'}));
+    const shim = join(work, 'pressure-pi');
+    writeWorkerShim(shim, `
+if (require('node:v8').getHeapStatistics().heap_size_limit > 640 * 1048576) process.exit(2);
+globalThis.pressure = Buffer.alloc(360 * 1048576, 1);
+process.stdin.resume();
+`);
+    const [, host, dispatch] = binaries;
+    const run = start(context, host, [file, dispatch, '--pi-node', shim],
+      {...process.env, TEAMHARNESS_MEMORY_LIMIT: '360'});
+    const {id} = await run.wait(frame => frame.event === 'started');
+    await run.wait(frame => frame.event === 'needs_check' && frame.id === id);
+    assert.equal(run.child.exitCode, null);
+    inspect(store => {
+      const row = store.database.prepare('SELECT context FROM team_dispatch WHERE id=?').get(id);
+      assert.equal(JSON.parse(row.context).needsCheckReason, 'worker_memory_limit');
+    });
+  });
+
 test('a memory-blocked Bash waits inside the host and runs once without a denial',
   {skip: process.platform === 'win32'}, async context => {
     const {work, file, inspect} = fixture();
@@ -925,7 +947,7 @@ require('node:readline').createInterface({input:process.stdin}).once('line', lin
   process.stdout.write(JSON.stringify({event:'pi_cursors', id, generation, cursors:[0,0,0]})+'\\n', () => process.exit());
 });
 process.stdout.write(JSON.stringify({event:'tool_request', id, generation, name:'bash',
-  call_id:'probe', observed_broadcast_seq:0, args:{command:'echo started >> started'}})+'\\n');
+  call_id:'probe', observed_broadcast_seq:0, args:{command:'ulimit -Sc; ulimit -Hc; echo started >> started'}})+'\\n');
 `);
     const [, host, dispatch] = binaries;
     const run = start(context, host, [file, dispatch, '--pi-node', shim, '--workspace-root', workspace,
@@ -937,6 +959,7 @@ process.stdout.write(JSON.stringify({event:'tool_request', id, generation, name:
     assert.equal(existsSync(join(workspace, 'started')), false);
     await run.wait(frame => frame.event === 'finished');
     assert.equal(JSON.parse(readFileSync(receipt, 'utf8')).ok, true);
+    assert.equal(JSON.parse(readFileSync(receipt, 'utf8')).result.stdout, '0\n0\n');
     assert.equal(readFileSync(join(workspace, 'started'), 'utf8'), 'started\n');
     inspect(store => assert.equal(store.database.prepare(
       "SELECT count(*) AS total FROM audit_event WHERE tool='bash'").get().total, 1));

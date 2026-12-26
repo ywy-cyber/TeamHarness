@@ -296,8 +296,9 @@ export async function complete(settings, context, signal, transport, {stream = f
     } catch (error) {
       signal?.throwIfAborted();
       if (!/^(provider_transport_error|provider_timeout|provider_in_band_error|http_\d+|response)$/.test(error.code)) throw error;
-      const retryable = ['provider_transport_error', 'provider_timeout', 'http_408', 'http_502', 'http_503', 'http_504'].includes(error.code);
-      const wait = retryable && attempt < retries ? 1000 * 2 ** attempt : 0;
+      const retryable = ['provider_transport_error', 'provider_timeout', 'http_408', 'http_502', 'http_503', 'http_504'].includes(error.code)
+        || (stream && ['http_429', 'http_500'].includes(error.code));
+      const wait = retryable && attempt < retries ? Math.min(30000, 1000 * 2 ** attempt) : 0;
       const detail = providerDetail(error, key);
       onProviderError?.({code: error.code, detail, attempt: attempt + 1, retries, wait});
       if (!wait) {
@@ -322,17 +323,52 @@ export async function complete(settings, context, signal, transport, {stream = f
   return result;
 }
 
+async function errorPreview(response) {
+  const limit = 16384;
+  if (!response.body?.getReader) return (await response.text?.() ?? '').slice(0, limit);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length < limit) {
+      const {done, value} = await reader.read();
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value.subarray(0, limit * 4), {stream: true});
+    }
+    return text.slice(0, limit);
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+}
+
 async function requestAttempt(settings, signal, transport, {endpoint, key, wire, responses, budget,
   stream, beforeSend, onProviderResponse, onProviderPartial}) {
   const timeout = new AbortController();
   const expire = message => timeout.abort(new DOMException(message, 'TimeoutError'));
-  const idle = setTimeout(expire, settings.timeout_ms, `${stream ? '模型请求无进展' : '模型请求超时'} ${settings.timeout_ms} ms`);
-  const deadline = stream ? setTimeout(expire, settings.timeout_ms * 3, `模型请求总时长达到 ${settings.timeout_ms * 3} ms`) : undefined;
+  const total = settings.timeout_ms * (stream ? 3 : 1);
+  let remaining = total;
+  let idle;
+  let deadline;
   const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   const send = async () => {
-    const body = JSON.stringify({...wire, [responses ? 'max_output_tokens' : 'max_tokens']: budget.maxOutput});
     combined.throwIfAborted();
     await beforeSend?.();
+    combined.throwIfAborted();
+    if (remaining <= 0) expire(`模型请求超时 ${total} ms`);
+    combined.throwIfAborted();
+    const started = performance.now();
+    if (stream) idle = setTimeout(expire, settings.timeout_ms, `模型请求无进展 ${settings.timeout_ms} ms`);
+    deadline = setTimeout(expire, remaining, stream ? `模型请求总时长达到 ${total} ms` : `模型请求超时 ${total} ms`);
+    try {
+      return await receive();
+    } finally {
+      remaining -= performance.now() - started;
+      clearTimeout(idle);
+      clearTimeout(deadline);
+    }
+  };
+  const receive = async () => {
+    const body = JSON.stringify({...wire, [responses ? 'max_output_tokens' : 'max_tokens']: budget.maxOutput});
     combined.throwIfAborted();
     const response = await providerTransport(() => (transport || fetch)(endpoint, {
       ...(!transport && {dispatcher: providerDispatcher}),
@@ -343,7 +379,7 @@ async function requestAttempt(settings, signal, transport, {endpoint, key, wire,
     if (!response.ok) {
       let text = '';
       try {
-        text = typeof response.text === 'function' ? await response.text() : '';
+        text = await errorPreview(response);
       } catch (cause) {
         combined.throwIfAborted();
         text = cause.message;
@@ -371,7 +407,6 @@ async function requestAttempt(settings, signal, transport, {endpoint, key, wire,
   try {
     const first = await send();
     if (first.finish_reason === 'length' && budget.retryOutput > budget.maxOutput) {
-      if (stream) idle.refresh();
       budget.maxOutput = budget.retryOutput;
       return await send();
     }
@@ -381,8 +416,5 @@ async function requestAttempt(settings, signal, transport, {endpoint, key, wire,
       throw new HarnessError('provider_timeout', `${timeout.signal.reason.message}，未执行本次响应中的工具`);
     }
     throw error;
-  } finally {
-    clearTimeout(idle);
-    clearTimeout(deadline);
   }
 }

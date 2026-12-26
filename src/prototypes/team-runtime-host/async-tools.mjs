@@ -3,10 +3,10 @@ import {boundedText} from '../../infrastructure/bounded-text.mjs';
 import {bashError} from './chat-tools.mjs';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 
-export function asyncTools(tools, {admit, publish, prefix, settings, timeoutMs = 120_000}) {
+export function asyncTools(tools, {admit, publish, prefix, settings, timeoutMs = 120_000, initialSequence = 0}) {
   const active = new Map();
   const submissions = new Set();
-  let sequence = 0;
+  let sequence = initialSequence;
   const decorate = tools.map(tool => {
     const backgroundInputs = new WeakSet();
     return {
@@ -62,6 +62,7 @@ export function asyncTools(tools, {admit, publish, prefix, settings, timeoutMs =
     tools: decorate,
     forward(callId) { return active.get(callId); },
     pending: () => submissions.size > 0,
+    sequence: () => sequence,
     flush: () => Promise.allSettled([...submissions]),
     messages: jobs => jobs.flatMap(({job, name, result}) => {
       const timestamp = Date.now();

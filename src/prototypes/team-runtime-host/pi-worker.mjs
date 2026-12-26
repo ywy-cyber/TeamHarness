@@ -1,5 +1,6 @@
 import {createInterface} from 'node:readline';
 import {randomUUID} from 'node:crypto';
+import {getHeapStatistics} from 'node:v8';
 import {piAgentKernel} from '../../application/agent.mjs';
 import {createToolGate} from '../team-runtime-tool-gate/index.mjs';
 import {isBusyError, openContextReader} from './context.mjs';
@@ -39,6 +40,19 @@ const replies = new Map();
 const promptReplies = new Map();
 let shutdown;
 let background;
+let recycleRequested = false;
+let phase = 'startup';
+let monitor;
+const governed = Boolean(process.env.TEAMHARNESS_MEMORY_LIMIT);
+const configuredTurns = Number(process.env.TEAMHARNESS_WORKER_TURNS);
+const turnLimit = Number.isSafeInteger(configuredTurns) && configuredTurns > 0 ? configuredTurns : 64;
+let completedTurns = 0;
+function resources() {
+  const {rss, heapUsed, external, arrayBuffers} = process.memoryUsage();
+  const heapLimit = getHeapStatistics().heap_size_limit;
+  if (heapUsed >= Math.min(320 * 1048576, heapLimit * 0.65) || rss >= 512 * 1048576) recycleRequested = true;
+  return {rss, heapUsed, heapLimit, external, arrayBuffers, phase};
+}
 const abort = reason => {
   if (shutdown) return;
   shutdown = reason;
@@ -46,7 +60,8 @@ const abort = reason => {
 };
 const disconnect = () => abort('disconnected');
 commands.on('line', line => {
-  if (line === 'cancel') abort('cancelled');
+  if (line === 'recycle') recycleRequested = true;
+  else if (line === 'cancel') abort('cancelled');
   else if (line === 'finish') release.resolve();
   else if (line.startsWith('{')) {
     let frame;
@@ -77,6 +92,14 @@ try {
   if (operation && !approvedConfig) throw new Error('provider_config');
   reader = openContextReader(fixture, {id, generation, owner: process.ppid, operation});
   const {prompt, cursors: initial, toolScope, replyMode, asyncOrigin, history} = reader.readRunContext();
+  const resume = process.env.TEAMHARNESS_RESUME ? JSON.parse(process.env.TEAMHARNESS_RESUME) : null;
+  if (resume && (resume.revision !== history.revision || resume.lastId !== history.lastId ||
+      history.messages.at(-1)?.role !== 'toolResult')) throw new Error('control_stop');
+  if (governed) {
+    monitor = setInterval(() => {
+      if (!process.stdout.writableNeedDrain) emit('pi_resources', resources());
+    }, 2000).unref();
+  }
   const runPrompt = asyncOrigin
       ? `${prompt}\n\n以下是发起该后台作业时已读过的用户消息，仅用于理解本次回执，不要重跑原始操作：\n${boundedText(redact(asyncOrigin), 20000)}`
       : prompt;
@@ -136,7 +159,10 @@ try {
       controller.signal.throwIfAborted();
       if (!frame.ok) throw Object.assign(new Error('workspace prompt unavailable'),
         {code: typeof frame.error === 'string' ? frame.error : 'instructions'});
-      if (skill === undefined) memorySnapshot = frame.memory;
+      if (skill === undefined) {
+        const disk = Number.isFinite(frame.disk) ? `；工作区文件系统可用 ${frame.disk} MiB（非 Pod 配额）` : '';
+        memorySnapshot = `${frame.memory ?? '内存采样不可用'}；Worker RSS ${Math.ceil(process.memoryUsage.rss() / 1048576)} MiB${disk}`;
+      }
       return skill === undefined ? frame.workspace ?? null : frame.skill;
     } finally {
       clearTimeout(timer);
@@ -195,10 +221,12 @@ try {
   let broadcastCursor = initial.broadcastCursor;
   let observedCancellation = false;
   const forwardedTools = new Set();
+  const submittedCalls = new Set();
   async function request(name, callId, args, observed) {
     requireProviderCurrent();
     const job = background?.forward(callId);
-    if (replies.has(callId)) throw Object.assign(new Error('重复的工具调用'), {code: 'tool_permission'});
+    if (submittedCalls.has(callId) || replies.has(callId)) throw Object.assign(new Error('重复的工具调用'), {code: 'tool_permission'});
+    submittedCalls.add(callId);
     const pending = Promise.withResolvers();
     replies.set(callId, pending);
     const cancelled = () => {
@@ -220,6 +248,7 @@ try {
       if (!frame.ok) throw Object.assign(new Error('宿主拒绝工具请求'), {code: frame.error});
       return frame.result;
     } finally {
+      replies.delete(callId);
       controller.signal.removeEventListener('abort', cancelled);
     }
   }
@@ -260,7 +289,7 @@ try {
       controller.signal.removeEventListener('abort', cancelled);
     }
   }
-  if (nativeChat) background = asyncTools(tools, {prefix: id, settings,
+  if (nativeChat) background = asyncTools(tools, {prefix: id, settings, initialSequence: resume?.jobs ?? 0,
     admit: info => jobFrame('async_tool_begin', info),
     publish: (info, result) => jobFrame('async_tool_local', info, {result: redactValue(result)}),
   });
@@ -294,10 +323,10 @@ try {
     cursor = batch;
     return batch.messages;
   };
-  let transcriptSequence = 0;
+  let transcriptSequence = resume?.sequence ?? 0;
   let assistantSequence = 0;
   let lastTranscriptAt = 0;
-  let nextCallRef = 0;
+  let nextCallRef = resume?.callRef ?? 0;
   const frameTimes = new Map();
   const turnCallRefs = new Map();
   function callRef(id) {
@@ -329,13 +358,14 @@ try {
       emit('pi_transcript', {active_tool: event.type === 'tool_execution_start' ? event.toolName : null});
     }
     if (event.type === 'turn_start') {
+      frameTimes.clear();
       assistantSequence = 0;
       turnCallRefs.clear();
     }
     if ((event.type === 'message_update' || event.type === 'message_end') && event.message.role === 'assistant' &&
       !event.message.teamAsyncEnvelope) {
       const now = Date.now();
-      if (event.type === 'message_update' && now - lastTranscriptAt < 200) return;
+      if (event.type === 'message_update' && (now - lastTranscriptAt < 200 || process.stdout.writableNeedDrain)) return;
       const entries = event.message.content.flatMap(block => {
         if (block.type === 'thinking' || block.type === 'text') {
           const content = block.type === 'thinking' ? block.thinking : block.text;
@@ -363,6 +393,8 @@ try {
   let classifiedFailure;
   let acceptedInput;
   let checkpoint;
+  let yielding = false;
+  let committed = false;
   function commitTurn(event) {
     if (!nativeChat || !acceptedInput) return;
     const {pending, cursors} = acceptedInput;
@@ -392,9 +424,19 @@ try {
     }
     entries.at(-1).harnessVersion = activeHarness.version ?? 0;
     emit('pi_history', {revision: history.revision++, entries: entries.map(entry => JSON.stringify(redactValue(entry))), jobs: outboundJobs});
+    committed = true;
     acceptedInput = undefined;
   }
   const result = await piAgentKernel.execute(settings, runPrompt, {
+    retainEvents: false,
+    resume: Boolean(resume),
+    yieldAfterTurn() {
+      if (!nativeChat || !governed || !acceptedInput || background.pending()) return false;
+      resources();
+      yielding = recycleRequested || completedTurns + 1 >= turnLimit;
+      if (yielding) committed = false;
+      return yielding;
+    },
     signal: controller.signal,
     persistedCount: history.messages.length,
     messages: [...history.messages, ...preloadNext(true)],
@@ -442,6 +484,15 @@ try {
           text: text.length > 32768 ? `${boundedText(text, 32768)}\n[错误信息已截断]` : text}]);
       },
       streamProvider: true,
+      async beforeModel() {
+        requireProviderCurrent();
+        phase = 'admission';
+        if (governed && !await jobFrame('memory_wait', {job: randomUUID(), name: 'model'})) {
+          throw Object.assign(new Error('内存不足，模型请求排队超时，尚未发送'), {code: 'memory_wait_timeout'});
+        }
+        requireProviderCurrent();
+        phase = 'streaming';
+      },
       onCompacted: (_count, boundary) => { checkpoint = boundary; },
       beforeRequest: requireProviderCurrent,
       projectRoleMessages: promptPrefixRoles,
@@ -475,9 +526,12 @@ try {
       }
     }}),
     onEvent(event) {
+      if (event.type === 'tool_execution_start') phase = 'tool';
+      if (event.type === 'turn_end') phase = 'checkpoint';
       observeTranscript(event);
       providerFailure.event(event);
       if (event.type === 'turn_end' && !['error', 'aborted', 'length'].includes(event.message.stopReason)) {
+        completedTurns++;
         commitTurn(event);
         for (const job of outboundJobs) acknowledgedJobs.add(job);
         outboundJobs = [];
@@ -494,7 +548,13 @@ try {
       }
     },
   });
-  if (shutdown === 'cancelled' && (result.status === 'cancelled' || gate.observedCancellation || observedCancellation)) {
+  if (!shutdown && yielding && committed && !result.unknownOutcome && !background.pending()) {
+    requireProviderCurrent();
+    const checkpoint = {revision: history.revision, lastId: history.lastId, sequence: transcriptSequence,
+      callRef: nextCallRef, jobs: background.sequence()};
+    if (!await jobFrame('pi_recycle', {job: randomUUID()}, {checkpoint})) throw new Error('control_stop');
+    status = 'recycled';
+  } else if (shutdown === 'cancelled' && (result.status === 'cancelled' || gate.observedCancellation || observedCancellation)) {
     status = 'cancelled';
   } else if (!shutdown && result.status === 'ended' &&
     (result.terminatedBy === terminal || nativeChat &&
@@ -520,10 +580,10 @@ try {
     // 宿主据此落可查询的系统错误；只取冒号前代码，不把正文/凭据带出去。
     const code = result.error?.split(':')[0]?.trim();
     const current = isCurrent();
-    const unknownTool = result.events?.some(event => event.type === 'tool_execution_end' && event.result?.details?.unknown === true);
+    const unknownTool = result.unknownOutcome;
     reason = unknownTool ? 'unknown_outcome'
       : gateScopeFailure ? gateScopeFailure
-      : classifiedFailure === 'provider_protocol_error' ? classifiedFailure
+      : ['provider_protocol_error', 'memory_wait_timeout', 'missing_credential'].includes(classifiedFailure) ? classifiedFailure
       : classifiedFailure === 'provider_error' && !/^http_\d+$/.test(code ?? '') ? classifiedFailure
       : /^[a-z][a-z0-9_]{0,63}$/.test(code ?? '') ? code
       : current === undefined ? 'runtime_busy' : current ? 'pi_failed' : 'tool_permission';
@@ -534,9 +594,10 @@ try {
     .includes(error.code) ? error.code
     : ['tool_permission', 'control_stop', 'provider_config'].includes(error.message) ? error.message : 'pi_failed';
 } finally {
+  clearInterval(monitor);
   if (shutdown === 'disconnected') status = 'disconnected';
   emit('pi_outcome', {status, ...(reason && !shutdown ? {reason} : {})});
-  process.exitCode = status === 'cancelled' ? 42 : ['ended', 'provider_rejected'].includes(status) ? 0 : 1;
+  process.exitCode = status === 'cancelled' ? 42 : status === 'recycled' ? 43 : ['ended', 'provider_rejected'].includes(status) ? 0 : 1;
   gate?.revoke();
   reader?.close();
   commands.off('close', disconnect);

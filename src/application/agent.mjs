@@ -30,7 +30,7 @@ function orderChannelResults(context) {
 async function createAgent(settings, {transport, messages = [], tools = [], onEvent = () => {}, beforeRequest,
   terminalTools = [], preloadNext, bareFinalReminder, onFailure, onProviderContext, onContextInput,
   projectRoleMessages, prepareProviderContext, streamProvider = false, onProviderResponse, preloadToolResults,
-  onCompacted, onProviderError, persistedCount = 0} = {}) {
+  onCompacted, onProviderError, persistedCount = 0, beforeModel, yieldAfterTurn} = {}) {
   const {Agent, Stream, isContextOverflow, isRecoverableLength} = await pi();
   let recoveryAttempted = false;
   let unknownOutcome = false;
@@ -42,7 +42,7 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
   const skippedTools = new Map();
   const backgroundTools = new Set(tools.filter(tool => tool.markBackground).map(tool => tool.name));
   const automatic = !prepareProviderContext && settings.compaction?.enabled
-    ? autoCompactor(settings, {transport, beforeSend: beforeRequest, streamProvider, backgroundTools, onCompacted, onProviderError,
+    ? autoCompactor(settings, {transport, beforeSend: beforeModel ?? beforeRequest, streamProvider, backgroundTools, onCompacted, onProviderError,
       history: messages.slice(0, persistedCount)})
     : null;
   const prepare = prepareProviderContext ?? automatic?.prepare;
@@ -90,7 +90,7 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
             const requestSettings = settings.compaction?.enabled && prepare && !automatic
               ? {...settings, length_retry_max_output: undefined} : settings;
             result = await complete(requestSettings, outbound, options?.signal, transport,
-              {stream: streamProvider, beforeSend: streamProvider ? beforeRequest : undefined, onProviderResponse, onProviderError, backgroundTools,
+              {stream: streamProvider, beforeSend: streamProvider ? beforeModel ?? beforeRequest : undefined, onProviderResponse, onProviderError, backgroundTools,
                 onProviderPartial: () => {
                   let previous = {thinking: '', text: ''};
                   return message => {
@@ -152,6 +152,8 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
     prepareNextTurnWithContext: preloadNext ? () => ({messages: prepared.splice(0)}) : undefined,
     finishTurn: ({message, toolResults}, signal) => {
       if (stoppedByTool) return {action: 'end'};
+      if (!signal?.aborted && !unknownOutcome && !channelConflict && toolResults.length &&
+          message.stopReason === 'toolUse' && yieldAfterTurn?.()) return {action: 'end'};
       if (!signal?.aborted) {
         const completed = preloadToolResults?.() ?? [];
         prepared = preloadNext?.(toolResults.length > 0 || completed.length > 0, channelConflict?.seq) ?? [];
@@ -231,10 +233,21 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
 
 export async function runAgent(settings, prompt, options = {}) {
   const events = [];
+  let fatalTool;
+  let terminalTool;
   let requestFailure;
   const agent = await createAgent(settings, {...options, onFailure: failure => { requestFailure = failure; },
     onEvent: async event => {
-      events.push(event);
+      if (event.type === 'tool_execution_end') {
+        if (event.result?.details?.unknown === true) fatalTool ??= event;
+        if ((options.terminalTools?.includes(event.toolName) ||
+            options.bareFinalReminder && event.result?.details?.endTurn) &&
+            !event.isError && event.result?.details?.ok === true && !event.result.details.asyncQueued) {
+          terminalTool = event;
+        }
+      }
+      if (options.retainEvents === 'all' || (options.retainEvents !== false &&
+          event.type !== 'message_update' && event.type !== 'tool_execution_update')) events.push(event);
       await options.onEvent?.(event);
     }});
   const abort = () => agent.abort();
@@ -242,15 +255,14 @@ export async function runAgent(settings, prompt, options = {}) {
   try {
     if (options.signal?.aborted) return {status: 'cancelled', messages: agent.state.messages, events};
     const completed = options.preloadToolResults?.() ?? [];
-    await agent.prompt(completed.length ? [
+    if (options.resume) {
+      if (completed.length) await agent.prompt(completed);
+      else await agent.continue();
+    } else await agent.prompt(completed.length ? [
       {role: 'user', content: [{type: 'text', text: prompt}], timestamp: Date.now()}, ...completed,
     ] : prompt);
     const final = agent.state.messages.filter(message => message.role === 'assistant').at(-1);
-    const fatalTool = events.find(event => event.type === 'tool_execution_end' && event.result?.details?.unknown === true);
-    const terminalTool = final?.stopReason === 'toolUse' && events.findLast(event =>
-      event.type === 'tool_execution_end' && (options.terminalTools?.includes(event.toolName) ||
-        options.bareFinalReminder && event.result?.details?.endTurn) &&
-      !event.isError && event.result?.details?.ok === true && !event.result.details.asyncQueued);
+    if (final?.stopReason !== 'toolUse') terminalTool = undefined;
     const status = final?.stopReason === 'aborted' ? 'cancelled' :
       fatalTool || (final?.stopReason !== 'stop' && !terminalTool && !final?.teamDeferred) ? 'error' : 'ended';
     const error = final?.errorMessage ||
@@ -261,7 +273,7 @@ export async function runAgent(settings, prompt, options = {}) {
         final?.stopReason === 'length' ? {code: 'output_limit'} : requestFailure;
       options.onFailure?.(failure);
     }
-    return {status, error: error && redact(error), messages: agent.state.messages, events, review: '未独立互审',
+    return {status, error: error && redact(error), messages: agent.state.messages, events, unknownOutcome: Boolean(fatalTool), review: '未独立互审',
       ...(status === 'ended' && terminalTool ? {terminatedBy: terminalTool.toolName} : {})};
   } finally {
     options.signal?.removeEventListener('abort', abort);
