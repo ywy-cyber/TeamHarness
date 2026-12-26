@@ -329,6 +329,7 @@ fn apply(db:&Database, team:&str, generation:i64, cmd:&Command<'_>) -> Result<Va
                 }
                 ("resume",Some("paused"|"blocked"|"idle")) => {
                     if expired(&goal,now()) { return Err("Goal: 截止时间已到".into()); }
+                    if goal["schedule_version"] == 2 { goal["renewals"] = json!({}); }
                     if goal["status"] == "idle" {
                         if at_limit(&goal) { return Err("Goal: 已达轮次上限".into()); }
                         goal["round"]=json!(goal["round"].as_i64().ok_or("invalid round")?+1);
@@ -465,10 +466,10 @@ pub fn reconcile_reports(db: &Database, team: &str, generation: i64, dispatch: O
         if evidence.is_empty() || row["policy"].as_str().is_some_and(|policy| !policy.is_empty() && policy!=id) {continue;}
         let mut goal=decode(db.text(c"SELECT coalesce((SELECT value FROM records WHERE key='goal:'||?),'null')",&[Text(id)])?)?;
         let actor=row["actor"].as_str().ok_or("missing agent")?;
-        if goal["generation"]!=generation || !matches!(goal["status"].as_str(),Some("blocked"|"running")) ||
+        if goal["generation"]!=generation || expired(&goal,now()) || !matches!(goal["status"].as_str(),Some("blocked"|"running"|"idle")) ||
             !goal["agents"].as_array().is_some_and(|agents| agents.iter().any(|member| member==actor)) {continue;}
         let Some(original)=goal["dispatches"][actor].as_i64() else {continue};
-        let missing=goal["member_status"][actor]=="blocked" && goal["reports"][actor]=="";
+        let missing=matches!(goal["member_status"][actor].as_str(),Some("blocked"|"wait")) && goal["reports"][actor]=="";
         if (!missing && goal["member_status"][actor]!="reported") || original>=row["dispatch"].as_i64().unwrap_or(0) {continue;}
         if db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND agent=? AND generation=? AND status='finished'
             AND json_extract(context,'$.goalId')=? AND json_extract(context,'$.goalAck')=1
@@ -478,13 +479,18 @@ pub fn reconcile_reports(db: &Database, team: &str, generation: i64, dispatch: O
         db.run(c"INSERT OR REPLACE INTO records(key,value) VALUES('message-goals:'||?,json_array(?))",
             &[Text(row["message"].as_str().ok_or("missing message")?),Text(id)])?;
         goal["reports"][actor]=json!(text.chars().take(1200).collect::<String>());
-        if goal["status"]=="blocked" {
+        if goal["status"]=="idle" {
+            if all_members(&goal, |status| status=="done") {
+                let agents: Vec<String> = serde_json::from_value(goal["agents"].clone()).map_err(|error| error.to_string())?;
+                settle(db,generation,&mut goal,&agents,now())?;
+            }
+        } else if goal["status"]=="blocked" {
             if all_members(&goal, |status| status=="done") {
                 if goal["hold_until_deadline"] == true || goal["continuous"] == true {
                     transition(&mut goal,"idle","已确认，等待新条件或截止");
                     goal["next_review_at"] = goal["final_review_at"].clone();
                 } else { transition(&mut goal,"completed","全员已报告完成"); }
-            } else if missing {
+            } else if missing && goal["reason"].as_str().is_some_and(|reason| reason.contains(&format!("{actor}：派发 #{original} "))) {
                 let remaining=goal["reason"].as_str().unwrap_or_default().split('；')
                     .filter(|reason| !reason.starts_with(&format!("{actor}：派发 #{original} "))).collect::<Vec<_>>().join("；");
                 goal["reason"]=json!(if remaining.is_empty() {"已补交报告，请恢复目标继续推进"} else {&remaining});
@@ -566,9 +572,8 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
                 }
                 if goal["schedule_version"] == 2 {
                     let state = if report.starts_with("[GOAL_RESUME]") { "continue" }
-                        else if report.is_empty() || report.starts_with("[GOAL_BLOCKED]") {
-                            if goal["non_blocking"] == true { "external" } else { "blocked" }
-                        } else { confirmation(&report,goal["non_blocking"] == true).unwrap_or("wait") };
+                        else if report.starts_with("[GOAL_BLOCKED]") { "external" }
+                        else { confirmation(&report,goal["non_blocking"] == true).unwrap_or("wait") };
                     goal["reports"][agent] = json!(report.chars().take(1200).collect::<String>());
                     goal["member_status"][agent] = json!(state);
                     changed = true;
@@ -688,9 +693,9 @@ fn settle(db: &Database, generation: i64, goal: &mut Value, agents: &[String], a
         else if capped { "连续续跑已达上限，等待复核或恢复" } else { "暂无下一步，等待新输入或恢复" };
     transition(goal,"idle",reason);
     goal["next_review_at"] = Value::Null;
-    if !external && !at_limit(goal) && goal["final_reviewed"] != true && let Some(last) = goal["final_review_at"].as_i64() {
+    if !at_limit(goal) && goal["final_reviewed"] != true && let Some(last) = goal["final_review_at"].as_i64() {
         let count = goal["review_count"].as_u64().unwrap_or(0);
-        let due = if confirmed_complete || count >= 5 { last } else { last.min(at + (300_000 << count)) };
+        let due = if confirmed_complete || external { last } else { last.min(at + (300_000 << count.min(2))) };
         goal["next_review_at"] = json!(due);
     }
     Ok(())
@@ -699,7 +704,7 @@ fn settle(db: &Database, generation: i64, goal: &mut Value, agents: &[String], a
 fn wake_from_delivery(db: &Database, generation: i64, goal: &mut Value) -> Result<bool,String> {
     if at_limit(goal) { return Ok(false); }
     let id = goal["id"].as_str().ok_or("invalid goal")?;
-    let row = decode(db.text(c"SELECT coalesce((SELECT json_object('id',id,'agent',agent) FROM team_dispatch
+    let row = decode(db.text(c"SELECT coalesce((SELECT json_object('id',id,'agent',agent,'wake',json_extract(context,'$.wakeGoal')) FROM team_dispatch
         WHERE generation=?1 AND status='pending' AND json_extract(context,'$.goalId') IS NULL
         AND (json_extract(context,'$.wakeGoal')=?2 OR (json_extract(context,'$.policyGoal')=?2 AND
             (json_extract(context,'$.asyncWake')=1 OR json_extract(context,'$.inboxSeq') IS NOT NULL)))
@@ -712,6 +717,7 @@ fn wake_from_delivery(db: &Database, generation: i64, goal: &mut Value) -> Resul
     let patch = json!({"goalSlice":true,"goalDeadline":goal["deadline_at"],"goalRound":round,"goalId":id});
     db.run(c"UPDATE team_dispatch SET context=json_set(json_patch(context,?),'$.prompt',coalesce(json_extract(context,'$.prompt'),'')||char(10)||?) WHERE id=?",
         &[Text(&patch.to_string()),Text(&prompt),Integer(dispatch)])?;
+    if row["wake"] == id { goal["renewals"][agent] = json!(0); }
     goal["dispatches"][agent]=json!(dispatch);
     goal["member_status"][agent]=json!("pending");
     goal["round"]=json!(round);
@@ -728,7 +734,7 @@ fn review(db: &Database, team: &str, generation: i64, goal: &mut Value, at: i64)
     if agents.is_empty() { return Err("invalid goal members".into()); }
     let candidate = agents.iter().cycle().skip(count % agents.len()).take(agents.len()).find(|agent| {
         let status = &goal["member_status"][*agent];
-        status == "wait" || (final_pass && status == "done")
+        status == "wait" || (final_pass && (status == "done" || status == "external"))
     });
     let Some(agent) = candidate else { return Ok(()); };
     if let Err(reason) = validate(db,team,&json!({"agents":[agent]})) {
@@ -738,6 +744,7 @@ fn review(db: &Database, team: &str, generation: i64, goal: &mut Value, at: i64)
     goal["review_count"] = json!(count+1);
     goal["final_reviewed"] = json!(final_pass);
     goal["review_agent"] = json!(agent);
+    goal["renewals"][agent] = json!(0);
     goal["round"] = json!(goal["round"].as_i64().ok_or("invalid round")?+1);
     enqueue(db,generation,goal,agent)?;
     transition(goal,"running","");
@@ -893,21 +900,80 @@ mod tests {
         assert_eq!(goal(&db)["renewals"]["B"],3);
         assert_eq!(goal(&db)["round"],4);
         assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch",&[]).unwrap(),Some(5));
+        send(&db,"/goal resume G-0001").unwrap();
+        assert_eq!(goal(&db)["renewals"],json!({}));
     }
 
     #[test]
-    fn idle_delivery_reuses_one_dispatch_and_external_wait_skips_reviews() {
+    fn idle_delivery_reuses_one_dispatch_and_external_wait_skips_regular_reviews() {
         let (_file,db)=fixture();
         send(&db,"/goal @A @B verify --duration=4h").unwrap();
         intent(&db,1,"blocked");
         intent(&db,2,"done");
-        let end=goal(&db)["deadline_at"].as_i64().unwrap();
-        assert_eq!(tick(&db,"t",0).unwrap(),Some(end));
+        assert_eq!(tick(&db,"t",0).unwrap(),goal(&db)["final_review_at"].as_i64());
         db.run(c"INSERT INTO team_dispatch VALUES(3,0,'A','{\"wakeGoal\":\"G-0001\"}','pending',NULL)",&[]).unwrap();
         tick(&db,"t",0).unwrap();
         assert_eq!(goal(&db)["member_status"],json!({"A":"pending","B":"done"}));
         intent(&db,3,"done");
         assert_eq!(goal(&db)["status"],"completed");
+    }
+
+    #[test]
+    fn capped_member_can_continue_after_review_or_targeted_input() {
+        for targeted in [true,false] {
+            let (_file,db)=fixture();
+            send(&db,"/goal @A verify --duration=4h").unwrap();
+            for id in 1..=4 { intent(&db,id,"continue"); }
+            let snapshot=goal(&db);
+            assert_eq!(snapshot["renewals"]["A"],3);
+            if targeted {
+                db.run(c"INSERT INTO team_dispatch VALUES(5,0,'A','{\"wakeGoal\":\"G-0001\"}','pending',NULL)",&[]).unwrap();
+                tick(&db,"t",0).unwrap();
+            } else {
+                tick_at(&db,"t",0,snapshot["next_review_at"].as_i64().unwrap()).unwrap();
+            }
+            intent(&db,5,"continue");
+            assert_eq!(goal(&db)["renewals"]["A"],1);
+            assert_eq!(goal(&db)["round"],6);
+            assert_eq!(goal(&db)["deadline_at"],snapshot["deadline_at"]);
+        }
+    }
+
+    #[test]
+    fn silent_wait_keeps_reviewing_until_final_checkpoint() {
+        let (_file,db)=fixture();
+        send(&db,"/goal --non-blocking --duration=4h @A verify").unwrap();
+        finish(&db,1,"");
+        let mut snapshot=goal(&db);
+        assert_eq!(snapshot["member_status"]["A"],"wait");
+        let last=snapshot["final_review_at"].as_i64().unwrap();
+        let mut at=snapshot["next_review_at"].as_i64().unwrap();
+        for count in 1..=13 {
+            tick_at(&db,"t",0,at).unwrap();
+            snapshot=goal(&db);
+            assert_eq!(snapshot["review_count"],count);
+            snapshot["member_status"]["A"]=json!("wait");
+            settle(&db,0,&mut snapshot,&["A".to_owned()],at).unwrap();
+            save(&db,&snapshot).unwrap();
+            if at==last { break; }
+            at=last.min(at+if count==1 {600_000} else {1_200_000});
+            assert_eq!(snapshot["next_review_at"],at);
+        }
+        assert_eq!(snapshot["final_reviewed"],true);
+        assert!(snapshot["next_review_at"].is_null());
+    }
+
+    #[test]
+    fn external_only_gets_one_final_review() {
+        let (_file,db)=fixture();
+        send(&db,"/goal @A verify --duration=4h").unwrap();
+        intent(&db,1,"blocked");
+        let last=goal(&db)["final_review_at"].as_i64().unwrap();
+        assert_eq!(tick_at(&db,"t",0,last-1).unwrap(),Some(last));
+        tick_at(&db,"t",0,last).unwrap();
+        assert_eq!(goal(&db)["review_agent"],"A");
+        intent(&db,2,"blocked");
+        assert!(goal(&db)["next_review_at"].is_null());
     }
 
     #[test]
@@ -993,7 +1059,7 @@ mod tests {
         db.run(c"INSERT INTO ledger_message(team_id,source,kind,external_id,body) VALUES
             ('t','B','speech','stop:2:end','{\"type\":\"update\",\"text\":\"[GOAL_DONE] personal work\"}')",&[]).unwrap();
         db.immediate(|| projected(&db,"t",0,2)).unwrap();
-        assert_eq!(goal(&db)["status"],"blocked");
+        assert_eq!(goal(&db)["status"],"idle");
         for (actor,kind,policy,body) in [
             ("C","update","","[GOAL_DONE] G-0001 outsider"),
             ("B","chat","","[GOAL_DONE] G-0001 chat"),
@@ -1008,7 +1074,7 @@ mod tests {
             db.run(c"INSERT INTO ledger_message(team_id,source,kind,external_id,body,id) VALUES('t',?,'speech','r4:'||?||':call',?,'M-'||last_insert_rowid())",
                 &[Text(actor),Integer(dispatch),Text(&json!({"type":kind,"text":body}).to_string())]).unwrap();
             db.immediate(|| projected(&db,"t",0,dispatch)).unwrap();
-            assert_eq!(goal(&db)["status"],if body.contains("复核通过") {"completed"} else {"blocked"});
+            assert_eq!(goal(&db)["status"],if body.contains("复核通过") {"completed"} else {"idle"});
         }
         let completed=goal(&db);
         assert_eq!(db.text(c"SELECT value FROM records WHERE key='message-goals:M-8'",&[]).unwrap(),r#"["G-0001"]"#);
@@ -1222,12 +1288,12 @@ mod tests {
         send(&db,"/goal @A @B first goal").unwrap();
         finish(&db,1,&json!({"evidence":["长".repeat(1500)],"text":"[GOAL_DONE] checked"}).to_string());
         finish(&db,2,&json!({"subject":"check","text":"[GOAL_BLOCKED] need access"}).to_string());
-        assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"blocked"}));
-        assert_eq!(goal(&db)["reason"],"B：[GOAL_BLOCKED] need access");
+        assert_eq!(goal(&db)["member_status"],json!({"A":"done","B":"external"}));
+        assert_eq!(goal(&db)["status"],"idle");
         send(&db,"/goal resume G-0001").unwrap();
         db.run(c"UPDATE team_dispatch SET status='finished' WHERE id=3",&[]).unwrap();
         db.immediate(|| projected(&db,"t",0,3)).unwrap();
-        assert_eq!(goal(&db)["reason"],"B：派发 #3 已结束，但本轮未向用户广播进展");
+        assert_eq!(goal(&db)["member_status"]["B"],"wait");
     }
 
     #[test]
@@ -1296,7 +1362,8 @@ mod tests {
         db.run(c"UPDATE team_dispatch SET status='needs_check',
             context=json_set(context,'$.needsCheckReason','provider_transport_error') WHERE id=2",&[]).unwrap();
         tick(&db,"t",0).unwrap();
-        assert_eq!(goal(&db)["reason"],"A：[GOAL_BLOCKED] missing file；B：派发 #2 待核对（provider_transport_error）");
+        assert_eq!(goal(&db)["reports"]["A"],"[GOAL_BLOCKED] missing file");
+        assert_eq!(goal(&db)["reason"],"B：派发 #2 待核对（provider_transport_error）");
         assert!(send(&db,"/goal resume G-0001").is_err());
     }
 
@@ -1305,9 +1372,6 @@ mod tests {
         let (_file,db)=fixture();
         send(&db,"/goal @A first goal --max-rounds=1").unwrap();
         finish(&db,1,"[GOAL_BLOCKED] help");
-        assert_eq!(goal(&db)["status"],"blocked");
-        send(&db,"/goal resume G-0001").unwrap();
-        finish(&db,2,"[GOAL_DONE]");
         assert_eq!(goal(&db)["status"],"limit");
         assert!(send(&db,"/goal resume G-0001").is_err());
         send(&db,"/goal @A first goal").unwrap();
