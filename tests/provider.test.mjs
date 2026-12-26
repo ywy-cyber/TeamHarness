@@ -314,7 +314,7 @@ async function providerTests(test, settings) {
   });
   await test('自动摘要截断时只扩大摘要预算，完整摘要只提交一次', async () => {
     const configured = config({...settings, context_window: 65536, max_output: 12000,
-      length_retry_max_output: undefined, max_context_chars: 10000, compaction: {keepRecentTokens: 1000}});
+      length_retry_max_output: 4096, max_context_chars: 10000, compaction: {keepRecentTokens: 1000}});
     const budgets = [];
     let checkpoints = 0;
     const result = await runAgent(configured, 'latest task', {
@@ -325,6 +325,7 @@ async function providerTests(test, settings) {
       transport: async (_url, request) => {
         const wire = checkedWire(request);
         if (wire.tools) {
+          assert.equal(wire.max_tokens, 12000);
           assert.match(request.body, /complete checkpoint/);
           assert.doesNotMatch(request.body, /partial checkpoint/);
           return reply('done')();
@@ -334,8 +335,53 @@ async function providerTests(test, settings) {
       },
     });
     assert.equal(result.status, 'ended', result.error);
-    assert.deepEqual(budgets, [8192, 12000]);
+    assert.deepEqual(budgets, [6000, 12000]);
     assert.equal(checkpoints, 1);
+  });
+  await test('Responses 摘要按单次输出上限扩容，普通重试配置不能压低摘要额度', async () => {
+    const entries = ['old '.repeat(4000), 'latest'].map((text, index) => ({
+      type: 'message', id: String(index), parentId: index ? '0' : null, timestamp: new Date(index).toISOString(),
+      message: {role: 'user', content: [{type: 'text', text}], timestamp: index},
+    }));
+    for (const output of [131072, 262144, 12001, 1]) {
+      const configured = config({...settings, api: 'openai-responses', context_window: 1048576,
+        max_output: output, length_retry_max_output: 4096, compaction: {}});
+      const budgets = [];
+      const transport = async (_url, request) => {
+        const wire = JSON.parse(request.body);
+        budgets.push(wire.max_output_tokens);
+        const truncated = budgets.length === 1;
+        return {ok: true, json: async () => ({status: truncated ? 'incomplete' : 'completed',
+          incomplete_details: truncated ? {reason: 'max_output_tokens'} : undefined,
+          output: [{type: 'message', role: 'assistant', content: [{type: 'output_text', text: truncated ? 'partial' : 'complete'}]}]})};
+      };
+      const summary = compactEntries(configured, entries, {keepRecentTokens: 5, transport});
+      if (output === 1) {
+        await assert.rejects(summary, {code: 'compaction_length'});
+        assert.deepEqual(budgets, [1]);
+      } else {
+        assert.equal((await summary).summary, 'complete');
+        assert.deepEqual(budgets, [Math.ceil(output / 2), output]);
+      }
+    }
+  });
+  await test('摘要按实际请求剩余窗口收紧预算，普通请求仍严格预留输出', async () => {
+    const configured = config({...settings, context_window: 12000, max_output: 9000, compaction: {}});
+    const context = {messages: [{role: 'user', content: [{type: 'text', text: 'old '.repeat(5000)}]}]};
+    const wire = wireRequest(configured, context);
+    const remaining = configured.context_window - Math.ceil(Buffer.byteLength(JSON.stringify([wire.messages, wire.tools])) / 4);
+    const budgets = [];
+    const transport = async (_url, request) => {
+      budgets.push(JSON.parse(request.body).max_tokens);
+      return choice('length', {content: 'partial'});
+    };
+    await assert.rejects(complete(configured, context, undefined, transport), {code: 'context_limit'});
+    const response = await complete(configured, context, undefined, transport, {summary: true});
+    assert.equal(response.stopReason, 'length');
+    assert.deepEqual(budgets, [Math.ceil(remaining / 2), remaining]);
+    await assert.rejects(complete({...configured, context_window: 4000}, context, undefined, transport,
+      {summary: true}), {code: 'context_limit'});
+    assert.equal(budgets.length, 2);
   });
   await test('原生 Pi 摘要通过统一 provider，原历史不变且截断摘要拒绝保存', async () => {
     const entries = [

@@ -52,9 +52,7 @@ export function autoCompactor(settings, {transport, beforeSend, streamProvider, 
         const optional = !force && !required(size);
         if (optional && history.reduce((sum, message) => sum + estimateTokens(message), 0) <= limits.keepRecentTokens) break;
         const minimum = protectedIndex < 0 ? 0 : history.slice(protectedIndex).reduce((sum, message) => sum + estimateTokens(message), 0);
-        const result = await compactEntries({...settings, max_output: Math.min(settings.max_output, 8192),
-          length_retry_max_output: Math.min(settings.max_output, 16384, settings.length_retry_max_output ?? Infinity)},
-        entries, {...limits, transport, signal, beforeSend, streamProvider, onProviderError,
+        const result = await compactEntries(settings, entries, {...limits, transport, signal, beforeSend, streamProvider, onProviderError,
           minimumKeepTokens: minimum, acceptCut: cut => (protectedIndex < 0 || Number(cut) <= protectedIndex) &&
             !history[Number(cut)]?.teamConflictCallId});
         if (!result && optional) break;

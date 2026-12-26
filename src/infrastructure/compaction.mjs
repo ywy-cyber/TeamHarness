@@ -26,7 +26,8 @@ export async function compactEntries(settings, entries, {transport, signal, inst
       if (signal?.aborted) throw signal.reason ?? new Error('压缩已取消');
       const messages = context.systemPrompt
         ? [{role: 'system', content: context.systemPrompt}, ...context.messages] : context.messages;
-      const response = await complete(settings, {...context, messages}, signal, transport, {beforeSend, stream: streamProvider, onProviderError});
+      const response = await complete(settings, {...context, messages}, signal, transport,
+        {summary: true, beforeSend, stream: streamProvider, onProviderError});
       ensure(response.stopReason !== 'length', 'compaction_length', '摘要达到输出上限，未保存');
       ensure(response.stopReason === 'stop', 'compaction', '摘要未正常结束，未保存');
       ensure(response.content.some(block => block.type === 'text' && block.text?.trim()),

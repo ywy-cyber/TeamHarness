@@ -270,7 +270,7 @@ function providerDetail(error, key) {
     .replace(/((?:api[_-]?key|access_token|password|authorization)["']?\s*[:=]\s*["']?)(?:Bearer\s+)?[^"'\s&,}]+/gi, '$1[REDACTED]');
 }
 
-export async function complete(settings, context, signal, transport, {stream = false, beforeSend,
+export async function complete(settings, context, signal, transport, {stream = false, summary = false, beforeSend,
   onProviderResponse, onProviderPartial, onProviderError, backgroundTools} = {}) {
   ensure(transport || settings.network, 'network_denied', '默认禁止真实网络；需授权后显式配置 network');
   const key = transport ? 'injected-test-key' : resolveCredential(settings);
@@ -280,11 +280,14 @@ export async function complete(settings, context, signal, transport, {stream = f
   request.stream = stream;
   const wire = responses ? responsesRequest(settings, request, reasoningItems) : request;
   const available = settings.context_window === undefined ? Infinity : settings.context_window - inputTokens(wire);
-  ensure(request.max_tokens <= available, 'context_limit', '请求与预留输出超过模型上下文窗口');
-  const retryOutput = Math.min(request.max_tokens * 2, available, settings.length_retry_max_output ?? request.max_tokens);
+  const capacity = Math.min(request.max_tokens, available);
+  ensure(capacity > 0 && (summary || request.max_tokens <= available), 'context_limit', '请求与预留输出超过模型上下文窗口');
+  const budget = summary
+    ? {maxOutput: Math.ceil(capacity / 2), retryOutput: capacity}
+    : {maxOutput: request.max_tokens,
+      retryOutput: Math.min(request.max_tokens * 2, available, settings.length_retry_max_output ?? request.max_tokens)};
   const endpoint = settings.base_url.replace(/\/+$/, '') + (responses ? '/responses' : '/chat/completions');
   const retries = settings.retries ?? 5;
-  const budget = {maxOutput: request.max_tokens, retryOutput};
   let choice;
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
