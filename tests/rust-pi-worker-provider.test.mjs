@@ -198,6 +198,8 @@ test('HTTP 400 closes the rejected dispatch without retrying or locking the agen
   const finished = await run.event('finished');
   assert.equal(finished.status, 'error');
   assert.equal(finished.error, 'http_400');
+  assert.equal(finished.generation, (await run.event('started')).generation);
+  assert.ok(Number.isSafeInteger(finished.at));
   assert.equal(providerCalls.filter(call => call.prompt === 'invalid request').length, 1);
   assert(!run.frames.some(frame => ['needs_check', 'pi_tool'].includes(frame.event)));
   await run.quit();
@@ -207,8 +209,12 @@ test('provider failures have distinct safe reasons and never dispatch a partial 
   for (const [prompt, reason] of [['provider HTTP error', 'http_403'], ['unfinished SSE', 'provider_protocol_error'],
     ['broken provider transport', 'provider_transport_error'], ['provider SSE error', 'provider_in_band_error']]) {
     const run = start(t, prompt);
-    await run.event('needs_check');
+    const check = await run.event('needs_check');
     const outcome = await run.event('pi_outcome');
+    assert.equal(check.id, outcome.id);
+    assert.equal(check.generation, outcome.generation);
+    assert.equal(check.error, reason);
+    assert.ok(Number.isSafeInteger(check.at) && Number.isSafeInteger(outcome.at));
     assert.equal(outcome.status, 'error');
     assert.equal(outcome.reason, reason);
     assert.equal(providerCalls.filter(call => call.prompt === prompt).length,

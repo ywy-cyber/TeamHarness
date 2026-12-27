@@ -163,6 +163,30 @@ fn needs_check_reason(reason: Option<&str>) -> &str {
         .unwrap_or("missing_or_invalid_receipt")
 }
 
+fn audited_outcome(frame: &Value) -> Value {
+    let status = match frame["status"].as_str() {
+        Some(value @ ("ended" | "cancelled" | "disconnected" | "provider_rejected" | "recycled" | "error")) => value,
+        _ => "error",
+    };
+    let mut event = json!({"event":"pi_outcome", "id":frame["id"], "generation":frame["generation"],
+        "at":now(), "status":status});
+    if let Some(reason) = frame.get("reason") {
+        event["reason"] = json!(needs_check_reason(reason.as_str()));
+    }
+    event
+}
+
+#[test]
+fn outcome_excludes_arbitrary_worker_details() {
+    let event = audited_outcome(&json!({"id":7,"generation":3,"status":"private status",
+        "reason":"error: private response","body":"private text"}));
+    assert_eq!(event["status"],"error");
+    assert_eq!(event["reason"],"missing_or_invalid_receipt");
+    assert!(!event.to_string().contains("private"));
+    assert_eq!(event["generation"],3);
+    assert!(event["at"].is_i64());
+}
+
 #[test]
 fn needs_check_distinguishes_receipt_failure_without_leaking_details() {
     assert_eq!(needs_check_reason(Some("http_503")), "http_503");
@@ -412,6 +436,7 @@ impl Host<'_> {
                     } else if frame["event"] == "pi_transcript" {
                         if receipt.is_none() { reader_transcript.push(id, &frame); }
                     } else if frame["event"] == "pi_outcome" {
+                        let frame = audited_outcome(&frame);
                         if receipt.is_none() {
                             let status = frame["status"].as_str().unwrap_or("error");
                             if status == "recycled" && recycling {
@@ -875,7 +900,7 @@ impl Host<'_> {
             let summary = format!("{agent} 运行失败：{detail}");
             let indexed = format!("system\n{agent}\n{reason}\n{summary}");
             let payload = json!({"agent":agent, "error":reason, "status":status, "dispatch_id":id,
-                "session":session}).to_string();
+                "session":session,"generation":self.generation}).to_string();
             self.db.run(c"INSERT INTO stream(team_id,kind,ref_id,source,summary,index_text,payload,at)
                 VALUES (?,'system',?,?,?,?,?,?)", &[Text(self.team()), Text(&id.to_string()),
                 Text(&agent), Text(&summary), Text(&indexed), Text(&payload), Integer(at)])?;
@@ -1015,9 +1040,13 @@ impl Host<'_> {
             let closed = failed.as_ref().is_some_and(|(_, reason)| reason != "unknown_outcome"
                 && (self.side_effects.contains(&id) || matches!(reason.as_str(), "tool_timeout" | "memory_wait_timeout" | "http_400" | "http_402"
                     | "compaction" | "compaction_length" | "compaction_empty")));
+            let mut event = json!({"event":if closed || success {"finished"} else {"needs_check"},
+                "id":id,"generation":self.generation});
             if closed {
                 let (status, reason) = failed.as_ref().expect("closed failure");
                 self.finish_failed(id, status, reason, run.as_ref())?;
+                event["status"] = json!(status);
+                event["error"] = json!(reason);
             } else if success {
                 match projected {
                     Some(Some(PiReceipt::Ended(cursors))) => self.finish_projected(id, cursors, run.as_ref())?,
@@ -1032,7 +1061,8 @@ impl Host<'_> {
                 let reason = if killed { "worker_memory_limit" } else {
                     needs_check_reason(failed.as_ref().map(|(_, reason)| reason.as_str()))
                 };
-                eprintln!("dispatch_needs_check id={id} reason={reason}");
+                event["error"] = json!(reason);
+                eprintln!("dispatch_needs_check id={id} reason={reason} generation={}", self.generation);
                 let agent = self.db.text(c"SELECT coalesce((SELECT agent FROM team_dispatch WHERE id=?),'')",
                     &[Integer(id)])?;
                 self.db.immediate(|| {
@@ -1063,12 +1093,7 @@ impl Host<'_> {
             }
             self.runs.remove(&id);
             self.side_effects.remove(&id);
-            let mut event = json!({"event":if closed || success {"finished"} else {"needs_check"},"id":id});
-            if closed {
-                let (status, reason) = failed.as_ref().expect("closed failure");
-                event["status"] = json!(status);
-                event["error"] = json!(reason);
-            }
+            event["at"] = json!(now());
             emit(event);
         }
         Ok(!exited.is_empty() || !detached_exits.is_empty())
