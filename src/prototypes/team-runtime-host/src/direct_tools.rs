@@ -83,7 +83,7 @@ pub(super) fn run(host: &Host<'_>, dispatch: i64, actor: &str, call: &str,
     db.run(c"INSERT INTO ledger_search(rowid,index_text,kind,ref_id)
         VALUES (last_insert_rowid(),?,'direct_exchange',?)",
         &[Text(&indexed), Text(&id)])?;
-    let policy = crate::questions::policy_goal(db,dispatch)?;
+    let policy = crate::goals::message_policy(db,host.team(),host.generation,dispatch,reply_to)?;
     for target in &targets {
         crate::delivery::enqueue(db, host.generation, target, crate::delivery::Delivery::Preload,
             json!({"inboxSeq":seq,"replyMode":"peer_message","policyGoal":policy}))?;

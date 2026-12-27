@@ -14,6 +14,7 @@
 | 想做什么 | 入口 |
 |---|---|
 | 对话、管理目标、答复问题、过滤事件、回看上下文 | [工作台与协作](docs/workflow.md) |
+| 给运行中的目标补充信息、确认续跑和排查待命 | [Goal V2 应用接入与排障](docs/goal-v2-guide.md) |
 | 配置模型、预算、Agent、提示词和 Skills | [配置指南](docs/configuration.md) |
 | 绑定目录、选择权限、排查 Bash 不可用 | [工作区](docs/session-workspace.md) · [权限](docs/harness-permissions.md) |
 | 了解广播、私信、异步回执和目标报告 | [工具协议](docs/tools.md) |
@@ -71,7 +72,7 @@ TEAMHARNESS_SESSION_LIMIT=2 node scripts/serve-persistent.mjs "$release" --memor
 - 采样可能漏掉瞬时峰值。Linux 若有 cgroup v2 委派权限，可将 `TEAMHARNESS_JOB_CGROUP` 指向 `/sys/fs/cgroup/` 下预先配置有限 `memory.max` 的可写专用叶组，例如 4 GiB 容器里给作业组 3072 MiB，API 和 Rust 宿主留在组外。Worker、辅助进程与 Bash 在执行前移入该组。未委派时不要设置；不自动修改系统配额。运行期间不要删除数据目录中的 `.teamharness-memory-*.lock`。
 - Unix 服务及其子进程将 `RLIMIT_CORE` 软硬限设为零，避免普通崩溃转储占满磁盘。工作区文件系统可用空间低于 256 MiB 时拒绝新 Bash、写入和编辑，返回 `disk_pressure`。不扫描删除用户文件；文件系统可用量不代表 Pod 临时盘配额，也不能限制已启动命令的写入量。
 
-默认不开放完全访问。仅在信任成员和工作区时，才用 `TEAMHARNESS_ENABLE_FULL_ACCESS=1 node scripts/serve-persistent.mjs "$release"` **替代**普通启动。该开关允许选择此档，不会把所有会话升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。
+常驻启动脚本默认允许选择完全访问，已选此档的会话重启后继续生效，其他会话不会自动升权。完全访问的 Bash 可使用宿主账号的文件和网络权限，无逐条审批。不信任成员或工作区时，请用 `TEAMHARNESS_ENABLE_FULL_ACCESS=0 node scripts/serve-persistent.mjs "$release"` 关闭此档。
 
 普通重启保留会话和文件。专用 `work` 调试重置与独立验收不是普通启动步骤，见[隔离规则](docs/acceptance-campaign.md)。
 

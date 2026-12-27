@@ -8,7 +8,7 @@
 | `workspace-write` | 读写限于工作区；原生写工具拒绝符号链接和多硬链接文件 | macOS 用 Seatbelt，Linux 用 Bubblewrap；沙箱不可用时拒绝，不降级 |
 | `full-access`（别名 `danger-full-access`） | 以宿主账号权限访问文件，仍受工具自身限制 | 直接运行本机 Bash，继承宿主账号的文件和网络权限 |
 
-`full-access` 默认关闭。只有启动时显式启用 `--enable-full-access` 或设置 `TEAMHARNESS_ENABLE_FULL_ACCESS=1` 才能选择；关闭时已保存的该档按 `workspace-write` 执行。没有审批流程。
+常驻启动脚本 `scripts/serve-persistent.mjs` 默认设置 `TEAMHARNESS_ENABLE_FULL_ACCESS=1`，允许选择 `full-access` 并保留已选此档的会话权限，不改变其他会话的档位。显式设置 `TEAMHARNESS_ENABLE_FULL_ACCESS=0` 可关闭此档。直接启动底层服务时仍需 `--enable-full-access` 或设置该变量为 `1`。完全访问没有逐条审批。
 
 `bash` 是唯一命令工具，目录浏览也走它；旧 `exec` 和 `list_directory` 不再注册或执行。Bash 从绑定的工作区根启动，不提供交互终端。受限 Bash 的 `HOME`、`TMPDIR` 指向工作区内的 `.teamharness/bash-runtime/`，不可访问宿主网络或宿主回环；macOS 沙箱还禁止本地监听。
 

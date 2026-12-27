@@ -33,7 +33,17 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
         let everyone = mentions.iter().any(|name| name == "all");
         let interrupted: Vec<_> = agents.iter()
             .filter(|agent| run && (everyone || mentions.contains(&agent.to_lowercase()))).cloned().collect();
-        let global_stop = interrupted.len() == agents.len();
+        let mut ids = body.split_whitespace().filter(|word| word.starts_with("G-"));
+        let target = ids.next().filter(|word| word.len() >= 6 && word[2..].bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|_| ids.next().is_none());
+        let members: Vec<String> = if let Some(id) = target {
+            serde_json::from_str(&db.text(c"SELECT coalesce((SELECT json_extract(value,'$.agents') FROM records
+                WHERE key='goal:'||? AND json_extract(value,'$.generation')=? AND json_extract(value,'$.status')
+                IN ('idle','running') AND json_extract(value,'$.schedule_version')=2),'[]')",
+                &[Text(id),Integer(expected)])?).map_err(|error| error.to_string())?
+        } else { Vec::new() };
+        let scoped = !everyone && interrupted.len()==1 && members.contains(&interrupted[0]);
+        let global_stop = interrupted.len() == agents.len() && !scoped;
         let generation = if global_stop {
             expected.checked_add(1).filter(|value| *value <= MAX_SAFE).ok_or("generation overflow")?
         } else {
@@ -73,7 +83,8 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
         }
         for agent in &interrupted {
             if !global_stop {
-                db.run(c"UPDATE team_dispatch SET status='discarded' WHERE generation=? AND agent=?
+                db.run(c"UPDATE team_dispatch SET status='discarded',context=json_set(context,'$.chatInterrupted',status)
+                    WHERE generation=? AND agent=?
                     AND status IN ('pending','claimed')", &[Integer(generation), Text(agent)])?;
             }
             db.run(c"DELETE FROM ledger_agent_wait WHERE team_id=? AND agent=?", &[Text(team), Text(agent)])?;
@@ -94,8 +105,11 @@ pub fn admit(db: &Database, team: &str, expected: i64, now: i64, body: &str, run
             };
             for agent in recipients {
                 let mut context = json!({"chatSeq":seq,"replyMode":"user_chat"});
-                if interrupted.len() == 1 && let Some(id) = body.split_whitespace().find(|word| word.starts_with("G-")) {
+                if scoped && let Some(id) = target {
                     context["wakeGoal"] = json!(id);
+                } else if interrupted.is_empty() && let Some(id) = target
+                    && body.split_whitespace().next() == Some(id) && members.contains(agent) {
+                    context["policyGoal"] = json!(id);
                 }
                 crate::delivery::enqueue(db, generation, agent, delivery, context)?;
             }

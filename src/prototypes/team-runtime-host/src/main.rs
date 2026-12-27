@@ -150,10 +150,10 @@ fn settle_known_failures(db: &Database, team: &str) -> Result<(), String> {
         db.run(c"UPDATE ledger_agent_state SET state='idle',updated_at=? WHERE team_id=? AND state='error'
             AND agent IN (SELECT agent FROM team_dispatch WHERE status='needs_check')
             AND NOT EXISTS (SELECT 1 FROM team_dispatch d WHERE d.agent=ledger_agent_state.agent AND d.status='needs_check'
-                AND coalesce(json_extract(d.context,'$.needsCheckReason'),'') NOT IN ('http_400','http_402','compaction'))", &[Integer(now()), Text(team)])?;
+                AND coalesce(json_extract(d.context,'$.needsCheckReason'),'') NOT IN ('http_400','http_402','compaction','compaction_length','compaction_empty'))", &[Integer(now()), Text(team)])?;
         db.run(c"UPDATE team_dispatch SET status='finished',context=json_set(json_remove(context,'$.needsCheckReason'),
                 '$.goalFailure',json_extract(context,'$.needsCheckReason'))
-            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason') IN ('http_400','http_402','compaction')", &[])
+            WHERE status='needs_check' AND json_extract(context,'$.needsCheckReason') IN ('http_400','http_402','compaction','compaction_length','compaction_empty')", &[])
     })
 }
 
@@ -813,7 +813,6 @@ impl Host<'_> {
             if self.db.integer(c"SELECT changes()", &[])? != Some(1) {
                 return Err("control_stop".into());
             }
-            goals::projected(&self.db, self.team(), self.generation, id)?;
             self.db.run(c"UPDATE records SET value=json_set(value,'$.status','ended')
                 WHERE key=(SELECT 'session:' || session_id FROM team_dispatch WHERE id=?
                     AND json_extract(context,'$.replyMode')='manual_run')", &[Integer(id)])?;
@@ -832,6 +831,7 @@ impl Host<'_> {
                 SELECT 'team-broadcast-seen:' || agent,? FROM team_dispatch WHERE id=?
                 ON CONFLICT(key) DO UPDATE SET value=max(json_extract(value,'$'),json_extract(excluded.value,'$'))",
                 &[Text(&broadcast.to_string()), Integer(id)])?;
+            goals::projected(&self.db, self.team(), self.generation, id)?;
             if let Some(run) = run { trace::finished(&self.db, run, now())?; }
             Ok(())
         })

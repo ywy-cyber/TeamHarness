@@ -8,7 +8,7 @@ import { MessageCheckboxes } from "./message-checkboxes";
 import { clock, streamLabel, streamSummary, type HarnessState, type StreamEntry, type TranscriptEntry } from "@/lib/harness-api";
 import { cn } from "@/lib/utils";
 import { AgentColorsContext, agentTheme } from "@/lib/agent-theme";
-import { MessageContent } from "./message-content";
+import { DetailMarkdown, MessageContent } from "./message-content";
 import { messageCategories, messageCategory, parseReport, type MessageCategory } from "./message-filter";
 
 const CONVERSATION_KINDS = ["user", "speech", "private_user", "chat", "team_broadcast"];
@@ -147,8 +147,8 @@ function MessageRow({ entry, onOpen, onReply }: { entry: StreamEntry; onOpen?: (
           <div className="mt-2 space-y-2 rounded-md border border-border bg-background/50 p-3 leading-relaxed wrap-anywhere">
             <p className="text-muted-foreground">{message?.id ?? entry.payload?.message_id ?? entry.ref_id} · {entry.source} → {(message?.targets ?? entry.payload?.targets)?.join("、")}
               {message?.reply_to && ` · 回复 ${message.reply_to}`}</p>
-            <MessageContent body={message?.body ?? entry.payload?.body ?? entry.summary} className="whitespace-pre-wrap" />
-            {message?.points?.map(point => <p className="whitespace-pre-wrap" key={point.id}><strong>{point.id}</strong> {point.text}</p>)}
+            <MessageContent body={message?.body ?? entry.payload?.body ?? entry.summary} detail />
+            {message?.points?.map(point => <div key={point.id}><strong>{point.id}</strong><DetailMarkdown text={point.text} /></div>)}
           </div>
         </details>}
       </div>

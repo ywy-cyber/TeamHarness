@@ -155,6 +155,10 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
             _ => unreachable!(),
         }.map(Outcome::Done);
     }
+    if name == "broadcast" && args["subject"].as_str().is_some_and(|subject|
+        subject.trim_start().starts_with("[GOAL_BLOCKED]")) {
+        return Ok(Outcome::Done(json!({"decision":"未发送。subject 只写标题，使用 audience=user、type=update，在 text 开头写 [GOAL_BLOCKED] 实际目标编号 外部依赖和证据。","rejected":true,"code":"arguments"})));
+    }
     let formatted;
     let args = if matches!(name, "send_message" | "broadcast") {
         if (name == "broadcast") != args.get("audience").is_some() { return Err("arguments".into()); }
@@ -174,6 +178,10 @@ pub fn run(host: &Host<'_>, dispatch: i64, name: &str, call_id: &str, args: &Val
         if blocked_report {
             if let Some(message)=crate::questions::restriction(db,dispatch,false)? {
                 return Ok(json!({"decision":message,"rejected":true}));
+            }
+            let report: Value = serde_json::from_str(args["text"].as_str().unwrap_or_default()).map_err(|_| "arguments")?;
+            if !crate::goals::valid_blocked_report(db,dispatch,&report)? {
+                return Ok(json!({"decision":"未发送。请使用 user + update，在 text 开头写 [GOAL_BLOCKED] 实际目标编号 外部依赖和证据，编号须与本轮目标一致。","rejected":true,"code":"arguments"}));
             }
         }
         match name {
@@ -677,14 +685,9 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
     }
     let db = &host.db;
     if background {
-        return Ok(json!({"stopped":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
+        return Ok(json!({"stopped":false,"goalIntentRecorded":false,"message":"后台调用不会结束当前运行；如需停止，请同步调用 stop_working。"}));
     }
-    if let Some(intent) = args["status"].as_str() && db.integer(c"SELECT 1 FROM team_dispatch WHERE id=? AND json_extract(context,'$.goalSlice')=1", &[Integer(dispatch)])? == Some(1) {
-        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent',?,'$.goalReason',?) WHERE id=?",
-            &[Text(intent),Text(args["reason"].as_str().ok_or("arguments")?),Integer(dispatch)])?;
-    } else {
-        crate::goals::check_stop(db, host.team(), dispatch, actor, args["reason"].as_str().unwrap_or_default())?;
-    }
+    let receipt = crate::goals::record_stop(db,host.team(),dispatch,actor,args)?;
     let update = json!({"type":"update","subject":format!("{actor}暂停当前工作"),"text":args["reason"]});
     let publication = broadcast(host, dispatch, actor, call_id,
         &json!({"audience":"stop_update","text":update.to_string()}), 0, false)?;
@@ -698,6 +701,7 @@ fn stop(host: &Host<'_>, dispatch: i64, actor: &str, call_id: &str, args: &Value
         FROM ledger_agent_state WHERE team_id=? AND agent=?", &[Text(host.team()), Text(actor)])?;
     let mut result: Value = serde_json::from_str(&state).map_err(|error| error.to_string())?;
     result["id"] = publication["id"].clone();
+    result.as_object_mut().ok_or("invalid stop state")?.extend(receipt.as_object().unwrap().clone());
     Ok(result)
 }
 

@@ -125,7 +125,7 @@ export function chatTools({grantedTools, view, request, observed,
 
 function decisionResult(result) {
   return {content: [{type: 'text', text: result.decision}], details: result.rejected
-    ? {ok: false, code: 'non_blocking'} : {ok: true}};
+    ? {ok: false, code: result.code ?? 'non_blocking'} : {ok: true}};
 }
 
 export function toolActorView(reader, options) {

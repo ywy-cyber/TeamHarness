@@ -80,6 +80,7 @@ if (values['reset-work-history']) {
 }
 process.chdir(path.join(root, 'var/workspaces/default'));
 delete process.env.TEAMHARNESS_ACCEPTANCE;
+process.env.TEAMHARNESS_ENABLE_FULL_ACCESS ??= '1';
 const server = bin['r5-sealed-api'];
 process.execve(server, [server, 'serve-operations', '--approve-write-root', database, settings,
   web, '8765', bin['team-runtime-host'], bin['sqlite-manual-dispatch'], '--pi-node', fs.realpathSync(process.execPath), ...memoryArgs],

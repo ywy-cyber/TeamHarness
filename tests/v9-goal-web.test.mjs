@@ -121,11 +121,24 @@ test('only agent names navigate from chat, leaving message bodies and labels sel
     {seq: 7, kind: 'system', source: 'Build', summary: 'notice'},
   ]};
   const html = renderToStaticMarkup(createElement(ChatStream, {state, onOpenMessage() {}}));
-  assert.deepEqual([...html.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map(match => match[1]),
+  assert.deepEqual([...html.matchAll(/<button[^>]*title="查看 [^"]*发送此消息时的上下文"[^>]*>(.*?)<\/button>/g)].map(match => match[1]),
     ['Build', 'Build', 'Build']);
   assert.match(html, /<p[^>]*>copy this<\/p>/);
   assert.match(html, /<\/button> · 群聊发言/);
   assert.match(html, /<\/button> · 点对点/);
+});
+
+test('message details render Markdown without active HTML or image requests', () => {
+  const body = JSON.stringify({type:'update', text:'**结果**\n\n|列|\n|---|\n|值|\n\n![图](https://example.org/a)'});
+  const state = {participants:['Build'], stream:[
+    {seq:1, kind:'speech', source:'Build', payload:{message:{body}}},
+    {seq:2, kind:'direct_exchange', source:'Build', payload:{body:'`代码` <img src=x> [链接](javascript:alert)'}},
+  ]};
+  const html = renderToStaticMarkup(createElement(ChatStream, {state}));
+  assert.match(html, /<summary[^>]*>[^]*\*\*结果\*\*[^]*<\/summary>[^]*<strong>结果<\/strong>/);
+  assert.match(html, /<td>值<\/td>/);
+  assert.match(html, /<code>代码<\/code>/);
+  assert.doesNotMatch(html, /<img|href="javascript:/i);
 });
 
 test('context jump locates exact dispatch and call across history pages, not duplicate text', async () => {

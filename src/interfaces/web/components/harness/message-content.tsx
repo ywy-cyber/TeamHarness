@@ -1,16 +1,32 @@
+import { memo } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { labels, parseReport } from "./message-filter";
 
-export function MessageContent({body, className, stoppedBy, compact}: {body: string; className?: string; stoppedBy?: string | null; compact?: boolean}) {
+export const DetailMarkdown = memo(function DetailMarkdown({text}: {text: string}) {
+  return <div className="space-y-2 wrap-anywhere [&_p]:whitespace-pre-line [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-5 [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_pre]:rounded [&_pre]:bg-muted [&_pre]:p-2 [&_code]:bg-muted [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_th]:border [&_td]:border [&_th]:p-1 [&_td]:p-1 [&_tr:nth-child(even)]:bg-muted/50 [&_h1]:text-base [&_h2]:text-sm [&_:is(h1,h2,h3,h4,h5,h6)]:font-semibold">
+    <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
+      a: ({href, children}) => href && /^https?:\/\//i.test(href)
+        ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline">{children}</a>
+        : <>{children}</>,
+      img: ({alt}) => <>{alt}</>,
+      table: ({children}) => <div className="overflow-x-auto"><table>{children}</table></div>,
+    }}>{text}</Markdown>
+  </div>;
+});
+
+export function MessageContent({body, className, stoppedBy, compact, detail}: {body: string; className?: string; stoppedBy?: string | null; compact?: boolean; detail?: boolean}) {
   const report = parseReport(body);
-  if (!report) return <p className={className}>{body}</p>;
+  if (!report) return detail ? <DetailMarkdown text={body} /> : <p className={className}>{body}</p>;
+  const markdown = detail || (compact && report.type === "update");
   const subject = stoppedBy ? `${stoppedBy}暂停当前工作` : report.subject?.trim() ||
     (report.type === "chat" ? "聊天消息" : report.type === "update" ? "工作进展" : undefined);
   const content = <>
-    <p className="whitespace-pre-wrap">{report.text}</p>
+    {markdown ? <DetailMarkdown text={report.text} /> : <p className="whitespace-pre-wrap">{report.text}</p>}
     {(["evidence", "references"] as const).map(field => report[field]?.length ? (
       <div key={field} className="border-l-2 border-border pl-3 text-xs leading-5 text-muted-foreground">
         <span className="font-medium">{field === "evidence" ? "证据" : "引用"}</span>
-        <ul>{report[field].map((item, index) => <li key={index} className="whitespace-pre-wrap">{item}</li>)}</ul>
+        <ul>{report[field].map((item, index) => <li key={index}>{markdown ? <DetailMarkdown text={item} /> : <span className="whitespace-pre-wrap">{item}</span>}</li>)}</ul>
       </div>
     ) : null)}
   </>;

@@ -9,7 +9,7 @@ const savedName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.sqlite$/;
 function defaultPrompt(agent, replyMode) {
   const task = replyMode === 'peer_message' ? '这是队友消息触发的轮次。按消息头核对发送人和收件人，仅在有新增信息或需要协调时回复。重要结论用 broadcast(audience=user,type=update) 向用户汇报。'
     : '用户面向全员、点名你或内容与你有关时，须亲自用 broadcast(audience=user) 回应。被用户 @ 时先回应问题，再探索。发生信道冲突时先读最新广播，再补发你的答复。结束工作须同步调用 stop_working。';
-  return `你是Agent ${agent}。${task}`;
+  return `你是Agent ${agent}。${task}普通聊天停工只传 reason，不附 status。若有明确目标编号和新证据，需要恢复自己待命中的目标工作，可用 broadcast(audience=user,type=update) 在 text 开头写 [GOAL_RESUME] G-编号 新证据。不可猜测目标编号。`;
 }
 
 export function goalPreload(message) {
