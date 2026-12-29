@@ -1,4 +1,4 @@
-import {ensure, redactValue} from './config.mjs';
+import {ensure, redactHistoryEntry} from './config.mjs';
 
 /** 逐条追加的上下文日志；完整审计读取与热路径元数据读取分离。 */
 export class ContextLog {
@@ -87,7 +87,7 @@ export class ContextLog {
       ensure(kept && kept.seq < seq, 'context', '压缩保留边界必须指向此前条目，未提交历史');
     }
     this.db.prepare(`INSERT INTO context_log_entry(history_key,seq,entry_id,type,payload)
-      VALUES (?,?,?,?,?)`).run(this.key, seq, entry.id, entry.type, JSON.stringify(redactValue(entry)));
+      VALUES (?,?,?,?,?)`).run(this.key, seq, entry.id, entry.type, JSON.stringify(redactHistoryEntry(entry)));
   }
 
   static entries(db, key, active) {

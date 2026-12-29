@@ -298,10 +298,12 @@ export async function complete(settings, context, signal, transport, {stream = f
     } catch (error) {
       signal?.throwIfAborted();
       if (!/^(provider_transport_error|provider_timeout|provider_in_band_error|http_\d+|response)$/.test(error.code)) throw error;
-      const retryable = ['provider_transport_error', 'provider_timeout', 'http_408', 'http_502', 'http_503', 'http_504'].includes(error.code)
-        || (stream && ['http_429', 'http_500'].includes(error.code));
-      const wait = retryable && attempt < retries ? Math.min(30000, 1000 * 2 ** attempt) : 0;
       const detail = providerDetail(error, key);
+      const invalidHistory = responses && /\binvalid_encrypted_content\b/.test(detail);
+      const retryable = !invalidHistory && (['provider_transport_error', 'provider_timeout', 'http_408', 'http_502', 'http_503', 'http_504'].includes(error.code)
+        || (stream && ['http_429', 'http_500'].includes(error.code))
+        || (error.missingTerminal && attempt === 0));
+      const wait = retryable && attempt < retries ? Math.min(30000, 1000 * 2 ** attempt) : 0;
       onProviderError?.({code: error.code, detail, attempt: attempt + 1, retries, wait});
       if (!wait) {
         Object.defineProperty(error, 'providerDetail', {value: detail, configurable: true});

@@ -12,7 +12,7 @@ import {skillPrefix, skillTool} from './skill-tool.mjs';
 import {composePromptPrefixes, workspaceTimeline} from './prompt-prefixes.mjs';
 import {asyncTools} from './async-tools.mjs';
 import {boundedText} from '../../infrastructure/bounded-text.mjs';
-import {redact, redactValue} from '../../infrastructure/config.mjs';
+import {redact, redactHistoryEntry, redactValue} from '../../infrastructure/config.mjs';
 import {toolFailure} from '../../infrastructure/trace.mjs';
 
 const fixtureSettings = () => ({
@@ -425,7 +425,7 @@ try {
       history.harnessSnapshot = activeHarness;
     }
     entries.at(-1).harnessVersion = activeHarness.version ?? 0;
-    emit('pi_history', {revision: history.revision++, entries: entries.map(entry => JSON.stringify(redactValue(entry))), jobs: outboundJobs});
+    emit('pi_history', {revision: history.revision++, entries: entries.map(entry => JSON.stringify(redactHistoryEntry(entry))), jobs: outboundJobs});
     committed = true;
     acceptedInput = undefined;
   }

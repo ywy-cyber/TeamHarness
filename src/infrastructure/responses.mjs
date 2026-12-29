@@ -8,7 +8,8 @@ export function responsesRequest(settings, request, reasoningItems) {
     if (message.role === 'tool') return [{type: 'function_call_output', call_id: message.tool_call_id,
       output: message.content}];
     if (message.role !== 'assistant') return [{role: message.role, content: message.content}];
-    return [...(reasoningItems.get(index) ?? []),
+    return [...(reasoningItems.get(index) ?? []).filter(item =>
+      typeof item?.encrypted_content === 'string' && !item.encrypted_content.includes('[REDACTED]')),
       ...(message.content ? [{role: 'assistant', content: message.content}] : []),
       ...(message.tool_calls ?? []).map(call => ({type: 'function_call', call_id: call.id,
         name: call.function.name, arguments: call.function.arguments}))];
@@ -110,5 +111,7 @@ export async function streamedResponses(frames, onPartial, onProgress) {
         if (typeof event?.type !== 'string') throw invalid();
     }
   }
-  throw invalid();
+  const error = new HarnessError('response', 'Responses 流提前结束，未收到结束事件');
+  error.missingTerminal = true;
+  throw error;
 }

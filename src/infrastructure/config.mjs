@@ -216,3 +216,17 @@ export function redactValue(value) {
     .map(([key, entry]) => [redact(key), redactValue(entry)]));
   return value;
 }
+
+export function redactHistoryEntry(entry) {
+  const clean = redactValue(entry);
+  const message = entry?.message;
+  if (entry?.type !== 'message' || message?.role !== 'assistant' || message.api !== 'openai-responses' ||
+      !Array.isArray(message.responsesReasoning)) return clean;
+  message.responsesReasoning.forEach((item, index) => {
+    const opaque = item?.encrypted_content;
+    if (item?.type !== 'reasoning' || typeof opaque !== 'string' || !/^gAAA[A-Za-z0-9_-]+={0,2}$/.test(opaque)) return;
+    for (const secret of knownSecrets) if (opaque.includes(secret)) return;
+    clean.message.responsesReasoning[index].encrypted_content = opaque;
+  });
+  return clean;
+}

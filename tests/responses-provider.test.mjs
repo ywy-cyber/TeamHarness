@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {runAgent} from '../src/application/agent.mjs';
-import {resolveProfile} from '../src/infrastructure/config.mjs';
+import {redactHistoryEntry, resolveCredential, resolveProfile} from '../src/infrastructure/config.mjs';
 import {complete, wireRequest} from '../src/infrastructure/provider.mjs';
 import {asyncTools} from '../src/prototypes/team-runtime-host/async-tools.mjs';
 import {settingsFor} from './fixtures/chat-completions.mjs';
@@ -21,6 +21,45 @@ const text = value => ({type: 'message', role: 'assistant', content: [{type: 'ou
 const frames = (...events) => new Response(events.map(event => `data: ${JSON.stringify(event)}\r\n\r\n`).join(''),
   {headers: {'content-type': 'text/event-stream'}});
 const completed = (...output) => ({type: 'response.completed', response: reply(output)});
+
+test('Responses history preserves opaque reasoning but never replays redacted items', () => {
+  const marker = 'sk-' + 'x'.repeat(24);
+  const opaque = `gAAAabcd${marker}==`;
+  const item = encrypted_content => ({type: 'reasoning', id: 'rs_test', summary: [], encrypted_content});
+  const entry = {type: 'message', message: {role: 'assistant', api: settings.api, provider: settings.provider_id,
+    model: settings.model, content: [{type: 'text', text: marker}],
+    responsesReasoning: [item(opaque), item('gAAAabcd[REDACTED]==')]}};
+  const clean = redactHistoryEntry(entry);
+  assert.equal(clean.message.content[0].text, '[REDACTED]');
+  assert.deepEqual(wireRequest(settings, {messages: [clean.message]}).input,
+    [item(opaque), {role: 'assistant', content: '[REDACTED]'}]);
+  process.env.HARNESS_TEST_OPAQUE_SECRET = marker;
+  try {
+    resolveCredential({...settings, credential_ref: 'env:HARNESS_TEST_OPAQUE_SECRET'});
+    assert.ok(!JSON.stringify(redactHistoryEntry(entry)).includes(marker));
+  } finally {
+    delete process.env.HARNESS_TEST_OPAQUE_SECRET;
+  }
+});
+
+test('nested invalid_encrypted_content is not a transient gateway failure', async () => {
+  const failure = {error: {message: JSON.stringify({error: {code: 'invalid_encrypted_content'}})}};
+  let attempts = 0;
+  await assert.rejects(complete({...settings, retries: 1}, plain, undefined, async () => {
+    attempts++;
+    return Response.json(failure, {status: 502});
+  }), {code: 'http_502'});
+  assert.equal(attempts, 1);
+});
+
+test('Responses retries a missing terminal event once without acting on partial calls', async () => {
+  let attempts = 0;
+  const result = await complete({...settings, retries: 5}, plain, undefined, async () =>
+    ++attempts === 1 ? frames({type: 'response.output_item.added', item: fn()}) :
+      frames(completed(text('ok'))), {stream: true});
+  assert.equal(attempts, 2);
+  assert.deepEqual(result.content, [{type: 'text', text: 'ok'}]);
+});
 
 test('all models inherit the provider protocol; only the provider may override it', () => {
   assert.equal(settings.api, 'openai-responses');
