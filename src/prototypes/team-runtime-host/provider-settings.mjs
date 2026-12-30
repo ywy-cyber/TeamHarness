@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {ensure, loadProfiles} from '../../infrastructure/config.mjs';
-import {composeSystemPrompt, loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
+import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
 
 export const providerConfigEnv = 'TEAMHARNESS_CANDIDATE_PROVIDER_CONFIG';
 export function candidateProvider(filename, {agent, activeProfile, role, libraryIds}, pinned) {
@@ -8,7 +8,7 @@ export function candidateProvider(filename, {agent, activeProfile, role, library
   // 先读 harness 层：profile 里出现 harness_system_prompt 时在这里以 permission 显式拒绝。
   const harness = loadHarnessSystemPrompt(filename);
   const withHarness = settings =>
-    ({...settings, system_prompt: composeSystemPrompt((pinned ?? harness).prompt, settings.system_prompt)});
+    ({...settings, profile_prompt: settings.system_prompt, system_prompt: (pinned ?? harness).prompt});
   const withReasoning = settings => role && typeof role.reasoning_effort === 'string'
     ? {...settings, reasoning_effort: role.reasoning_effort} : settings;
   const {profiles, active} = loadProfiles(filename);

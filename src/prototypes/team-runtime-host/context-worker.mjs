@@ -10,7 +10,7 @@ import {loadProfiles, ensure, redact} from '../../infrastructure/config.mjs';
 import {Ledger} from '../../infrastructure/ledger.mjs';
 import {TeamContext} from '../../application/team-context.mjs';
 import {workspaceTimeline} from './prompt-prefixes.mjs';
-import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
+import {loadHarnessSystemPrompt, runtimePromptMessages} from './harness-system-prompt.mjs';
 import {renameAgent} from './rename-agent.mjs';
 
 const stripVerbose = value => typeof value === 'string' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
@@ -81,7 +81,8 @@ try {
     result = renameAgent(store.database, agent, id, files);
   } else if (command === 'context') {
     const workspace = JSON.parse(instructionsJson);
-    result = await team.previewContext(agent, (changes, prefixes) => workspaceTimeline(changes).project(workspace, prefixes));
+    result = await team.previewContext(agent, (changes, prefixes, profilePrompt) =>
+      workspaceTimeline(changes).project(workspace, [...prefixes, ...runtimePromptMessages(profilePrompt)]));
   } else if (command === 'compact') {
     const instructions = JSON.parse(instructionsJson);
     if (instructions !== null && instructions !== undefined && typeof instructions !== 'string') {

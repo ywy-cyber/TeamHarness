@@ -122,7 +122,8 @@ for (const cancelled of [false, true]) {
       request: async () => ({})});
     const schema = tools.find(item => item.name === tool).parameters;
     assert.deepEqual(schema.required, ['reason']);
-    assert.deepEqual(Object.keys(schema.properties), ['reason']);
+    assert.deepEqual(Object.keys(schema.properties), ['reason', 'status']);
+    assert.doesNotThrow(() => validate(schema, {...stop, status: 'wait'}));
     for (const silent of [true, false]) assert.throws(() => validate(schema, {...stop, silent}));
     let requests = 0;
     const outcome = await piAgentKernel.execute(settingsFor(process.cwd()), 'finish', {

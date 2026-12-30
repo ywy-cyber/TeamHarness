@@ -10,21 +10,22 @@ const actionArgumentHints = new Map([
 ]);
 
 const workspacePath = {type: 'string',
-  description: '工作区档使用相对于工作区根的相对路径（如 tests/check.mjs），不使用绝对路径或 ..。'};
+  description: '工作区根目录下的相对路径，如 tests/check.mjs，不含 ..。'};
+const fullPath = {type: 'string', description: '绝对路径或相对工作区根目录的路径。父目录须已存在。'};
 const readTool = {
   name: 'read', label: 'read',
-  description: '读取宿主授权工作区内的 UTF-8 文本文件（只读、最大 256 KiB、不跟随软链）',
+  description: '读取工作区内的 UTF-8 文本文件，最多 256 KiB，不跟随软链接。',
   parameters: {type: 'object', properties: {path: workspacePath}, required: ['path'], additionalProperties: false},
 };
 const writeTool = {
   name: 'write', label: 'write',
-  description: '在宿主工作区根内创建或覆盖 UTF-8 文本文件（最大 256 KiB）。workspace-write 会逐段创建缺少的父目录，不跟随软链。',
+  description: '创建或整文件覆盖 UTF-8 文本，最多 256 KiB。局部修改用 edit。',
   parameters: {type: 'object', properties: {path: workspacePath, content: {type: 'string'}},
     required: ['path', 'content'], additionalProperties: false},
 };
 const editTool = {
   name: 'edit', label: 'edit',
-  description: '旧内容精确且唯一匹配时编辑已有文件（不创建文件或目录，修改前后均须在 256 KiB 以内，workspace-write 及以上档位）',
+  description: '将已有文件中唯一匹配的非空 old 替换为 replacement。修改前后均限 256 KiB UTF-8 文本。',
   parameters: {type: 'object', properties: {path: workspacePath, old: {type: 'string'},
     replacement: {type: 'string'}}, required: ['path', 'old', 'replacement'], additionalProperties: false},
 };
@@ -43,20 +44,40 @@ export function bashError(code) {
 
 const bashTool = {
   name: 'bash', label: 'bash',
-  description: '从工作区启动非交互式 Bash，默认超时 120 秒。禁止 sleep 空等；耗时任务用 async:true，完成后自动回传。仅工作区档：临时文件写入 "$TMPDIR"，不要用 /tmp；不能访问宿主网络或 localhost（127.0.0.1），macOS 沙箱还禁止本地监听，请用离线测试。',
+  description: '在工作区根目录运行非交互式 Bash 命令。',
   parameters: {type: 'object', properties: {command: {type: 'string',
-    description: '非空 Bash 命令，UTF-8 最多 32 KiB。不含 NUL；较长脚本先用 write 保存到工作区。'},
-    timeout: {type: 'integer', minimum: 1, maximum: 600}}, required: ['command'], additionalProperties: false},
+    description: '非空命令，UTF-8 最多 32 KiB。直接调用 sleep 会被拒绝；耗时任务可用 async:true。'},
+    timeout: {type: 'integer', minimum: 1, maximum: 600, description: '超时秒数，默认 120。'}}, required: ['command'], additionalProperties: false},
 };
 const fileTools = [readTool, writeTool, editTool, bashTool];
 const fileToolNames = new Set(fileTools.map(({name}) => name));
 
-export function chatTools({grantedTools, view, request, observed,
+function describeFileTool(tool, mode) {
+  if (tool.name === 'bash') {
+    const scope = mode === 'full-access'
+      ? '当前 full-access：本机执行，可联网和访问 localhost。HOME 指向工作区，不继承终端的代理和凭据环境变量。'
+      : mode === 'workspace-write'
+        ? '当前 workspace-write：沙箱内执行，不能访问宿主网络或 localhost；临时文件用 "$TMPDIR"。macOS 沙箱禁止本地监听。'
+        : '网络能力取决于会话权限。';
+    return {...tool, description: tool.description + scope};
+  }
+  if (tool.name !== 'write' && tool.name !== 'edit') return tool;
+  if (mode === 'read-only') return {...tool, description: `${tool.description}当前只读，不可写入。`};
+  if (mode === 'workspace-write' && tool.name === 'write') {
+    return {...tool, description: `${tool.description}自动创建缺少的父目录。`};
+  }
+  if (mode !== 'full-access') return tool;
+  const {parameters} = tool;
+  return {...tool, parameters: {...parameters, properties: {...parameters.properties, path: fullPath}}};
+}
+
+export function chatTools({grantedTools, mode, view, request, observed,
   workspaceRead = false}) {
   if (!Array.isArray(grantedTools)) throw new TypeError('grantedTools must be the host-computed grant list');
   const granted = new Set(grantedTools);
   const allowed = name => granted.has(name);
-  const definitions = [...ledgerToolDefinitions, ...(workspaceRead ? fileTools.filter(tool => allowed(tool.name)) : [])]
+  const files = workspaceRead ? fileTools.filter(tool => allowed(tool.name)).map(tool => describeFileTool(tool, mode)) : [];
+  const definitions = [...ledgerToolDefinitions, ...files]
     .filter(tool => fileToolNames.has(tool.name) || ['broadcast', 'send_message', 'stop_working', 'ask_for_confirmation', 'update_workspace_prompt'].includes(tool.name) || allowed(tool.name));
   return definitions.map(tool => {
     if (tool.name === 'trace' || actionArgumentHints.has(tool.name)) {
@@ -110,7 +131,7 @@ export function chatTools({grantedTools, view, request, observed,
             tool.name === 'stop_working' && code === 'arguments' ? '必须传非空 reason；目标可附 status，暂停理由会公开。' :
             tool.name === 'update_workspace_prompt' && code === 'tool_permission' ? '只能修改自己的工作规范；仅当前会话指挥官可指定其他在场成员。' :
             tool.name === 'bash' || code === 'disk_pressure' ? bashError(code) :
-              code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? workspacePath.description :
+              code === 'path' && ['read', 'write', 'edit'].includes(tool.name) ? tool.parameters.properties.path.description :
               tool.name === 'read' && code === 'not_found' ? '工作区路径不存在，请核对相对路径。' :
               tool.name === 'edit' && code === 'edit_mismatch' ? '旧文本未在当前文件中精确匹配一次。请重新读取文件，再选择包含足够上下文的唯一片段。' :
               code === 'output_limit' && ['read', 'write', 'edit'].includes(tool.name)

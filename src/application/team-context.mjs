@@ -84,7 +84,8 @@ export class TeamContext {
     const prompt = version?.personal_prompt ?? version?.prompt ?? '';
     const roleMessages = version && prompt ? [{role: 'user', content: [{type: 'text',
       text: `[Personal prompt: Agent ${version.id}@${version.version}]\n${prompt}`}], timestamp: Date.now()}] : [];
-    const projection = project?.(history.workspaceChanges, roleMessages);
+    roleMessages.push(...rendered.prefixes);
+    const projection = project?.(history.workspaceChanges, roleMessages, settings.system_prompt);
     const messages = [...history.messages, ...preloaded.messages];
     const latest = this.store.list('session:').filter(session => session.actor === agent)
       .sort((left, right) => (right.created_at || 0) - (left.created_at || 0))[0];

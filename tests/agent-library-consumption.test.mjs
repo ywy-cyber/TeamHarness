@@ -93,8 +93,11 @@ test('Pi context worker resolves the member model, instructions and usage withou
   assert(context.tools.includes('bash'));
   assert(!context.tools.includes('background_wait'));
   assert.equal(context.model.model, 'alternate-model');
-  assert.match(context.system_prompt, /preferred instructions/);
-  assert.doesNotMatch(context.system_prompt, /fallback instructions/);
+  assert.doesNotMatch(context.system_prompt, /preferred instructions|personal instructions|fixture system/);
+  assert(context.role_messages.every(message => message.role === 'user'));
+  assert.match(JSON.stringify(context.role_messages), /preferred instructions/);
+  assert.match(JSON.stringify(context.role_messages), /fixture system/);
+  assert.doesNotMatch(JSON.stringify(context.messages), /fallback instructions/);
   assert.match(JSON.stringify(context.role_messages), /personal instructions/);
   assert.deepEqual(run('usage', '*'), {A: {window: 4096, tokens: 1024, percent: 25}});
   assert.deepEqual(run('compact', 'A'), {agent: 'A', status: 'not_needed'});

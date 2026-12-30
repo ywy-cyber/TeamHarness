@@ -56,15 +56,14 @@ test('provider deadline survives the kernel as its own safe error code', async (
 });
 
 test('only Bash is advertised and shell text is forwarded without interpretation', async () => {
-  const tools = chatTools({actor: 'A', grantedTools: ['bash', 'exec', 'list_directory'], workspaceRead: true,
+  const tools = chatTools({actor: 'A', mode: 'workspace-write', grantedTools: ['bash', 'exec', 'list_directory'], workspaceRead: true,
     observed: () => 0, request: (_, id, args) => {
       if (id !== 'ok') throw Object.assign(new Error(), {code: id});
       return args;
     }});
   assert(!tools.some(tool => ['exec', 'list_directory'].includes(tool.name)));
   const tool = tools.find(tool => tool.name === 'bash');
-  assert.match(tool.description, /不能访问宿主网络.*127\.0\.0\.1.*macOS.*禁止本地监听.*离线测试/);
-  assert.match(tool.description, /临时文件.*\$TMPDIR.*不要.*\/tmp/);
+  assert.match(tool.description, /workspace-write.*不能访问宿主网络.*localhost.*\$TMPDIR.*macOS.*禁止本地监听/);
   assert.match(tool.parameters.properties.command.description, /UTF-8 最多 32 KiB/);
   const args = {command: 'ls -la | head -5', timeout: 60};
   assert.deepEqual(JSON.parse((await tool.execute('ok', args)).content[0].text), args);
@@ -73,6 +72,27 @@ test('only Bash is advertised and shell text is forwarded without interpretation
     const result = await tool.execute(code, {command: 'ls'});
     assert.equal(result.details.code, code);
     assert.match(result.content[0].text, hint);
+  }
+});
+
+test('tool descriptions follow the effective mode without changing grants or leaking across sessions', async () => {
+  const toolsFor = mode => Object.fromEntries(chatTools({mode, workspaceRead: true,
+    grantedTools: ['read', 'write', 'edit', 'bash'], observed: () => 0,
+    request: async () => { throw Object.assign(new Error(), {code: 'path'}); },
+  }).map(tool => [tool.name, tool]));
+  const full = toolsFor('full-access');
+  const restricted = toolsFor('workspace-write');
+  assert.deepEqual(Object.keys(full), Object.keys(restricted));
+  assert.match(full.bash.description, /full-access.*可联网.*localhost.*不继承.*凭据/);
+  assert.doesNotMatch(full.bash.description, /沙箱|不能访问|离线测试/);
+  assert.doesNotMatch(toolsFor(undefined).bash.description, /可联网|不能访问/);
+  assert.match(full.read.parameters.properties.path.description, /相对路径/);
+  assert.match(restricted.write.description, /自动创建/);
+  for (const name of ['write', 'edit']) {
+    assert.match(full[name].parameters.properties.path.description, /绝对路径.*父目录须已存在/);
+    assert.match((await full[name].execute('bad', {})).content[0].text, /父目录须已存在/);
+    assert.match(restricted[name].parameters.properties.path.description, /相对路径.*\.\./);
+    assert.match(toolsFor('read-only')[name].description, /当前只读/);
   }
 });
 

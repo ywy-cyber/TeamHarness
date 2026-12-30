@@ -1,7 +1,7 @@
 import {constants} from 'node:fs';
 import {open} from 'node:fs/promises';
 import path from 'node:path';
-import {config, ensure, HarnessError} from './config.mjs';
+import {ensure, HarnessError} from './config.mjs';
 
 const candidates = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD'];
 const maxChars = 10000;
@@ -50,8 +50,7 @@ export async function loadProjectInstructions(settings, agentsMarkdown) {
   const found = agentsMarkdown !== undefined ?
     {filename: 'AGENTS.md', value: validateAgentsMarkdown(agentsMarkdown)} :
     await findInstructions(settings.workspace, candidates);
-  if (!found) return settings;
+  if (!found) return;
   const {filename, value} = found;
-  const text = `\n\n工作区指令（${filename}，项目级约定，以宿主指令和运行权限为准）：\n${value}`;
-  return config({...settings, system_prompt: `${settings.system_prompt}${text}`});
+  return `工作区指令（${filename}，项目级约定，以宿主指令和运行权限为准）：\n${value}`;
 }

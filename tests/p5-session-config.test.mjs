@@ -17,6 +17,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
+import {DEFAULT_HARNESS_SYSTEM_PROMPT} from '../src/domain/harness-prompt.mjs';
 import {composePromptPrefixes, personalPromptMessage, workspacePromptMessage} from
   '../src/prototypes/team-runtime-host/prompt-prefixes.mjs';
 
@@ -229,10 +230,10 @@ test('session config drives per-request workspace/personal user prefixes', {time
     assert(captured.length >= 2, `${mode}: expected >=2 provider requests, got ${captured.length}; ${stderr}`);
     for (const body of captured) {
       assert.equal(body.messages[0].role, 'system', `${mode}: first message must be system`);
-      assert.match(textContent(body.messages[0]), /【Harness 系统约定/, `${mode}: harness section missing`);
-      assert.match(textContent(body.messages[0]), /【Agent 个人提示词/, `${mode}: profile section missing`);
-      assert.match(textContent(body.messages[0]), /P5_PROFILE_SYSTEM/, `${mode}: profile system_prompt missing`);
+      assert.deepEqual(body.messages.filter(message => message.role === 'system').map(textContent), [DEFAULT_HARNESS_SYSTEM_PROMPT]);
       const users = body.messages.filter(message => message.role === 'user');
+      assert.equal(users.filter(message => textContent(message).includes('P5_PROFILE_SYSTEM')).length, 1);
+      assert(users.some(message => textContent(message).includes('指挥官（Commander）共同维护')));
       const workspaces = users.filter(message => textContent(message).startsWith('[Workspace prompt:'));
       assert.equal(workspaces.length, {scope:1,guide:2,legacy:3}[mode]);
       assert.equal(users.filter(message => textContent(message).startsWith('[Personal prompt:')).length, 1,
@@ -406,7 +407,7 @@ test('session config drives per-request workspace/personal user prefixes', {time
   const opsBodies = bodies.slice(beforeOps);
   assert.equal(opsBodies.length, 2, 'approved serving host must reach the provider twice');
   for (const body of opsBodies) {
-    assert.match(textContent(body.messages[0]), /【Harness 系统约定/);
+    assert.equal(textContent(body.messages[0]), DEFAULT_HARNESS_SYSTEM_PROMPT);
     assert.match(textContent(body.messages[1]), /^\[Workspace prompt: SCOPE\.md\]\nP5_SCOPE_ALPHA/);
     assert.match(textContent(body.messages[2]), /^\[Personal prompt: Agent A@1\]/);
   }

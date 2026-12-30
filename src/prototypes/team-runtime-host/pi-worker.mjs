@@ -5,7 +5,7 @@ import {piAgentKernel} from '../../application/agent.mjs';
 import {createToolGate} from '../team-runtime-tool-gate/index.mjs';
 import {isBusyError, openContextReader} from './context.mjs';
 import {candidateProvider, providerConfigEnv} from './provider-settings.mjs';
-import {loadHarnessSystemPrompt} from './harness-system-prompt.mjs';
+import {loadHarnessSystemPrompt, runtimePromptMessages} from './harness-system-prompt.mjs';
 import {chatTools, toolActorView} from './chat-tools.mjs';
 import {observeProviderRejection} from './provider-response-observer.mjs';
 import {skillPrefix, skillTool} from './skill-tool.mjs';
@@ -177,6 +177,7 @@ try {
     try {
       const workspace = await requestWorkspacePrompt();
       const prefixes = composePromptPrefixes({workspace: nativeChat ? null : workspace, role: modelScope?.role, timestamp: Date.now()});
+      if (useProvider) prefixes.push(...runtimePromptMessages(settings.profile_prompt));
       if (skillsPrompt) prefixes.push({role: 'user', content: [{type: 'text', text: skillsPrompt}], timestamp: Date.now()});
       if (!nativeChat) return prefixes;
       const projection = timeline.project(workspace, prefixes);
@@ -258,7 +259,7 @@ try {
     ['user_chat', 'peer_message', 'manual_run'].includes(replyMode));
   const terminal = nativeChat ? 'stop_working' : 'fixture_stop';
   const providerFailure = observeProviderRejection();
-  const tools = nativeChat ? chatTools({grantedTools,
+  const tools = nativeChat ? chatTools({grantedTools, mode: process.env.TEAMHARNESS_EFFECTIVE_MODE,
     view: options => {
       requireProviderCurrent();
       return toolActorView(reader, options);

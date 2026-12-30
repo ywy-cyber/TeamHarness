@@ -110,6 +110,8 @@ for (const api of ['openai-chat-completions', 'openai-responses']) test(`${api}:
       let payload = '';
       for await (const chunk of request) payload += chunk;
       const body = JSON.parse(payload);
+      const bash = body.tools?.map(tool => responses ? tool : tool.function).find(tool => tool.name === 'bash');
+      if (bash) assert.match(bash.description, liveSkills ? /full-access.*可联网/ : /workspace-write.*不能访问宿主网络/);
       const history = responses ? body.input.flatMap(item => {
         if (item.type === 'function_call') return [{role: 'assistant', tool_calls: [{id: item.call_id}]}];
         if (item.type === 'function_call_output') return [{role: 'tool', tool_call_id: item.call_id, content: item.output}];

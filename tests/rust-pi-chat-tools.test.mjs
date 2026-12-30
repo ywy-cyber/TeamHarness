@@ -112,10 +112,11 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         writeFileSync(config, JSON.stringify({...JSON.parse(readFileSync(config)), harness_system_prompt: {prompt:'new global rules',version:2}}));
         return sendReply(response, [], 'condensed marker');
       }
-      assert.match(body.messages[0].content, /【Git 认证】.*GIT_ASKPASS.*GIT_TERMINAL_PROMPT=0 git -c credential\.helper= fetch/);
-      assert.match(body.messages[0].content, /点对点双方和摘要.*消息详情.*补报讨论双方/);
+      const runtime = body.messages.find(message => message.role === 'user' && message.content?.startsWith?.('[Harness 运行说明'));
+      assert.match(runtime.content, /【Git 认证】.*GIT_ASKPASS.*GIT_TERMINAL_PROMPT=0 git -c credential\.helper= fetch/);
+      assert.match(runtime.content, /点对点双方和摘要.*消息详情.*补报讨论双方/);
       if (compact && !raw.includes('Personal prompt: Agent B@')) {
-        assert.match(body.messages[0].content, /new global rules/);
+        assert.equal(body.messages[0].content, 'new global rules');
         assert.doesNotMatch(raw,/old global rules|future global rules/);
         writeFileSync(config, JSON.stringify({...JSON.parse(readFileSync(config)), harness_system_prompt: {prompt:'future global rules',version:3}}));
         assert(!raw.includes('historical marker'));
@@ -124,7 +125,7 @@ async function chat(context, allowView, mode, compact = false, changeCatalog) {
         assert.doesNotMatch(raw,/former assignment|outdated assignment/);
       }
       if (compact && process.platform !== 'win32') {
-        assert.match(body.messages[0].content, /内存调度.*80%.*60%.*memory_limit/);
+        assert.match(runtime.content, /内存调度.*80%.*60%.*memory_limit/);
         assert.equal(body.messages.filter(message => message.content?.includes('[Harness 运行状态')).length, 1);
         assert.match(body.messages.pop().content, /当前时间 .*Z；服务进程树 RSS \d+\/4096 MiB.*内存准入：开放/);
       }

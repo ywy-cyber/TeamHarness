@@ -382,6 +382,7 @@ impl Host<'_> {
         command.env("TEAMHARNESS_WORKSPACE_READ", if self.workspace_read.is_some() { "1" } else { "0" });
         command.env("TEAMHARNESS_GRANTED_TOOLS", &granted);
         credentials::apply(&mut command, self.operations_pi.as_ref().map(|scope| scope.config.as_path()));
+        command.env("TEAMHARNESS_EFFECTIVE_MODE", permission::effective(self)?.as_str());
         if let Some(checkpoint) = resume {
             command.env("TEAMHARNESS_RESUME", checkpoint.to_string());
         }
