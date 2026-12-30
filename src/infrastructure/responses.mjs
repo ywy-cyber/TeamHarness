@@ -47,11 +47,14 @@ export function responsesChoice(response) {
         content.push(value);
       }
     } else if (item?.type === 'reasoning') {
-      if (!Array.isArray(item.summary) || !item.summary.every(part =>
-        part?.type === 'summary_text' && typeof part.text === 'string')) throw invalid();
-      reasoning.push(...item.summary.map(part => part.text));
+      const useContent = item.summary === undefined;
+      const parts = useContent ? item.content : item.summary;
+      const partType = useContent ? 'reasoning_text' : 'summary_text';
+      if (!Array.isArray(parts) || !parts.every(part =>
+        part?.type === partType && typeof part.text === 'string')) throw invalid();
+      reasoning.push(...parts.map(part => part.text));
       if (typeof item.encrypted_content === 'string' && typeof item.id === 'string') {
-        reasoningItems.push({type: 'reasoning', id: item.id, summary: item.summary,
+        reasoningItems.push({type: 'reasoning', id: item.id, summary: item.summary ?? [],
           encrypted_content: item.encrypted_content});
       }
     } else if (item?.type === 'function_call') {

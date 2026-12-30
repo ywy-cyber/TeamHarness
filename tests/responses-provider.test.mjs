@@ -3,6 +3,7 @@ import test from 'node:test';
 import {runAgent} from '../src/application/agent.mjs';
 import {redactHistoryEntry, resolveCredential, resolveProfile} from '../src/infrastructure/config.mjs';
 import {complete, wireRequest} from '../src/infrastructure/provider.mjs';
+import {responsesChoice} from '../src/infrastructure/responses.mjs';
 import {asyncTools} from '../src/prototypes/team-runtime-host/async-tools.mjs';
 import {settingsFor} from './fixtures/chat-completions.mjs';
 
@@ -18,6 +19,14 @@ const fn = (name = 'echo', call_id = 'call_echo', args = '{"value":"ok"}') => ({
 });
 const reply = (output, more) => ({status: 'completed', output, ...more});
 const text = value => ({type: 'message', role: 'assistant', content: [{type: 'output_text', text: value}]});
+test('DeepSeek reasoning content without summary accepts text and tool replies', () => {
+  const item = {type: 'reasoning', content: [{type: 'reasoning_text', text: 'fixture'}]};
+  const choice = responsesChoice(reply([item, text('ok'), fn()]));
+  assert.equal(choice.message.content, 'ok');
+  assert.equal(choice.message.reasoning_content, 'fixture');
+  assert.equal(choice.message.tool_calls[0].function.name, 'echo');
+  assert.throws(() => responsesChoice(reply([{...item, content: [{type: 'output_text', text: 'bad'}]}])), {code: 'response'});
+});
 const frames = (...events) => new Response(events.map(event => `data: ${JSON.stringify(event)}\r\n\r\n`).join(''),
   {headers: {'content-type': 'text/event-stream'}});
 const completed = (...output) => ({type: 'response.completed', response: reply(output)});
