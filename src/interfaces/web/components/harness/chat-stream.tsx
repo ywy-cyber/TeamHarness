@@ -14,7 +14,9 @@ import { messageCategories, messageCategory, parseReport, type MessageCategory }
 const CONVERSATION_KINDS = ["user", "speech", "private_user", "chat", "team_broadcast"];
 const DIRECT_PREVIEW_LIMIT = 100;
 
-export function AgentActivity({state, connected}: {state: HarnessState; connected: boolean}) {
+export function AgentActivity({state, connected, onSelectAgent}: {
+  state: HarnessState; connected: boolean; onSelectAgent: (agent: string) => void;
+}) {
   const colors = useContext(AgentColorsContext);
   const running = new Set(state.running);
   const queued = new Set(state.queued.map(([agent]) => agent));
@@ -42,7 +44,15 @@ export function AgentActivity({state, connected}: {state: HarnessState; connecte
         const label = !connected ? '状态未知' : state.run_status === 'offline' ? '离线' : busy ? (active_tool ? `调用工具 · ${active_tool}` : '思考中')
           : blocked ? '已暂停' : queued.has(agent) ? '排队中' : status === 'waiting' ? '等待中' : status === 'error' ? '出错' : '空闲';
         return <li key={agent} {...agentTheme(agent, colors)} className="my-1 flex items-center justify-between gap-3 rounded-md px-3 py-2">
-          <span className="agent-identity truncate font-medium" title={agent}>{agent}</span>
+          <button type="button" className="agent-identity -my-2 min-w-0 cursor-pointer truncate rounded py-2 font-medium underline-offset-4 hover:underline focus-visible:underline"
+            title={`查看 ${agent} 视角的聊天记录`} aria-label={`查看 ${agent} 视角的聊天记录`}
+            onClick={() => {
+              if (panel.current) {
+                panel.current.open = false;
+                panel.current.querySelector('summary')?.focus();
+              }
+              onSelectAgent(agent);
+            }}>{agent}</button>
           <span className={cn('max-w-40 truncate', busy && connected ? 'text-foreground' : 'text-muted-foreground')} title={label}>{label}</span>
         </li>;
       })}

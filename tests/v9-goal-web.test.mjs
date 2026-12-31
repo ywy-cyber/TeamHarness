@@ -53,6 +53,9 @@ test('agent activity counts running members and ignores stale tool names for idl
   const html = renderToStaticMarkup(createElement(AgentActivity, {state, connected:true}));
   assert.match(html, /<details[^>]*><summary.*2\/3 个 Agent 运行中.*<\/summary><ul aria-label="成员运行状态"/);
   assert.match(html, /思考中.*调用工具 · bash.*空闲/);
+  for (const {agent} of state.agents) {
+    assert.match(html, new RegExp(`<button[^>]*aria-label="查看 ${agent} 视角的聊天记录"[^>]*>${agent}</button>`));
+  }
   assert.doesNotMatch(html, /调用工具 · read/);
 });
 

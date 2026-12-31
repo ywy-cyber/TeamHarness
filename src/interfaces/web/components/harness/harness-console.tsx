@@ -432,7 +432,8 @@ function ConversationWorkspace({session, controls, presets, libraryAgents, onDel
                 </span>}
                 {background > 0 && <span className="min-w-0 truncate text-[11px] font-medium text-orange-800 dark:text-orange-300"
                   title={backgroundLabel}>{backgroundLabel}</span>}
-                {displayState && <AgentActivity key={session.id} state={displayState} connected={connected} />}
+                {displayState && <AgentActivity key={session.id} state={displayState} connected={connected}
+                  onSelectAgent={(agent) => setViewer({agent})} />}
               </div>
             </div>
           </div>
