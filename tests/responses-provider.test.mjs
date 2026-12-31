@@ -31,6 +31,42 @@ const frames = (...events) => new Response(events.map(event => `data: ${JSON.str
   {headers: {'content-type': 'text/event-stream'}});
 const completed = (...output) => ({type: 'response.completed', response: reply(output)});
 
+for (const [model, correct, expected] of [['deepseek-flash', true, 3], ['deepseek-flash', false, 2], ['gpt-6.1-sol', false, 1]]) {
+  test(`${model} malformed batch: ${correct ? 'correct once' : 'bounded failure'}`, async () => {
+    const executed = [];
+    const requests = [];
+    let admissions = 0;
+    const result = await runAgent({...settings, model}, 'fixture', {
+      streamProvider: true,
+      beforeModel: () => { admissions++; },
+      tools: [{name: 'echo', description: 'Echo', parameters: {type: 'object'},
+        async execute(id) {
+          executed.push(id);
+          return {content: [{type: 'text', text: 'ok'}]};
+        }}],
+      transport: async (_url, request) => {
+        requests.push(JSON.parse(request.body).input);
+        if (requests.length === 1 || !correct) {
+          return frames(completed(fn(), fn('echo', 'broken', '{"private-marker":')));
+        }
+        return requests.length === 2 ? frames(completed(fn('echo', 'fixed'))) : frames(completed(text('done')));
+      },
+    });
+    assert.equal(requests.length, expected);
+    assert.equal(admissions, expected);
+    assert.deepEqual(executed, correct ? ['fixed'] : []);
+    assert.equal(result.status, correct ? 'ended' : 'error');
+    if (!correct) assert.match(result.error, /^malformed_tool_arguments:/);
+    if (expected > 1) {
+      assert.deepEqual(requests[1].slice(0, -1), requests[0]);
+      assert.equal(requests[1].at(-1).role, 'user');
+      assert.match(requests[1].at(-1).content, /echo.*均未执行.*JSON/);
+    }
+    assert.doesNotMatch(JSON.stringify(requests), /private-marker/);
+    assert.doesNotMatch(JSON.stringify([result.messages, requests[2]]), /Harness 工具反馈|private-marker/);
+  });
+}
+
 test('Responses history preserves opaque reasoning but never replays redacted items', () => {
   const marker = 'sk-' + 'x'.repeat(24);
   const opaque = `gAAAabcd${marker}==`;

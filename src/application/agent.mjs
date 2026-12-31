@@ -58,6 +58,7 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
         const canonical = orderChannelResults(context);
         onContextInput?.(canonical.messages);
         let forceCompaction = false;
+        let argumentCorrection;
         let outbound;
         for (;;) {
           outbound = canonical;
@@ -73,6 +74,9 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
             const rest = outbound.messages.slice(index);
             outbound = {...outbound, messages: [...outbound.messages.slice(0, index),
               ...(roles.render ? roles.render(rest) : [...roles, ...rest])]};
+          }
+          if (argumentCorrection) {
+            outbound = {...outbound, messages: [...outbound.messages, argumentCorrection]};
           }
           if (settings.compaction?.enabled && prepare && !automatic) {
             const implementation = await piCompaction();
@@ -111,6 +115,15 @@ async function createAgent(settings, {transport, messages = [], tools = [], onEv
                   };
                 }});
           } catch (error) {
+            if (error.code === 'malformed_tool_arguments' && /^deepseek(?:[-/]|$)/i.test(settings.model) &&
+              !argumentCorrection && !options?.signal?.aborted) {
+              const text = `[Harness 工具反馈] ${error.toolName} 参数格式错误，上一批工具均未执行。请重新生成所需调用，参数必须是合法 JSON 对象，正确转义引号和换行。仅在工具支持时使用布尔值 async。`;
+              argumentCorrection = {role: 'user', content: [{type: 'text', text}], timestamp: Date.now()};
+              duringProvider = false;
+              forceCompaction = false;
+              await beforeRequest?.();
+              continue;
+            }
             if (!recoverable || error.contextOverflow !== true) throw error;
             recoveryAttempted = true;
             forceCompaction = true;
