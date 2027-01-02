@@ -38,7 +38,7 @@ Harness 配置可分别提交 `system_prompt`、`profiles`、`skills_root` 或 `
 | GET | `/state` | `participants`、`agents`、`messages`、`stream`、`goals`、`questions`、`running`、`queued`、`dispatch_needs_check`、`pending_async_tools` 等 |
 | POST | `/chat` | `{"text":"请报告当前进度","run":true}`；也接受[工作流命令](workflow.md)。普通消息 `run:false` 仅记录，提及不打断成员 |
 | POST | `/stop` | `{}`，停止会话执行，返回 `stopped`；不是成员的停工广播 |
-| GET / PATCH | `/permission` | 读取有效权限及各档可用原因；提交 `{"mode":"workspace-write"}` 或 `{"concurrency":2}`，并发范围 1–8 |
+| GET / PATCH | `/permission` | 读取有效权限及各档可用原因；提交 `{"mode":"workspace-write"}` 或 `{"concurrency":2}`，并发范围默认 1–8（可通过 `TEAMHARNESS_SESSION_LIMIT` 配置至 1–16） |
 | GET / PATCH | `/config` | 读取工作区提示词映射、文本和读取错误；修改时提交完整 `workspace_prompt` 映射，不可用它换工作区或增删成员 |
 | POST | `/config/migrate` | 将回退配置固化为显式配置，检查 `changed` |
 | GET | `/trace?recent=1&limit=200` | 运行轨迹；与模型 `trace` 工具、网页「事件流」不是同一接口 |

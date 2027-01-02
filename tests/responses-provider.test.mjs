@@ -25,6 +25,22 @@ test('DeepSeek reasoning content without summary accepts text and tool replies',
   assert.equal(choice.message.content, 'ok');
   assert.equal(choice.message.reasoning_content, 'fixture');
   assert.equal(choice.message.tool_calls[0].function.name, 'echo');
+  const withEmptySummary = responsesChoice(reply([{...item, id: 'rs_ds', summary: [], encrypted_content: 'ds-0'}, text('ok')]));
+  assert.equal(withEmptySummary.message.reasoning_content, 'fixture');
+  assert.deepEqual(withEmptySummary.reasoningItems, [{type: 'reasoning', id: 'rs_ds', summary: [],
+    content: [{type: 'reasoning_text', text: 'fixture'}], encrypted_content: 'ds-0'}]);
+  const asyncReceipt = wireRequest({...settings, model: 'deepseek-flash'}, {
+    messages: [
+      {role: 'user', content: 'start'},
+      {role: 'assistant', teamAsyncEnvelope: true, content: [{type: 'toolCall', id: 'th-result-1-1', name: 'echo', arguments: {async_result_for: '1-1'}}]},
+      {role: 'toolResult', toolCallId: 'th-result-1-1', content: 'done'},
+    ],
+  });
+  assert.deepEqual(asyncReceipt.input.slice(1), [
+    {type: 'reasoning', content: [{type: 'reasoning_text', text: ''}]},
+    {type: 'function_call', call_id: 'th-result-1-1', name: 'echo', arguments: '{"async_result_for":"1-1"}'},
+    {type: 'function_call_output', call_id: 'th-result-1-1', output: 'done'},
+  ]);
   assert.throws(() => responsesChoice(reply([{...item, content: [{type: 'output_text', text: 'bad'}]}])), {code: 'response'});
 });
 const frames = (...events) => new Response(events.map(event => `data: ${JSON.stringify(event)}\r\n\r\n`).join(''),

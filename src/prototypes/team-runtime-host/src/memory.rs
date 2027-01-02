@@ -4,7 +4,7 @@ const MIB: u64 = 1024 * 1024;
 const MARGIN: u64 = 128 * MIB;
 const WORKER: u64 = 192 * MIB;
 const BASH: u64 = 64 * MIB;
-const BURST: usize = 4;
+const BURST: usize = 16;
 
 pub struct Permit(Option<(File, Instant)>);
 

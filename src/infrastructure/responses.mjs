@@ -8,8 +8,12 @@ export function responsesRequest(settings, request, reasoningItems) {
     if (message.role === 'tool') return [{type: 'function_call_output', call_id: message.tool_call_id,
       output: message.content}];
     if (message.role !== 'assistant') return [{role: message.role, content: message.content}];
-    return [...(reasoningItems.get(index) ?? []).filter(item =>
-      typeof item?.encrypted_content === 'string' && !item.encrypted_content.includes('[REDACTED]')),
+    const stored = (reasoningItems.get(index) ?? []).filter(item =>
+      typeof item?.encrypted_content === 'string' && !item.encrypted_content.includes('[REDACTED]'));
+    const fallback = !stored.length && typeof message.reasoning_content === 'string'
+      ? [{type: 'reasoning', content: [{type: 'reasoning_text', text: message.reasoning_content}]}]
+      : [];
+    return [...stored, ...fallback,
       ...(message.content ? [{role: 'assistant', content: message.content}] : []),
       ...(message.tool_calls ?? []).map(call => ({type: 'function_call', call_id: call.id,
         name: call.function.name, arguments: call.function.arguments}))];
@@ -47,14 +51,16 @@ export function responsesChoice(response) {
         content.push(value);
       }
     } else if (item?.type === 'reasoning') {
-      const useContent = item.summary === undefined;
-      const parts = useContent ? item.content : item.summary;
-      const partType = useContent ? 'reasoning_text' : 'summary_text';
-      if (!Array.isArray(parts) || !parts.every(part =>
-        part?.type === partType && typeof part.text === 'string')) throw invalid();
+      if (item.summary === undefined && item.content === undefined) throw invalid();
+      if (item.summary !== undefined && (!Array.isArray(item.summary) || !item.summary.every(part =>
+        part?.type === 'summary_text' && typeof part.text === 'string'))) throw invalid();
+      if (item.content !== undefined && (!Array.isArray(item.content) || !item.content.every(part =>
+        part?.type === 'reasoning_text' && typeof part.text === 'string'))) throw invalid();
+      const parts = item.summary?.length ? item.summary : (item.content ?? []);
       reasoning.push(...parts.map(part => part.text));
       if (typeof item.encrypted_content === 'string' && typeof item.id === 'string') {
         reasoningItems.push({type: 'reasoning', id: item.id, summary: item.summary ?? [],
+          ...(item.content?.length ? {content: item.content.map(({type, text}) => ({type, text}))} : {}),
           encrypted_content: item.encrypted_content});
       }
     } else if (item?.type === 'function_call') {

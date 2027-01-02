@@ -5,8 +5,8 @@ import {parseArgs} from 'node:util';
 import {loadAcceptanceRelease} from './cutover-runtime.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-if (process.env.TEAMHARNESS_SESSION_LIMIT !== undefined && !/^[1-8]$/.test(process.env.TEAMHARNESS_SESSION_LIMIT)) {
-  throw new Error('TEAMHARNESS_SESSION_LIMIT 必须是 1–8 的整数');
+if (process.env.TEAMHARNESS_SESSION_LIMIT !== undefined && !/^(?:[1-9]|1[0-6])$/.test(process.env.TEAMHARNESS_SESSION_LIMIT)) {
+  throw new Error('TEAMHARNESS_SESSION_LIMIT 必须是 1–16 的整数');
 }
 const {values, positionals} = parseArgs({allowPositionals: true, options: {
   memory_limit: {type: 'string'}, 'reset-work-history': {type: 'boolean'},

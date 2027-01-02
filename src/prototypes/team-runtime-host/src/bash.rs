@@ -74,6 +74,13 @@ pub fn command(mode: Mode, root: &WorkspaceRoot, script: &str) -> Result<Command
             .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &shell_home).env("TMPDIR", &shell_home)
             .env("LC_ALL", "C").process_group(0);
+        if mode == Mode::FullAccess && let Ok(spec) = std::env::var("TEAMHARNESS_BASH_PASSTHROUGH") {
+            for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if passthrough_allowed(name) && let Some(val) = std::env::var_os(name) {
+                    command.env(name, val);
+                }
+            }
+        }
         let fd = root.descriptor().as_raw_fd();
         unsafe {
             command.pre_exec(move || {
@@ -131,6 +138,19 @@ fn sandbox(_: &WorkspaceRoot) -> Result<Command, String> {
     Err("sandbox_unavailable".into())
 }
 
+#[cfg(unix)]
+fn passthrough_allowed(name: &str) -> bool {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        || name.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !matches!(name, "PATH" | "HOME" | "TMPDIR" | "LC_ALL" | "EVAL_MODEL_KEY")
+        && !name.starts_with("TEAMHARNESS_")
+        && !name.starts_with("HARNESS_")
+        && !name.ends_with("_MODEL_KEY")
+        && !name.ends_with("_AI_KEY")
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -156,6 +176,10 @@ mod tests {
         assert!(result.status.success());
         assert_eq!(result.stdout, b"outside");
         assert_eq!(fs::read(fixture.join("outside")).unwrap(), b"changed");
+        assert!(passthrough_allowed("CUSTOM_TARGET_TOKEN"));
+        assert!(!passthrough_allowed("EVAL_MODEL_KEY"));
+        assert!(!passthrough_allowed("TEAMHARNESS_AI_KEY"));
+        assert!(!passthrough_allowed("HARNESS_DEEPSEEK_KEY"));
         fs::remove_dir_all(fixture).unwrap();
     }
 

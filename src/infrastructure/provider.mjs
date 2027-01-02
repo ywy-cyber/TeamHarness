@@ -69,6 +69,7 @@ function requestContext(settings, context, backgroundTools = new Set()) {
       const reasoning = message.content.filter(block => block.type === 'thinking')
         .map(block => block.thinking ?? '').join('');
       const reasoningProvider = /deepseek/i.test(settings.provider_id) ||
+        /deepseek/i.test(settings.model) ||
         new URL(settings.base_url).hostname === 'api.deepseek.com';
       return {role: 'assistant', content: text(message.content) || null,
         ...(reasoningProvider && (reasoning || message.teamAsyncEnvelope) ? {reasoning_content: reasoning} : {}),
