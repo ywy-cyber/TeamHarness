@@ -34,12 +34,17 @@ test('DeepSeek reasoning content without summary accepts text and tool replies',
       {role: 'user', content: 'start'},
       {role: 'assistant', teamAsyncEnvelope: true, content: [{type: 'toolCall', id: 'th-result-1-1', name: 'echo', arguments: {async_result_for: '1-1'}}]},
       {role: 'toolResult', toolCallId: 'th-result-1-1', content: 'done'},
+      {role: 'assistant', content: [{type: 'toolCall', id: 'call_zero_think', name: 'echo', arguments: {value: 'next'}}]},
+      {role: 'toolResult', toolCallId: 'call_zero_think', content: 'next-ok'},
     ],
   });
   assert.deepEqual(asyncReceipt.input.slice(1), [
-    {type: 'reasoning', content: [{type: 'reasoning_text', text: ''}]},
+    {type: 'reasoning', content: [{type: 'reasoning_text', text: '（接收后台工具回执）'}]},
     {type: 'function_call', call_id: 'th-result-1-1', name: 'echo', arguments: '{"async_result_for":"1-1"}'},
     {type: 'function_call_output', call_id: 'th-result-1-1', output: 'done'},
+    {type: 'reasoning', content: [{type: 'reasoning_text', text: '.'}]},
+    {type: 'function_call', call_id: 'call_zero_think', name: 'echo', arguments: '{"value":"next"}'},
+    {type: 'function_call_output', call_id: 'call_zero_think', output: 'next-ok'},
   ]);
   assert.throws(() => responsesChoice(reply([{...item, content: [{type: 'output_text', text: 'bad'}]}])), {code: 'response'});
 });

@@ -71,8 +71,11 @@ function requestContext(settings, context, backgroundTools = new Set()) {
       const reasoningProvider = /deepseek/i.test(settings.provider_id) ||
         /deepseek/i.test(settings.model) ||
         new URL(settings.base_url).hostname === 'api.deepseek.com';
+      const effectiveReasoning = reasoning.trim()
+        ? reasoning
+        : (message.teamAsyncEnvelope ? '（接收后台工具回执）' : (calls.length ? '.' : ''));
       return {role: 'assistant', content: text(message.content) || null,
-        ...(reasoningProvider && (reasoning || message.teamAsyncEnvelope) ? {reasoning_content: reasoning} : {}),
+        ...(reasoningProvider && effectiveReasoning ? {reasoning_content: effectiveReasoning} : {}),
         ...(calls.length ? {tool_calls: calls} : {})};
     }
     return {role: 'user', content: text(message.content)};

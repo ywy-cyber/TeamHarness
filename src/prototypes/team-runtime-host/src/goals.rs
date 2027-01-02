@@ -445,6 +445,23 @@ fn apply(db:&Database, team:&str, generation:i64, cmd:&Command<'_>) -> Result<Va
                     }
                     return Ok(goal);
                 }
+                ("resume",Some("running")) if goal["schedule_version"] == 2 => {
+                    if expired(&goal,now()) { return Err("Goal: 截止时间已到".into()); }
+                    let blocked: Vec<String> = goal["agents"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|agent| goal["member_status"][*agent] == "blocked" && !member_limit(&goal, agent))
+                        .map(str::to_owned)
+                        .collect();
+                    if blocked.is_empty() { return Err("Goal: 当前状态不允许此操作".into()); }
+                    validate(db, team, &json!({"agents": blocked}))?;
+                    for agent in blocked {
+                        goal["renewals"][&agent] = json!(0);
+                        next_round(&mut goal, &agent);
+                        enqueue(db, generation, &mut goal, &agent)?;
+                    }
+                    save(db, &goal)?;
+                    return Ok(goal);
+                }
                 ("resume",Some("paused"|"blocked"|"idle")) => {
                     if expired(&goal,now()) { return Err("Goal: 截止时间已到".into()); }
                     if goal["schedule_version"] == 2 { goal["renewals"] = json!({}); }
@@ -1917,5 +1934,29 @@ mod tests {
         save(&db, &snap).unwrap();
         assert_eq!(goal(&db)["status"], "running");
         assert_eq!(goal(&db)["member_status"], json!({"A": "pending", "B": "pending"}));
+    }
+
+    #[test]
+    fn resume_running_goal_revives_only_blocked_member_without_interrupting_running_peers() {
+        let (_file, db) = fixture();
+        send(&db, "/goal --continuous --duration=2h @A @B solve").unwrap();
+        // When all members are active (no blocked member), resume on running is still rejected
+        assert!(send(&db, "/goal resume G-0001").is_err());
+        // A fails transiently -> A becomes blocked while B keeps running
+        db.run(c"UPDATE team_dispatch SET status='finished',
+            context=json_set(context,'$.goalFailure','provider_protocol_error') WHERE id=1", &[]).unwrap();
+        db.run(c"UPDATE team_dispatch SET status='claimed' WHERE id=2", &[]).unwrap();
+        tick(&db, "t", 0).unwrap();
+        assert_eq!(goal(&db)["status"], "running");
+        assert_eq!(goal(&db)["member_status"], json!({"A": "blocked", "B": "running"}));
+        let b_dispatch_before = goal(&db)["dispatches"]["B"].as_i64().unwrap();
+        // Resuming G-0001 re-enqueues only A (round 2) and leaves B's running dispatch untouched
+        send(&db, "/goal resume G-0001").unwrap();
+        let after = goal(&db);
+        assert_eq!(after["status"], "running");
+        assert_eq!(after["member_status"], json!({"A": "pending", "B": "running"}));
+        assert_eq!(after["member_rounds"]["A"], json!(2));
+        assert_eq!(after["dispatches"]["B"].as_i64().unwrap(), b_dispatch_before);
+        assert!(after["dispatches"]["A"].as_i64().unwrap() > b_dispatch_before);
     }
 }
