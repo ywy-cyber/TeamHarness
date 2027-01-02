@@ -149,18 +149,77 @@ fn next_round(goal: &mut Value, agent: &str) {
     goal["round"] = json!(round.max(goal["round"].as_i64().unwrap_or(1)));
 }
 
+#[derive(Clone, Copy)]
+struct SlicePolicy {
+    max_calls: i64,
+    max_ms: i64,
+    auto_continue: bool,
+}
+
+impl SlicePolicy {
+    fn from_env() -> Self {
+        let max_calls = std::env::var("TEAMHARNESS_GOAL_SLICE_CALLS").ok()
+            .and_then(|raw| raw.parse().ok()).filter(|v| (1..=240).contains(v)).unwrap_or(30);
+        let max_ms = std::env::var("TEAMHARNESS_GOAL_SLICE_SECONDS").ok()
+            .and_then(|raw| raw.parse::<i64>().ok()).filter(|v| (30..=3600).contains(v))
+            .map(|v| v * 1000).unwrap_or(900_000);
+        let auto_continue = matches!(
+            std::env::var("TEAMHARNESS_GOAL_SLICE_AUTO_CONTINUE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        );
+        Self { max_calls, max_ms, auto_continue }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReviewPolicy {
+    max_renewals: u64,
+    base_ms: i64,
+    wake_all: bool,
+}
+
+impl ReviewPolicy {
+    fn from_env() -> Self {
+        let max_renewals = std::env::var("TEAMHARNESS_GOAL_MAX_RENEWALS").ok()
+            .and_then(|raw| raw.parse().ok()).filter(|v| (1..=100).contains(v)).unwrap_or(3);
+        let base_ms = std::env::var("TEAMHARNESS_GOAL_REVIEW_SECONDS").ok()
+            .and_then(|raw| raw.parse::<i64>().ok()).filter(|v| (15..=3600).contains(v))
+            .map(|v| v * 1000).unwrap_or(300_000);
+        let wake_all = matches!(
+            std::env::var("TEAMHARNESS_GOAL_REVIEW_ALL").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        );
+        Self { max_renewals, base_ms, wake_all }
+    }
+}
+
 pub fn admit_model(db: &Database, dispatch: i64, at: i64) -> Result<bool, String> {
+    admit_model_with_policy(db, dispatch, at, SlicePolicy::from_env())
+}
+
+fn admit_model_with_policy(db: &Database, dispatch: i64, at: i64, policy: SlicePolicy) -> Result<bool, String> {
     db.immediate(|| {
         db.run(c"UPDATE team_dispatch SET context=json_set(context,
             '$.sliceStart',coalesce(json_extract(context,'$.sliceStart'),?1),
             '$.sliceCalls',coalesce(json_extract(context,'$.sliceCalls'),0)+1)
             WHERE id=?2 AND status='claimed' AND json_extract(context,'$.goalSlice')=1
-            AND coalesce(json_extract(context,'$.sliceCalls'),0)<30
-            AND coalesce(json_extract(context,'$.sliceStart'),?1)+900000>?1
-            AND coalesce(json_extract(context,'$.goalDeadline'),?1+1)>?1", &[Integer(at), Integer(dispatch)])?;
+            AND coalesce(json_extract(context,'$.sliceCalls'),0)<?3
+            AND coalesce(json_extract(context,'$.sliceStart'),?1)+?4>?1
+            AND coalesce(json_extract(context,'$.goalDeadline'),?1+1)>?1",
+            &[Integer(at), Integer(dispatch), Integer(policy.max_calls), Integer(policy.max_ms)])?;
         if db.integer(c"SELECT changes()", &[])? == Some(1) { return Ok(true); }
-        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent','wait','$.goalReason','本次工作配额已用完，等待复核或恢复')
-            WHERE id=? AND status='claimed' AND json_extract(context,'$.goalSlice')=1", &[Integer(dispatch)])?;
+        let can_auto_continue = policy.auto_continue && db.integer(
+            c"SELECT 1 FROM team_dispatch WHERE id=?2 AND status='claimed' AND json_extract(context,'$.goalSlice')=1
+              AND coalesce(json_extract(context,'$.goalDeadline'),?1+1)>?1",
+            &[Integer(at), Integer(dispatch)])?.is_some();
+        let (intent, reason) = if can_auto_continue {
+            ("continue", "单轮配额轮换，自动续跑下一轮")
+        } else {
+            ("wait", "本次工作配额已用完，等待复核或恢复")
+        };
+        db.run(c"UPDATE team_dispatch SET context=json_set(context,'$.goalIntent',?1,'$.goalReason',?2)
+            WHERE id=?3 AND status='claimed' AND json_extract(context,'$.goalSlice')=1",
+            &[Text(intent), Text(reason), Integer(dispatch)])?;
         Ok(false)
     })
 }
@@ -504,7 +563,7 @@ pub fn resume_member(db: &Database, generation: i64, policy: &str, actor: &str, 
         &[Text(actor)])?.is_some() { return Err("arguments".into()); }
     if goal["schedule_version"] == 2 {
         let renewals = goal["renewals"][actor].as_u64().unwrap_or(0);
-        if renewals >= 3 { return Err("arguments".into()); }
+        if renewals >= ReviewPolicy::from_env().max_renewals { return Err("arguments".into()); }
         goal["renewals"][actor] = json!(renewals+1);
         next_round(&mut goal,actor);
     }
@@ -705,6 +764,7 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
             changed=true;
         }
     }
+    let review_policy = ReviewPolicy::from_env();
     let mut capped = false;
     if goal["schedule_version"] == 2 {
         if goal["member_rounds"].is_null() {
@@ -719,7 +779,7 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
                 continue;
             }
             let renewals = goal["renewals"][agent].as_u64().unwrap_or(0);
-            if renewals >= 3 {
+            if renewals >= review_policy.max_renewals {
                 goal["member_status"][agent] = json!("wait");
                 capped = true;
             } else {
@@ -762,7 +822,7 @@ fn advance(db:&Database,team:&str,generation:i64,goal:&mut Value) -> Result<bool
     } else if goal["schedule_version"] == 2 && (!consensus_pending || all_members(goal, |status| status=="done")) {
         if !failures.is_empty() && goal["assisted_failures"] != json!(failures) &&
             let Some(helper) = agents.iter().find(|agent| goal["member_status"][*agent]=="wait" &&
-                !member_limit(goal,agent) && goal["renewals"][*agent].as_u64().unwrap_or(0)<3 &&
+                !member_limit(goal,agent) && goal["renewals"][*agent].as_u64().unwrap_or(0)<review_policy.max_renewals &&
                 validate(db,team,&json!({"agents":[agent]})).is_ok()) {
             goal["assisted_failures"] = json!(failures);
             goal["renewals"][helper] = json!(goal["renewals"][helper].as_u64().unwrap_or(0)+1);
@@ -807,6 +867,10 @@ fn waiting_on_external(goal: &Value) -> bool {
 }
 
 fn settle(goal: &mut Value, agents: &[String], at: i64) {
+    settle_with_policy(goal, agents, at, ReviewPolicy::from_env());
+}
+
+fn settle_with_policy(goal: &mut Value, agents: &[String], at: i64, policy: ReviewPolicy) {
     goal["review_agent"] = Value::Null;
     let confirmed_complete = all_members(goal, |status| status == "done");
     let done = confirmed_complete && goal["continuous"] != true;
@@ -829,7 +893,8 @@ fn settle(goal: &mut Value, agents: &[String], at: i64) {
     goal["next_review_at"] = Value::Null;
     if goal["final_reviewed"] != true && let Some(last) = goal["final_review_at"].as_i64() {
         let count = goal["review_count"].as_u64().unwrap_or(0);
-        let due = if confirmed_complete || external { last } else { last.min(at + (300_000 << count.min(2))) };
+        let step = if policy.wake_all { policy.base_ms } else { policy.base_ms << count.min(2) };
+        let due = if confirmed_complete || external { last } else { last.min(at + step) };
         goal["next_review_at"] = json!(due);
     }
 }
@@ -892,11 +957,38 @@ fn wake_from_delivery(db: &Database, team: &str, generation: i64, goal: &mut Val
 }
 
 fn review(db: &Database, team: &str, generation: i64, goal: &mut Value, at: i64) -> Result<(),String> {
+    review_with_policy(db, team, generation, goal, at, ReviewPolicy::from_env())
+}
+
+fn review_with_policy(db: &Database, team: &str, generation: i64, goal: &mut Value, at: i64, policy: ReviewPolicy) -> Result<(),String> {
     let agents: Vec<String> = serde_json::from_value(goal["agents"].clone()).map_err(|error| error.to_string())?;
     let count = goal["review_count"].as_u64().unwrap_or(0) as usize;
     let final_pass = goal["final_review_at"].as_i64().is_some_and(|last| at >= last);
     goal["next_review_at"] = Value::Null;
     if agents.is_empty() { return Err("invalid goal members".into()); }
+    if policy.wake_all && !final_pass {
+        let eligible: Vec<String> = agents.iter().cycle().skip(count % agents.len()).take(agents.len())
+            .filter(|agent| {
+                !member_limit(goal, agent) && goal["member_status"][*agent] == "wait"
+                    && validate(db, team, &json!({"agents": [agent]})).is_ok()
+            })
+            .cloned()
+            .collect();
+        let Some(lead) = eligible.first().cloned() else {
+            goal["next_review_at"] = goal["final_review_at"].clone();
+            return Ok(());
+        };
+        goal["review_count"] = json!(count + 1);
+        goal["final_reviewed"] = json!(false);
+        goal["review_agent"] = json!(lead);
+        for agent in eligible {
+            goal["renewals"][&agent] = json!(0);
+            next_round(goal, &agent);
+            enqueue(db, generation, goal, &agent)?;
+        }
+        transition(goal, "running", "");
+        return Ok(());
+    }
     let candidate = agents.iter().cycle().skip(count % agents.len()).take(agents.len()).find(|agent| {
         let status = &goal["member_status"][*agent];
         !member_limit(goal,agent) && (status == "wait" || (final_pass && (status == "done" || status == "external")))
@@ -1792,5 +1884,38 @@ mod tests {
             if status=="needs_check" { assert!(send(&db,"/goal resume G-0001").is_err()); }
             assert_eq!(db.integer(c"SELECT count(*) FROM team_dispatch",&[]).unwrap(),Some(1));
         }
+    }
+
+    #[test]
+    fn configurable_slice_auto_continue_and_wake_all_review() {
+        let (_file, db) = fixture();
+        send(&db, "/goal --continuous --duration=2h @A @B solve").unwrap();
+        db.run(c"UPDATE team_dispatch SET status='claimed'", &[]).unwrap();
+        let slice_policy = SlicePolicy { max_calls: 60, max_ms: 900_000, auto_continue: true };
+        for _ in 0..60 { assert!(admit_model_with_policy(&db, 1, 1000, slice_policy).unwrap()); }
+        assert!(!admit_model_with_policy(&db, 1, 1001, slice_policy).unwrap());
+        assert_eq!(
+            db.text(c"SELECT json_extract(context,'$.goalIntent') FROM team_dispatch WHERE id=1", &[]).unwrap(),
+            "continue"
+        );
+        // Past goalDeadline, auto_continue must yield to wait instead of continuing forever
+        let end = goal(&db)["deadline_at"].as_i64().unwrap();
+        assert!(!admit_model_with_policy(&db, 2, end + 1, slice_policy).unwrap());
+        assert_eq!(
+            db.text(c"SELECT json_extract(context,'$.goalIntent') FROM team_dispatch WHERE id=2", &[]).unwrap(),
+            "wait"
+        );
+        // Wake-all review wakes every waiting member at fixed base_ms without 4x backoff
+        intent(&db, 1, "wait");
+        intent(&db, 2, "wait");
+        let review_policy = ReviewPolicy { max_renewals: 12, base_ms: 45_000, wake_all: true };
+        let mut snap = goal(&db);
+        settle_with_policy(&mut snap, &["A".into(), "B".into()], 2000, review_policy);
+        assert_eq!(snap["next_review_at"], json!(47_000));
+        save(&db, &snap).unwrap();
+        review_with_policy(&db, "t", 0, &mut snap, 47_000, review_policy).unwrap();
+        save(&db, &snap).unwrap();
+        assert_eq!(goal(&db)["status"], "running");
+        assert_eq!(goal(&db)["member_status"], json!({"A": "pending", "B": "pending"}));
     }
 }

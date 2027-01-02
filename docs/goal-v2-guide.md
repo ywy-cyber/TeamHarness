@@ -71,7 +71,7 @@ curl -fsS "$BASE/chat" -H 'Content-Type: application/json' \
 - 私信：优先用 `reply_to`。同一执行代次的原消息可以为无目标的回复提供归属；两个不同目标冲突时不自动归属。消息已由正在工作的成员读取时，不再追加一次派发。
 - 成员待命后发现新证据：可在公开 `update` 正文写 `[GOAL_RESUME] G-0001 已取得字段表，下一步核对列名`。这是成员申请继续自己的工作，不是用户重启整个目标。要求原有报告非空、身份匹配、目标仍可运行、剩余额度足够且无待核对派发。
 - 普通目标的待命成员在另一派发中补报外部依赖：用上面的完整 `[GOAL_BLOCKED] G-0001 ...` 写法。只接收同一成员、同一代次、比原工作轮更新且成功结束的派发；原工作轮必须已确认结束且无失败。不会从无编号的普通广播猜目标。
-- 看到 `wait` 不应推断成员选择放弃。工作轮达到 30 次模型准入或 15 分钟时也会让出，查看 `reports` 核对原因。`renewals` 是连续续跑计数，不是累计工作量；定向唤醒、复核等会重置计数。`round` 是成员最高轮次，排查时同时看 `member_rounds`。
+- 看到 `wait` 不应推断成员选择放弃。工作轮达到 30 次模型准入（可通过宿主环境变量 `TEAMHARNESS_GOAL_SLICE_CALLS` 在 `1..=240` 调整）或 15 分钟（`TEAMHARNESS_GOAL_SLICE_SECONDS` `30..=3600`）时也会让出；长时无人值守场景可设 `TEAMHARNESS_GOAL_SLICE_AUTO_CONTINUE=1`（截止前配额耗尽自动转 `continue` 续轮）、`TEAMHARNESS_GOAL_MAX_RENEWALS`（`1..=100`，默认 `3`）、`TEAMHARNESS_GOAL_REVIEW_SECONDS`（`15..=3600`，默认 `300`）与 `TEAMHARNESS_GOAL_REVIEW_ALL=1`（复核到点并行唤醒全部 `wait` 成员且不做指数退避）。查看 `reports` 核对原因。`renewals` 是连续续跑计数，不是累计工作量；定向唤醒、复核等会重置计数。`round` 是成员最高轮次，排查时同时看 `member_rounds`。
 
 ## 5. 值班排障顺序
 
